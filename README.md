@@ -104,3 +104,5 @@ HFT_STRATEGY=convergence HFT_MAKER_FEE_PPM=236 ./target/release/crypto-hft-engin
 ```
 
 Fee above is an illustrative research input, not a verified current account rate. All strategy signals remain unvalidated.
+
+Two additional selectable hypotheses: `leadlag` requires a reference quote move in the same direction as a fee-filtered executable spread; `spread-reversion` uses a causal, 1-second-sampled EWMA reference basis with 60 samples warm-up and cost threshold. Both are directional Delta-only hypotheses, not riskless two-leg arbitrage. The spread baseline resets on disconnect. Raw replay supports these with dynamic FX.

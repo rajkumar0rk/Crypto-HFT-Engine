@@ -49,7 +49,7 @@ impl Paper {
     pub fn set_anchor(&mut self,utc:u64){self.anchor=Some(utc);}
     pub fn set_fx(&mut self,fx:i64){
         self.cfg.usdt_usd=fx;
-        if fx<=0 && matches!(self.signals.strategy,Strategy::Convergence|Strategy::Consensus){
+        if fx<=0 && matches!(self.signals.strategy,Strategy::Convergence|Strategy::Consensus|Strategy::LeadLag|Strategy::SpreadReversion){
             self.cancel_entry();
         }
     }
@@ -204,6 +204,18 @@ mod tests {
         assert_eq!(p.report().closed,1);
         assert!(p.report().net_micro > 0);
         assert!(!p.report().unresolved);
+    }
+    #[test] fn funding_is_charged_once_on_open_position(){
+        let mut p=Paper::new(Config{usdt_usd:1_000_000,..Config::default()},PaperConfig{latency_ns:10,hold_ns:20,slip_ppm:0,..PaperConfig::default()}).unwrap();
+        p.apply(e(Venue::Delta,1,50_000_000_000,50_000_500_000,SIZE_SCALE));
+        p.apply(e(Venue::Binance,2,50_200_000_000,50_200_500_000,SIZE_SCALE));
+        p.apply(e(Venue::Delta,12,50_000_000_000,50_000_500_000,SIZE_SCALE));
+        p.funding(20,100,50_000_000_000).unwrap();
+        assert!(p.funding(20,100,50_000_000_000).is_err());
+        p.apply(e(Venue::Delta,32,50_150_000_000,50_150_500_000,SIZE_SCALE));
+        p.apply(e(Venue::Delta,42,50_150_000_000,50_150_500_000,SIZE_SCALE));
+        assert_eq!(p.report().funding_micro,-5000);
+        assert_eq!(p.report().closed,1);
     }
     #[test] fn disconnect_cancels_and_depth_rejects() {
         let mut p = Paper::new(Config { usdt_usd: 1_000_000, ..Config::default() },

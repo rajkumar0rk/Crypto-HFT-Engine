@@ -41,6 +41,10 @@ jobs:
           m = re.search(r'quotes\(delta/binance/bybit\)=\[(\d+), (\d+), (\d+)\]',Path("raw-replay.log").read_text())
           assert m and min(map(int,m.groups()))>0, "Incomplete raw L1 coverage"
           PY
+      - name: Replay raw trades and index through paper engine
+        run: |
+          ./target/release/crypto-hft-engine raw-paper raw.ticks
+          HFT_MAKER_FEE_PPM=236 HFT_STRATEGY=imbalance ./target/release/crypto-hft-engine raw-paper raw.ticks
       - uses: actions/upload-artifact@v4
         if: always()
         with:
