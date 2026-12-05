@@ -106,3 +106,8 @@ HFT_STRATEGY=convergence HFT_MAKER_FEE_PPM=236 ./target/release/crypto-hft-engin
 Fee above is an illustrative research input, not a verified current account rate. All strategy signals remain unvalidated.
 
 Two additional selectable hypotheses: `leadlag` requires a reference quote move in the same direction as a fee-filtered executable spread; `spread-reversion` uses a causal, 1-second-sampled EWMA reference basis with 60 samples warm-up and cost threshold. Both are directional Delta-only hypotheses, not riskless two-leg arbitrage. The spread baseline resets on disconnect. Raw replay supports these with dynamic FX.
+
+### Optional isolated authenticated testnet adapter
+
+Build separately: `cargo build --release --features testnet-execution --bin delta-testnet`.
+The main capture binary never uses the adapter and has no production order-writing mode. Endpoint is hard-coded to Delta India testnet. Credentials are supplied only via HFT_TESTNET_API_KEY and HFT_TESTNET_API_SECRET; do not put them in GitHub or logs. Read commands are open and reconcile. Explicit manual testnet writes require HFT_TESTNET_WRITE=YES, a one-lot BTCUSD price-bounded limit order, and a new durable audit file. A maker order may rest until explicitly cancelled; IOC may partially fill. A timeout is an unknown outcome, never retried automatically; reconcile via client order ID. No automatic strategy-to-order routing is enabled. Account-specific authentication, balances, position reconciliation, fills, exchange risk controls and testnet order lifecycle must be validated with separate testnet credentials before any production adapter is considered.
