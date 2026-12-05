@@ -12,9 +12,15 @@ fn delta_trade(v:&Value,at:u64)->Option<Trade>{
     let aggressor=match v.get("r")?.as_str()?{"m"=>Side::Short,"t"=>Side::Long,_=>return None};
     Some(Trade{at_ns:at,exchange_ns:v.get("t")?.as_u64()?.checked_mul(1000)?,price:fixed(v.get("p")?.as_str()?,6)?,size,aggressor})
 }
+fn index_price(s:&str)->Option<i64>{
+    if let Some((whole,frac))=s.split_once('.'){
+        if !frac.bytes().all(|b|b.is_ascii_digit()){return None;}
+        let n=frac.len().min(6);let mut t=String::with_capacity(whole.len()+1+n);t.push_str(whole);t.push('.');t.push_str(&frac[..n]);fixed(&t,6).filter(|p|*p>0)
+    }else{fixed(s,6).filter(|p|*p>0)}
+}
 fn fx(v:&Value)->Option<i64>{
     if v.get("type")?.as_str()? !="spot_price"||v.get("sy")?.as_str()? !=".DEUSDTUSD"{return None;}
-    let p=fixed(v.get("p")?.as_str()?,6)?;
+    let p=index_price(v.get("p")?.as_str()?)?;
     (p>0).then_some(p)
 }
 #[derive(Clone,Copy)]
@@ -63,8 +69,12 @@ impl Session{
             let v:Value=serde_json::from_str(s)?;
             if let Some(f)=fx(&v){self.fx_count+=1;if self.dynamic_fx{self.paper.set_fx(f);self.last_fx=Some(at);}}
             if let Some(t)=delta_trade(&v,at){self.trades+=1;if let Some(m)=&mut self.market{m.trade(t);}else{self.paper.trade(t);}return Ok(());}
-            if v.get("type").and_then(Value::as_str)==Some("spot_price")&&v.get("sy").and_then(Value::as_str)==Some(".DEXBTUSD"){
-                if let Some(price)=v.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6)){self.spot_updates+=1;self.paper.spot_basis_signal(at,price);}
+            let is_index=v.get("type").and_then(Value::as_str)==Some("spot_price")&&v.get("sy").and_then(Value::as_str)==Some(".DEXBTUSD");
+            let is_ticker=v.get("type").and_then(Value::as_str)==Some("ticker")&&v.get("sy").and_then(Value::as_str)==Some("BTCUSD");
+            if is_index||is_ticker{
+                // Index inputs can carry more than six decimal places; truncate only this research reference.
+                // Unlike executable quote prices, the index is not a tradable price level.
+                if let Some(price)=v.get(if is_index{"p"}else{"sp"}).and_then(Value::as_str).and_then(index_price){self.spot_updates+=1;self.paper.spot_basis_signal(at,price);}
             }
             if v.get("type").and_then(Value::as_str)==Some("funding_rate")&&v.get("sy").and_then(Value::as_str)==Some("BTCUSD"){self.funding_updates+=1;}
         }
