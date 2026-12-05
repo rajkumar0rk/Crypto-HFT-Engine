@@ -13,7 +13,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
       - run: cargo test
-      - run: cargo test --features testnet-execution
       - run: cargo build --release
       - run: /usr/bin/time -v ./target/release/crypto-hft-engine bench 1000000
       - run: ls -lh target/release/crypto-hft-engine
@@ -29,3 +28,12 @@ jobs:
           name: crypto-hft-linux-x86_64
           path: dist/
           retention-days: 7
+
+  testnet-adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - run: cargo test --features testnet-execution
+      - run: cargo build --release --features testnet-execution --bin delta-testnet
