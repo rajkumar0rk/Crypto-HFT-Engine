@@ -42,3 +42,17 @@ The 1180 ppm is an assumed 0.05% taker fee per side plus 18% GST; verify current
 - M1-M3: first implementation of public L1 adapters, normalized recording, top-of-book state.
 - M4-M6: synthetic core benchmark, quote replay, two fee-aware convergence signal detectors implemented initially.
 - Pending: CI/live protocol smoke verification, lockfile, raw trade ticks and full depth with sequence recovery, persistent UTC anchors, end-to-end histograms, dynamic FX/basis, more strategies, fill simulator with latency/depth/funding/fees, risk and authenticated execution (disabled until separately validated), dashboard and production resource benchmark.
+
+
+## Additional research commands (v0.2)
+```sh
+# Explicit static FX assumption is for research only.
+HFT_USDT_USD=1.0 ./target/release/crypto-hft-engine live-paper data/live.ticks 100000
+HFT_USDT_USD=1.0 ./target/release/crypto-hft-engine paper data/live.ticks
+./target/release/crypto-hft-engine raw-capture data/raw.ticks 60
+```
+Paper execution models a future Delta L1 quote after assumed 100ms order latency, IOC size check, adverse 50 ppm slippage, full assumed taker fees, 1x $100 capital cap, one 0.001 BTC lot, 5s target hold, stop/take trigger, loss cap and trade-count cap. No instant signal-price fills. Disconnect cancels pending entry; open positions remain unresolved until a subsequent executable quote. Closed P&L excludes unresolved inventory and funding. No maker fills or exchange liquidation are modeled. These are explicitly unvalidated research defaults.
+
+Optional raw recorder preserves received text frames from Delta depth/trades/quotes/funding/index, Binance depth/book ticker/aggregate trades/mark price and Bybit depth/trades/ticker. Binance aggregate trades are not individual matching-engine fills. Raw format: 8-byte HFTRAW01 magic, u64 UTC epoch anchor, then u8 source (0 Delta,1 Binance public,2 Binance market,3 Bybit), u64 local monotonic ns, u32 length, payload (little endian). Zero-length frame denotes a disconnect. Delta depth checks consecutive sequence and CRC32; any failure reconnects and starts with a new snapshot. Binance and Bybit raw depth reconstruction is not yet implemented. Recorder is bounded to 512 MiB and 64 frames per queue; no automatic deletion or retention. Raw data is not yet ingested into paper replay.
+
+Feature module computes L1 imbalance, microprice offset, best-level order flow imbalance, quote momentum and fresh Binance/Bybit consensus; these are research features, not separately tested strategy P&Ls. No authenticated orders or maker queue simulation. A sample systemd unit with a 256 MiB memory cap and 80% CPU quota is provided; review disk capacity and binary installation before enabling. It stops at the record cap instead of restarting indefinitely.

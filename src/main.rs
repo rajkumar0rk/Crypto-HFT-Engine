@@ -34,7 +34,8 @@ impl Stats {
             self.events, self.quotes, self.candidates, self.processing_ns / self.events.max(1) as u128, self.max_ns);
     }
 }
-async fn capture(path: &str, limit: u64, cfg: Config) -> Result<()> {
+async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<()> {
+    let mut paper = if simulate { Some(Paper::new(cfg, PaperConfig::default())?) } else { None };
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::with_capacity(256*1024, file);
     writer.write_all(journal::MAGIC)?;
@@ -57,11 +58,12 @@ async fn capture(path: &str, limit: u64, cfg: Config) -> Result<()> {
     let result: Result<()> = loop {
         tokio::select! {
             _ = &mut stop => break Ok(()),
-            _ = report.tick() => stats.print(),
+            _ = report.tick() => { stats.print(); if let Some(p) = &paper { eprintln!("paper: {:?}", p.report()); } },
             finished = tasks.join_next() => break Err(format!("feed terminated: {finished:?}").into()),
             event = rx.recv() => {
                 let Some(e) = event else { break Err("all feeds closed".into()); };
                 if let Err(err) = record_tx.try_send(e) { break Err(format!("journal queue failure: {err}").into()); }
+                if let Some(p) = &mut paper { p.apply(e); }
                 stats.update(&mut engine, e, cfg);
                 if stats.events >= limit { break Ok(()); }
             }
@@ -71,6 +73,7 @@ async fn capture(path: &str, limit: u64, cfg: Config) -> Result<()> {
     drop(record_tx);
     disk.join().map_err(|_| "journal thread panicked")??;
     stats.print();
+    if let Some(p) = paper { println!("paper (simulated, closed P&L only): {:?}", p.report()); }
     result
 }
 fn replay(path: &str, cfg: Config, simulate: bool) -> Result<()> {
@@ -110,15 +113,16 @@ fn bench(n: u64) {
 async fn main() -> Result<()> {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("capture") => {
+        Some("capture") | Some("live-paper") => {
             let path = args.get(2).ok_or("capture PATH [MAX_RECORDS]")?;
             let limit: u64 = args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(MAX_RECORDS);
             if limit == 0 || limit > MAX_RECORDS { return Err("record count must be 1..=10000000".into()); }
-            capture(path, limit, config()?).await
+            capture(path, limit, config()?, args[1] == "live-paper").await
         }
+        Some("raw-capture") => crypto_hft_engine::raw::capture(args.get(2).ok_or("raw-capture PATH [SECONDS]")?, args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(60)).await,
         Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?, false),
         Some("paper") => replay(args.get(2).ok_or("paper PATH")?, config()?, true),
         Some("bench") => { bench(args.get(2).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000)); Ok(()) }
-        _ => { println!("crypto-hft-engine capture PATH [MAX_RECORDS] | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
+        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] | raw-capture PATH [SECONDS] | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
     }
 }

@@ -1,0 +1,110 @@
+//! Optional raw research recorder. Never sends orders or uses credentials.
+use crate::{depth::Book, feed};
+use futures_util::{SinkExt, StreamExt};
+use std::{fs::OpenOptions, io::{self, BufWriter, Write}, sync::{Arc,mpsc as sync}, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use tokio::{sync::mpsc,task::JoinSet};
+use tokio_tungstenite::{connect_async_with_config,tungstenite::{Message,protocol::WebSocketConfig}};
+const MAX_FRAME: usize = 512*1024;
+const LIMIT: u64 = 512*1024*1024;
+const QUEUE: usize=64;
+#[derive(Clone,Copy,Debug)]
+struct Source { id:u8, url:&'static str, sub:Option<&'static str> }
+const SOURCES:[Source;4]=[
+    Source{id:0,url:"wss://public-socket.india.delta.exchange",sub:Some(r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_updates","symbols":["BTCUSD"]},{"name":"trades","symbols":["BTCUSD"]},{"name":"ob_l1","symbols":["BTCUSD"]},{"name":"funding_rate","symbols":["BTCUSD"]},{"name":"spot_price","symbols":[".DEXBTUSD",".DEUSDTUSD"]}]}}"#)},
+    Source{id:1,url:"wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker/btcusdt@depth@100ms",sub:None},
+    Source{id:2,url:"wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/btcusdt@markPrice@1s",sub:None},
+    Source{id:3,url:"wss://stream.bybit.com/v5/public/linear",sub:Some(r#"{"op":"subscribe","args":["orderbook.50.BTCUSDT","publicTrade.BTCUSDT","tickers.BTCUSDT"]}"#)},
+];
+struct Frame { source:u8, at:u64, bytes:Vec<u8> }
+async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),String> {
+    let mut delay=1;
+    loop {
+        let cfg=WebSocketConfig::default().max_message_size(Some(MAX_FRAME)).max_frame_size(Some(MAX_FRAME));
+        if let Ok(Ok((mut ws,_)))=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(s.url,Some(cfg),true)).await {
+            let mut book=Book::default();
+            let mut heartbeat=tokio::time::interval(Duration::from_secs(10));
+            let mut seen=Instant::now();
+            heartbeat.tick().await;
+            let ok=match s.sub {
+                Some(sub)=>matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(sub.into()))).await,Ok(Ok(()))),
+                None=>true,
+            };
+            if ok {
+                loop {
+                    tokio::select! {
+                        m=ws.next()=>{
+                            let at=feed::ns(&start);
+                            match m {
+                                Some(Ok(Message::Text(raw)))=>{
+                                    seen=Instant::now(); delay=1;
+                                    // Verify Delta depth before trusting subsequent updates.
+                                    // Save every delivered text frame, including a corrupt frame for audit.
+                                    let broken = s.id==0 && raw.contains("\"ob_updates\"") && raw.contains("\"action\"") && book.apply(raw.as_ref()).is_err();
+                                    tx.try_send(Frame{source:s.id,at,bytes:raw.as_bytes().to_vec()}).map_err(|e|format!("raw queue: {e}"))?;
+                                    if broken { break; }
+                                }
+                                Some(Ok(Message::Ping(p)))=>{
+                                    if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))) {break;}
+                                }
+                                Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
+                                _=>{}
+                            }
+                        }
+                        _=heartbeat.tick()=>{
+                            if seen.elapsed()>Duration::from_secs(30){break;}
+                            let msg=if s.id==3{Message::Text(r#"{"op":"ping"}"#.into())}else{Message::Ping(Vec::new().into())};
+                            if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(msg)).await,Ok(Ok(()))){break;}
+                        }
+                    }
+                }
+            }
+        }
+        // Zero-length frame is an explicit connection boundary; never bridge depth gaps.
+        tx.try_send(Frame{source:s.id,at:feed::ns(&start),bytes:Vec::new()}).map_err(|e|format!("raw gap queue: {e}"))?;
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+        delay=(delay*2).min(30);
+    }
+}
+pub async fn capture(path:&str,seconds:u64)->Result<(),Box<dyn std::error::Error>> {
+    if seconds==0 || seconds>86_400 {return Err("duration must be 1..86400 seconds".into());}
+    let mut w=BufWriter::with_capacity(256*1024,OpenOptions::new().write(true).create_new(true).open(path)?);
+    let start=Arc::new(Instant::now());
+    let utc=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos().try_into().map_err(|_|"UTC overflow")?;
+    w.write_all(b"HFTRAW01")?; w.write_all(&u64::to_le_bytes(utc))?;
+    let (disk_tx,disk_rx)=sync::sync_channel::<Frame>(QUEUE);
+    let disk=std::thread::spawn(move||->io::Result<u64>{
+        let mut total=16;
+        for f in disk_rx{
+            let len=f.bytes.len() as u32;
+            let next=total+13+len as u64;
+            if next>LIMIT {return Err(io::Error::other("raw capture reached 512 MiB limit"));}
+            w.write_all(&[f.source])?;w.write_all(&f.at.to_le_bytes())?;w.write_all(&len.to_le_bytes())?;w.write_all(&f.bytes)?;
+            total=next;
+        }
+        w.flush()?;w.get_ref().sync_all()?;Ok(total)
+    });
+    let (tx,mut rx)=mpsc::channel(QUEUE);
+    let mut tasks=JoinSet::new();
+    for s in SOURCES {tasks.spawn(source(s,start.clone(),tx.clone()));}
+    drop(tx);
+    let deadline=tokio::time::sleep(Duration::from_secs(seconds));
+    tokio::pin!(deadline);
+    let mut count=[0u64;4];
+    let mut gaps=[0u64;4];
+    let outcome:Result<(),Box<dyn std::error::Error>>=loop{
+        tokio::select!{
+            _=&mut deadline=>break Ok(()),
+            _=tokio::signal::ctrl_c()=>break Ok(()),
+            task=tasks.join_next()=>break Err(format!("raw source terminated: {task:?}").into()),
+            f=rx.recv()=>{
+                let Some(f)=f else{break Err("raw sources closed".into());};
+                if f.bytes.is_empty(){gaps[f.source as usize]+=1;}else{count[f.source as usize]+=1;}
+                if let Err(e)=disk_tx.try_send(f){break Err(format!("raw disk queue: {e}").into());}
+            }
+        }
+    };
+    tasks.abort_all();drop(disk_tx);
+    let bytes=disk.join().map_err(|_|"raw writer panicked")??;
+    println!("raw frames={count:?} disconnects={gaps:?} bytes={bytes}");
+    outcome
+}
