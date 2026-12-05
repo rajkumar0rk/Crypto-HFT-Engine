@@ -26,14 +26,15 @@ fn next_settlement(lines:&mut std::io::Lines<BufReader<File>>)->R<Option<Settlem
     if v.next().is_some()||s.mark<=0||s.rate.unsigned_abs()>100_000{return Err("bad funding row".into());}Ok(Some(s))
 }
 pub struct Session{
-    paper:Paper,strategy:Strategy,dynamic_fx:bool,last_fx:Option<u64>,last:u64,
+    paper:Paper,market:Option<crate::marketmaker::MarketMaker>,strategy:Strategy,dynamic_fx:bool,last_fx:Option<u64>,last:u64,
     trades:u64,quotes:u64,fx_count:u64,funding_count:u64,prior_ref:[Option<(u64,i64)>;2],ref_trades:u64,spot_updates:u64,funding_updates:u64,
 }
 impl Session{
     pub fn new(anchor:u64,cfg:Config,p:PaperConfig,strategy:Strategy,dynamic_fx:bool)->R<Self>{
         let mut paper=Paper::with_strategy(cfg,p,strategy)?;paper.set_anchor(anchor);
         if dynamic_fx{paper.set_fx(0);}
-        Ok(Self{paper,strategy,dynamic_fx,last_fx:None,last:0,trades:0,quotes:0,fx_count:0,funding_count:0,prior_ref:[None;2],ref_trades:0,spot_updates:0,funding_updates:0})
+        let market=if strategy==Strategy::MarketMaking{Some(crate::marketmaker::MarketMaker::new(anchor,cfg,p)?)}else{None};
+        Ok(Self{paper,market,strategy,dynamic_fx,last_fx:None,last:0,trades:0,quotes:0,fx_count:0,funding_count:0,prior_ref:[None;2],ref_trades:0,spot_updates:0,funding_updates:0})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8])->R<()>{
         if source>3||data.len()>MAX_FRAME{return Err("invalid raw frame".into());}
@@ -52,6 +53,7 @@ impl Session{
         }
         let venue=match source{0=>Venue::Delta,1=>Venue::Binance,3=>Venue::Bybit,_=>return Ok(())};
         if data.is_empty(){
+            if source==0{if let Some(m)=&mut self.market{m.gap();}}
             if source==0&&self.dynamic_fx{self.paper.set_fx(0);self.last_fx=None;}
             if source==1{self.prior_ref[0]=None;}if source==3{self.prior_ref[1]=None;}
             self.paper.apply(Event{venue,at_ns:at,quote:None});return Ok(());
@@ -60,7 +62,7 @@ impl Session{
         if source==0{
             let v:Value=serde_json::from_str(s)?;
             if let Some(f)=fx(&v){self.fx_count+=1;if self.dynamic_fx{self.paper.set_fx(f);self.last_fx=Some(at);}}
-            if let Some(t)=delta_trade(&v,at){self.trades+=1;self.paper.trade(t);return Ok(());}
+            if let Some(t)=delta_trade(&v,at){self.trades+=1;if let Some(m)=&mut self.market{m.trade(t);}else{self.paper.trade(t);}return Ok(());}
             if v.get("type").and_then(Value::as_str)==Some("spot_price")&&v.get("sy").and_then(Value::as_str)==Some(".DEXBTUSD"){
                 if let Some(price)=v.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6)){self.spot_updates+=1;self.paper.spot_basis_signal(at,price);}
             }
@@ -79,7 +81,7 @@ impl Session{
         let quote=if source==1{
             let v:Value=serde_json::from_str(s)?;v.get("data").and_then(|d|feed::parse(venue,&d.to_string(),at))
         }else{feed::parse(venue,s,at)};
-        if let Some(q)=quote{self.quotes+=1;self.paper.apply(Event{venue,at_ns:at,quote:Some(q)});}
+        if let Some(q)=quote{self.quotes+=1;if let Some(m)=&mut self.market{if venue==Venue::Delta{m.quote(q);}}else{self.paper.apply(Event{venue,at_ns:at,quote:Some(q)});}}
         Ok(())
     }
     fn reference(&mut self,venue:Venue,at:u64,price:i64){
@@ -89,8 +91,9 @@ impl Session{
         }
         self.prior_ref[i]=Some((at,price));self.ref_trades+=1;
     }
-    pub fn funding(&mut self,at:u64,rate:i64,mark:i64)->R<()>{self.paper.funding(at,rate,mark)?;self.funding_count+=1;Ok(())}
+    pub fn funding(&mut self,at:u64,rate:i64,mark:i64)->R<()>{if let Some(m)=&mut self.market{m.funding(at,rate,mark)?;}else{self.paper.funding(at,rate,mark)?;}self.funding_count+=1;Ok(())}
     pub fn print(&self,funding_file:bool){
+        if let Some(m)=&self.market{println!("raw market-making quotes={} delta_trades={} settlements={} funding_file={} report={:?}",self.quotes,self.trades,self.funding_count,funding_file,m.report());return;}
         println!("raw paper strategy={:?} quotes={} delta_trades={} fx_updates={} settlements={} funding_file={} reference_trades={} spot_updates={} funding_updates={} report={:?}",self.strategy,self.quotes,self.trades,self.fx_count,self.funding_count,funding_file,self.ref_trades,self.spot_updates,self.funding_updates,self.paper.report());
     }
 }

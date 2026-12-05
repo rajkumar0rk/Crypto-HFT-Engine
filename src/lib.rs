@@ -9,6 +9,7 @@ pub mod strategy;
 pub mod status;
 pub mod maker;
 pub mod rawpaper;
+pub mod marketmaker;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
 
