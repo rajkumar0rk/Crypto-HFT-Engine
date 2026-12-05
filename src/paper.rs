@@ -1,4 +1,4 @@
-use crate::{Config, Engine, Event, Quote, Side, Venue, SIZE_SCALE, strategy::{Signals,Strategy}};
+use crate::{Config, Engine, Event, Quote, Side, Venue, SIZE_SCALE, strategy::{Signals,Strategy},maker::{Resting,Trade}};
 #[derive(Clone, Copy, Debug)]
 pub struct PaperConfig {
     pub capital_micro: i64,
@@ -12,26 +12,28 @@ pub struct PaperConfig {
     pub slip_ppm: u32,
     pub loss_limit_micro: i64,
     pub max_trades: u64,
+    pub maker_fee_ppm:Option<u32>,
+    pub clock_guard_ns:u64,
 }
 impl Default for PaperConfig {
     fn default() -> Self { Self { capital_micro: 100_000_000, lots: 1, btc_per_lot_sats: 100_000,
         latency_ns: 100_000_000, order_timeout_ns: 500_000_000, hold_ns: 5_000_000_000,
-        stop_ppm: 2000, take_ppm: 2500, slip_ppm: 50, loss_limit_micro: 10_000_000, max_trades: 100 } }
+        stop_ppm: 2000, take_ppm: 2500, slip_ppm: 50, loss_limit_micro: 10_000_000, max_trades: 100, maker_fee_ppm:None, clock_guard_ns:50_000_000 } }
 }
 #[derive(Clone, Copy, Debug)]
-struct Pending { side: Side, sent: u64, ready: u64, expires: u64 }
+struct Pending { side: Side, sent: u64, ready: u64, expires: u64, limit:Option<i64> }
 #[derive(Clone, Copy, Debug)]
-struct Position { side: Side, price: i64, opened: u64, fee: i128 }
+struct Position { side: Side, price: i64, opened: u64, fee: i128, funding:i128 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Report {
     pub entries: u64, pub closed: u64, pub wins: u64, pub expired: u64, pub rejected: u64,
-    pub net_micro: i128, pub fees_micro: i128, pub max_dd_micro: i128,
+    pub net_micro: i128, pub fees_micro: i128, pub max_dd_micro: i128, pub funding_micro:i128,
     pub unresolved: bool, pub halted: bool,
 }
 pub struct Paper {
     engine: Engine, cfg: Config, p: PaperConfig, signals: Signals,
     pending: Option<Pending>, position: Option<Position>, exit: Option<u64>,
-    report: Report, peak: i128, last: u64,
+    report: Report, peak: i128, last: u64, resting:Option<Resting>, anchor:Option<u64>, last_funding:Option<u64>,
 }
 impl Paper {
     pub fn new(cfg: Config, p: PaperConfig) -> Result<Self, &'static str> { Self::with_strategy(cfg,p,Strategy::Convergence) }
@@ -40,9 +42,48 @@ impl Paper {
             || p.capital_micro <= 0 || p.loss_limit_micro <= 0 || p.latency_ns == 0
             || p.order_timeout_ns <= p.latency_ns || p.hold_ns == 0 || p.stop_ppm <= 0
             || p.take_ppm <= 0 || p.max_trades == 0 || p.slip_ppm > 100_000
-            || cfg.round_trip_fee_ppm > 100_000 { return Err("invalid paper configuration"); }
+            || p.maker_fee_ppm.is_some_and(|f|f>100_000 || p.lots!=1) || cfg.round_trip_fee_ppm > 100_000 { return Err("invalid paper configuration"); }
         Ok(Self { engine: Engine::default(), cfg, p, signals:Signals::new(strategy), pending: None, position: None, exit: None,
-            report: Report::default(), peak: 0, last: 0 })
+            report: Report::default(), peak: 0, last: 0, resting:None,anchor:None,last_funding:None })
+    }
+    pub fn set_anchor(&mut self,utc:u64){self.anchor=Some(utc);}
+    pub fn set_fx(&mut self,fx:i64){
+        self.cfg.usdt_usd=fx;
+        if fx<=0 && matches!(self.signals.strategy,Strategy::Convergence|Strategy::Consensus){
+            self.cancel_entry();
+        }
+    }
+    fn cancel_entry(&mut self){
+        if self.pending.take().is_some(){self.report.expired+=1;}
+        if self.resting.take().is_some(){self.report.expired+=1;}
+    }
+    pub fn trade(&mut self,t:Trade){
+        if t.at_ns<self.last{self.report.halted=true;self.cancel_entry();return;}
+        self.last=t.at_ns;
+        if self.resting.is_some_and(|r|t.at_ns>r.expires){self.cancel_entry();}
+        let Some(mut r)=self.resting else{return;};
+        if r.trade(t){
+            self.resting=None;
+            let fee=(self.notional(r.price)*self.p.maker_fee_ppm.unwrap_or(0) as i128+999_999)/1_000_000;
+            self.position=Some(Position{side:r.side,price:r.price,opened:t.at_ns,fee,funding:0});
+            self.report.entries+=1;
+        }else{self.resting=Some(r);}
+    }
+    // Actual settlement input, signed rate in ppm; positive means long pays.
+    // Apply exactly once, before the first market event strictly after settlement.
+    pub fn funding(&mut self,at:u64,rate_ppm:i64,mark:i64)->Result<(), &'static str>{
+        if mark<=0 || rate_ppm.unsigned_abs()>100_000 || self.last_funding.is_some_and(|x|at<=x) || at<self.last{return Err("invalid funding settlement order or value");}
+        self.last=at;self.last_funding=Some(at);
+        if let Some(pos)=self.position{
+            if pos.opened<at{
+                let cost=self.notional(mark)*rate_ppm as i128;
+                let signed=if pos.side==Side::Long{-cost}else{cost};
+                // Round against simulated P&L.
+                let amount=signed.div_euclid(1_000_000);
+                if let Some(p)=&mut self.position{p.funding+=amount;}
+            }
+        }
+        Ok(())
     }
     fn notional(&self, price: i64) -> i128 {
         price as i128 * self.p.lots as i128 * self.p.btc_per_lot_sats as i128 / SIZE_SCALE as i128
@@ -60,18 +101,19 @@ impl Paper {
         (self.notional(price) * self.cfg.round_trip_fee_ppm as i128 + 1_999_999) / 2_000_000
     }
     pub fn apply(&mut self, e: Event) {
-        if e.at_ns < self.last { self.report.halted = true; self.pending = None; return; }
+        if e.at_ns < self.last { self.report.halted = true; self.cancel_entry(); return; }
         self.last = e.at_ns;
         let candidates = self.engine.apply(e, self.cfg);
         // Never fill on an invalid or regressing quote rejected by the shared engine.
         let e = Event { quote: self.engine.quote(e.venue).filter(|q|Some(*q)==e.quote), ..e };
         let side=self.signals.apply(e,self.cfg,candidates);
         if e.quote.is_none() {
-            if self.pending.take().is_some() { self.report.expired += 1; }
+            self.cancel_entry();
         }
         if self.pending.is_some_and(|p| e.at_ns > p.expires) {
             self.pending = None; self.report.expired += 1;
         }
+        if self.resting.is_some_and(|r|e.at_ns>r.expires){self.cancel_entry();}
         if let Some(pos) = self.position {
             if e.at_ns.saturating_sub(pos.opened) >= self.p.hold_ns && self.exit.is_none() {
                 self.exit = Some(e.at_ns.saturating_add(self.p.latency_ns));
@@ -89,7 +131,8 @@ impl Paper {
                         let gross = if buy { self.notional(pos.price) - self.notional(px) }
                             else { self.notional(px) - self.notional(pos.price) };
                         let fee = self.fee(px);
-                        let net = gross - pos.fee - fee;
+                        let net = gross - pos.fee - fee + pos.funding;
+                        self.report.funding_micro+=pos.funding;
                         self.report.closed += 1;
                         self.report.wins += u64::from(net > 0);
                         self.report.net_micro += net;
@@ -104,18 +147,25 @@ impl Paper {
             }
             return;
         }
-        if self.report.halted { return; }
+        if self.report.halted || self.resting.is_some() { return; }
         if let Some(pending) = self.pending {
             if e.venue == Venue::Delta && e.at_ns > pending.sent && e.at_ns >= pending.ready {
                 if let Some(q) = e.quote.filter(|q| q.valid() && q.received_ns == e.at_ns) {
                     self.pending = None;
                     let buy = pending.side == Side::Long;
+                    if let Some(limit)=pending.limit{
+                        let fee=(self.notional(limit)*self.p.maker_fee_ppm.unwrap_or(0) as i128+999_999)/1_000_000;
+                        if self.notional(limit)+fee>self.p.capital_micro as i128+self.report.net_micro{self.report.rejected+=1;return;}
+                        self.resting=self.anchor.and_then(|a|Resting::activate(pending.side,limit,q,pending.expires,a,self.p.clock_guard_ns));
+                        if self.resting.is_none(){self.report.rejected+=1;}
+                        return;
+                    }
                     let px = self.price(q, buy);
                     let fee = self.fee(px);
                     // Model IOC: no fill if displayed L1 size is insufficient.
                     // 1x capital cap; actual order fills can still differ.
                     if self.depth(q, buy) && self.notional(px) + fee <= self.p.capital_micro as i128 + self.report.net_micro {
-                        self.position = Some(Position { side: pending.side, price: px, opened: e.at_ns, fee });
+                        self.position = Some(Position { side: pending.side, price: px, opened: e.at_ns, fee, funding:0 });
                         self.report.entries += 1;
                     } else { self.report.rejected += 1; }
                 }
@@ -123,12 +173,13 @@ impl Paper {
             return;
         }
         if let Some(side) = side {
-            self.pending = Some(Pending { side, sent: e.at_ns,
+            let limit=if self.p.maker_fee_ppm.is_some(){let Some(q)=self.engine.quote(Venue::Delta) else{return;};if self.anchor.is_none() || e.at_ns.saturating_sub(q.received_ns)>self.cfg.max_age_ns{return;}Some(if side==Side::Long{q.bid}else{q.ask})}else{None};
+            self.pending = Some(Pending { side, sent: e.at_ns,limit,
                 ready: e.at_ns.saturating_add(self.p.latency_ns), expires: e.at_ns.saturating_add(self.p.order_timeout_ns) });
         }
     }
     pub fn report(&self) -> Report {
-        Report { unresolved: self.position.is_some(), ..self.report }
+        Report { unresolved: self.position.is_some() || self.resting.is_some(), ..self.report }
     }
 }
 #[cfg(test)]

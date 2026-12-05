@@ -10,7 +10,7 @@ const QUEUE: usize=64;
 #[derive(Clone,Copy,Debug)]
 struct Source { id:u8, url:&'static str, sub:Option<&'static str> }
 const SOURCES:[Source;4]=[
-    Source{id:0,url:"wss://public-socket.india.delta.exchange",sub:Some(r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_updates","symbols":["BTCUSD"]},{"name":"trades","symbols":["BTCUSD"]},{"name":"ob_l1","symbols":["BTCUSD"]},{"name":"funding_rate","symbols":["BTCUSD"]},{"name":"spot_price","symbols":[".DEXBTUSD",".DEUSDTUSD"]}]}}"#)},
+    Source{id:0,url:"wss://public-socket.india.delta.exchange",sub:Some(r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_updates","symbols":["BTCUSD"]},{"name":"trades","symbols":["BTCUSD"]},{"name":"ob_l1","symbols":["BTCUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD"]},{"name":"funding_rate","symbols":["BTCUSD"]},{"name":"spot_price","symbols":[".DEXBTUSD",".DEUSDTUSD"]}]}}"#)},
     Source{id:1,url:"wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker/btcusdt@depth@100ms",sub:None},
     Source{id:2,url:"wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/btcusdt@markPrice@1s",sub:None},
     Source{id:3,url:"wss://stream.bybit.com/v5/public/linear",sub:Some(r#"{"op":"subscribe","args":["orderbook.1.BTCUSDT","orderbook.50.BTCUSDT","publicTrade.BTCUSDT","tickers.BTCUSDT"]}"#)},

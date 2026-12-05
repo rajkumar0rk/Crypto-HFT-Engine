@@ -89,3 +89,18 @@ New L1 files use HFTL1V02 magic plus an eight-byte UTC nanosecond anchor followe
 CI packages a Linux x86_64 binary, SHA256 checksum, service unit, install script and dashboard. Extract the artifact, then run install.sh as root only on the intended VPS. Installation never starts a service automatically. The optional read-only service rotates approximately 58MB quote segments and stops before exceeding a 512MiB data directory budget or falling below 1GiB free disk space. No retention deletion is enabled. Do not use it on a shared live trading VPS without measuring contention first.
 
 Timed capture: `crypto-hft-engine capture PATH MAX_RECORDS SECONDS` exits normally at either limit. Raw ingress/disk queues apply bounded async backpressure (2s timeout); a prolonged stall fails the session visibly. The normalized hot path retains fail-fast bounded queues. No lossless claim is made about exchange-side buffering or frames not yet received by userspace.
+
+### Trade-aware raw paper replay
+
+`raw-paper RAW_FILE [SETTLEMENT_CSV]` reads received Delta trade prints and L1 quotes from the three venues. With no HFT_USDT_USD override it consumes the Delta .DEUSDTUSD index and disables cross-currency entries on stale (15s) or missing index data. Index is not an executable conversion quote. Static basis still applies.
+
+Set HFT_MAKER_FEE_PPM explicitly to enable a one-lot maker entry, taker exit hypothesis. Post-only limit is chosen from the last observed Delta quote, rejected if it is no longer at the same best price at modeled arrival. The model waits for opposite-aggressor prints at the limit to consume all displayed size ahead plus one lot; no quote-touch fills, no cancellation credit, no trade-through inference. Exchange trade time must exceed arrival UTC estimate plus 50ms guard. This is an intentionally conservative approximate FIFO model; exact queue position, cancellation latency, hidden liquidity, exchange clock offset and actual fills remain unknown. Maker order lifetime uses existing 500ms timeout. A raw trade print's buyer role is interpreted per Delta documentation.
+
+Optional settlement file: headerless CSV `utc_epoch_nanoseconds,signed_rate_ppm,mark_price_usd`, strictly ascending, externally verified realized settlement inputs only. Positive rate means longs pay. Cash flows apply to open positions at settlement and enter realized P&L upon exit. No settlement coverage is assumed when the file is absent; predicted funding rates are never treated as settled. Validate coverage separately. This is a historical research model only.
+
+```sh
+HFT_STRATEGY=convergence HFT_MAKER_FEE_PPM=236 ./target/release/crypto-hft-engine raw-paper data/raw.ticks
+./target/release/crypto-hft-engine raw-paper data/raw.ticks data/verified-funding.csv
+```
+
+Fee above is an illustrative research input, not a verified current account rate. All strategy signals remain unvalidated.

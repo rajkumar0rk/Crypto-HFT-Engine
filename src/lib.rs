@@ -7,6 +7,8 @@ pub mod raw;
 pub mod features;
 pub mod strategy;
 pub mod status;
+pub mod maker;
+pub mod rawpaper;
 
 pub const PRICE_SCALE: i64 = 1_000_000;
 pub const SIZE_SCALE: i64 = 100_000_000;

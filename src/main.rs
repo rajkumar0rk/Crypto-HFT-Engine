@@ -7,7 +7,7 @@ const QUEUE: usize = 4096;
 const MAX_RECORDS: u64 = 10_000_000;
 enum JournalItem { Event(Event), Status(String) }
 
-fn paper_engine(cfg:Config)->Result<Paper>{
+fn paper_config()->Result<(PaperConfig,crypto_hft_engine::strategy::Strategy)>{
     let s=env::var("HFT_STRATEGY").unwrap_or_else(|_|"convergence".to_owned());
     let strategy=crypto_hft_engine::strategy::Strategy::parse(&s).ok_or("unknown HFT_STRATEGY")?;
     let mut p=PaperConfig::default();
@@ -16,7 +16,10 @@ fn paper_engine(cfg:Config)->Result<Paper>{
     if let Ok(x)=env::var("HFT_LATENCY_MS"){p.latency_ns=x.parse::<u64>()?.checked_mul(1_000_000).ok_or("latency overflow")?;}
     if let Ok(x)=env::var("HFT_HOLD_MS"){p.hold_ns=x.parse::<u64>()?.checked_mul(1_000_000).ok_or("hold overflow")?;}
     if let Ok(x)=env::var("HFT_SLIP_PPM"){p.slip_ppm=x.parse()?;}
-    Ok(Paper::with_strategy(cfg,p,strategy)?)
+    if let Ok(x)=env::var("HFT_MAKER_FEE_PPM"){p.maker_fee_ppm=Some(x.parse()?);}
+    Ok((p,strategy))
+}
+fn paper_engine(cfg:Config)->Result<Paper>{let(p,s)=paper_config()?;if p.maker_fee_ppm.is_some(){return Err("maker requires raw-paper trade data".into());}Ok(Paper::with_strategy(cfg,p,s)?)
 }
 fn config() -> Result<Config> {
     let mut c = Config::default();
@@ -153,10 +156,11 @@ async fn main() -> Result<()> {
             capture(path, limit, config()?, args[1] == "live-paper",seconds).await
         }
         Some("raw-capture") => crypto_hft_engine::raw::capture(args.get(2).ok_or("raw-capture PATH [SECONDS]")?, args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(60)).await,
+        Some("raw-paper") => {let(p,s)=paper_config()?;let cfg=config()?;let dynamic=env::var("HFT_USDT_USD").is_err();crypto_hft_engine::rawpaper::replay(args.get(2).ok_or("raw-paper PATH [SETTLEMENT_CSV]")?,cfg,p,s,args.get(3).map(String::as_str),dynamic)},
         Some("raw-to-l1") => crypto_hft_engine::raw::convert(args.get(2).ok_or("raw-to-l1 INPUT OUTPUT")?,args.get(3).ok_or("raw-to-l1 INPUT OUTPUT")?),
         Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?, false),
         Some("paper") => replay(args.get(2).ok_or("paper PATH")?, config()?, true),
         Some("bench") => { bench(args.get(2).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000)); Ok(()) }
-        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] [SECONDS] | raw-capture PATH [SECONDS] | raw-to-l1 INPUT OUTPUT | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
+        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] [SECONDS] | raw-capture PATH [SECONDS] | raw-paper PATH [SETTLEMENT_CSV] | raw-to-l1 INPUT OUTPUT | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
     }
 }
