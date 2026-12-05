@@ -67,3 +67,17 @@ HFT_STRATEGY=imbalance ./target/release/crypto-hft-engine paper data/converted.t
 ```
 
 Raw conversion reads only valid L1 quotes plus disconnect markers; raw trade, depth and funding data are retained for subsequent research, not yet consumed by the simulator. Historical raw files without Bybit L1 subscriptions will lack Bybit L1 quotes. Converted journals do not retain the raw UTC anchor, so preserve the source file.
+
+### Dashboard and latency metrics
+
+Set HFT_STATUS_PATH to an independent JSON file in an existing directory. Live capture sends status snapshots to the existing journal writer every 10 seconds, while replay writes a final snapshot. No HTTP server runs in the hot path.
+
+```sh
+mkdir -p data
+cp dashboard/index.html data/index.html
+HFT_STATUS_PATH=data/status.json HFT_STRATEGY=imbalance ./target/release/crypto-hft-engine live-paper data/monitor.ticks 100000
+# Optional separate local process; never expose to the public internet:
+# python3 -m http.server 8080 --bind 127.0.0.1 --directory data
+```
+
+Status includes approximate power-of-two core and ingress latency percentiles. Ingress means userspace frame delivery to core entry, not exchange-to-host delay. Dashboard polls every three seconds and marks running status stale after 25 seconds. Public smoke workflow separately verifies real quote delivery and raw capture (may fail due to GitHub runner geographic restrictions). CI measures synthetic core process RSS with GNU time. Neither is a substitute for target VPS soak testing.

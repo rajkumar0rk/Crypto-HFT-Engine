@@ -1,0 +1,48 @@
+name: Public market data smoke
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: cargo build --release
+      - name: Collect 30 seconds of actual public quotes
+        shell: bash
+        run: |
+          set +e
+          HFT_STATUS_PATH=status.json timeout --signal=INT --kill-after=10s 30s /usr/bin/time -v ./target/release/crypto-hft-engine capture smoke.ticks 100000 2>&1 | tee smoke.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" -eq 0 || test "$rc" -eq 124
+          ./target/release/crypto-hft-engine replay smoke.ticks
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          matches = re.findall(r'quotes\(delta/binance/bybit\)=\[(\d+), (\d+), (\d+)\]',Path('smoke.log').read_text())
+          assert matches, 'No quote counters'
+          counts=list(map(int,matches[-1]))
+          print('Verified quote counts:',counts)
+          assert min(counts)>0, 'One or more venues delivered no valid quotes; investigate runner region, endpoint or parser'
+          PY
+      - name: Collect raw public feed frames
+        run: ./target/release/crypto-hft-engine raw-capture raw.ticks 15
+      - name: Convert raw quote journal and replay
+        run: |
+          ./target/release/crypto-hft-engine raw-to-l1 raw.ticks raw-l1.ticks
+          ./target/release/crypto-hft-engine replay raw-l1.ticks
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: public-smoke-status
+          path: |
+            smoke.log
+            status.json
+          if-no-files-found: ignore
+          retention-days: 3

@@ -14,5 +14,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.85.0
       - run: cargo test
       - run: cargo build --release
-      - run: ./target/release/crypto-hft-engine bench 1000000
+      - run: /usr/bin/time -v ./target/release/crypto-hft-engine bench 1000000
       - run: ls -lh target/release/crypto-hft-engine

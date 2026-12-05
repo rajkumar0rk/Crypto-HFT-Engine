@@ -5,6 +5,7 @@ use tokio::{sync::mpsc, task::JoinSet};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const QUEUE: usize = 4096;
 const MAX_RECORDS: u64 = 10_000_000;
+enum JournalItem { Event(Event), Status(String) }
 
 fn paper_engine(cfg:Config)->Result<Paper>{
     let s=env::var("HFT_STRATEGY").unwrap_or_else(|_|"convergence".to_owned());
@@ -28,7 +29,7 @@ fn config() -> Result<Config> {
     Ok(c)
 }
 #[derive(Default)]
-struct Stats { events: u64, quotes: [u64; 3], candidates: u64, processing_ns: u128, max_ns: u128 }
+struct Stats { events: u64, quotes: [u64; 3], candidates: u64, processing_ns: u128, max_ns: u128, core_hist:crypto_hft_engine::status::Hist, ingress_hist:crypto_hft_engine::status::Hist }
 impl Stats {
     fn update(&mut self, engine: &mut Engine, e: Event, cfg: Config) {
         let begin = Instant::now();
@@ -38,7 +39,12 @@ impl Stats {
         self.quotes[e.venue as usize] += u64::from(e.quote.is_some());
         self.candidates += count;
         self.processing_ns += elapsed;
+        self.core_hist.add(elapsed.min(u64::MAX as u128)as u64);
         self.max_ns = self.max_ns.max(elapsed);
+    }
+    fn json(&self,paper:Option<&Paper>,state:&str)->String {
+        let p=paper.map(|p|{let r=p.report();serde_json::json!({"entries":r.entries,"closed":r.closed,"wins":r.wins,"expired":r.expired,"rejected":r.rejected,"net_micro":r.net_micro.to_string(),"fees_micro":r.fees_micro.to_string(),"max_dd_micro":r.max_dd_micro.to_string(),"unresolved":r.unresolved,"halted":r.halted})});
+        serde_json::json!({"state":state,"updated_ms":crypto_hft_engine::status::unix_ms(),"events":self.events,"quotes":self.quotes,"candidates":self.candidates,"core_mean_ns":(self.processing_ns/self.events.max(1)as u128).to_string(),"core_p50_ns_upper":self.core_hist.quantile(50),"core_p95_ns_upper":self.core_hist.quantile(95),"core_p99_ns_upper":self.core_hist.quantile(99),"ingress_p95_ns_upper":self.ingress_hist.quantile(95),"ingress_p99_ns_upper":self.ingress_hist.quantile(99),"paper":p}).to_string()
     }
     fn print(&self) {
         eprintln!("events={} quotes(delta/binance/bybit)={:?} candidates={} core_mean_ns={} core_max_ns={}",
@@ -50,9 +56,15 @@ async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::with_capacity(256*1024, file);
     writer.write_all(journal::MAGIC)?;
-    let (record_tx, record_rx) = sync_mpsc::sync_channel::<Event>(QUEUE);
+    let status_path=env::var_os("HFT_STATUS_PATH").map(std::path::PathBuf::from);
+    if status_path.as_ref().is_some_and(|p|p==std::path::Path::new(path)){return Err("status path must differ from journal".into());}
+    let status_enabled=status_path.is_some();
+    let (record_tx, record_rx) = sync_mpsc::sync_channel::<JournalItem>(QUEUE);
     let disk = thread::spawn(move || -> io::Result<()> {
-        for e in record_rx { journal::write_event(&mut writer, e)?; }
+        for item in record_rx { match item {
+            JournalItem::Event(e)=>journal::write_event(&mut writer,e)?,
+            JournalItem::Status(body)=>if let Some(p)=&status_path{writer.flush()?;crypto_hft_engine::status::atomic_write(p,&body)?;},
+        }}
         writer.flush()?;
         writer.get_ref().sync_all()
     });
@@ -69,11 +81,12 @@ async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<
     let result: Result<()> = loop {
         tokio::select! {
             _ = &mut stop => break Ok(()),
-            _ = report.tick() => { stats.print(); if let Some(p) = &paper { eprintln!("paper: {:?}", p.report()); } },
+            _ = report.tick() => { stats.print(); if let Some(p) = &paper { eprintln!("paper: {:?}", p.report()); } if status_enabled { if let Err(e)=record_tx.try_send(JournalItem::Status(stats.json(paper.as_ref(),"running"))){break Err(format!("status queue: {e}").into());} } },
             finished = tasks.join_next() => break Err(format!("feed terminated: {finished:?}").into()),
             event = rx.recv() => {
                 let Some(e) = event else { break Err("all feeds closed".into()); };
-                if let Err(err) = record_tx.try_send(e) { break Err(format!("journal queue failure: {err}").into()); }
+                if let Err(err) = record_tx.try_send(JournalItem::Event(e)) { break Err(format!("journal queue failure: {err}").into()); }
+                stats.ingress_hist.add(feed::ns(&start).saturating_sub(e.at_ns));
                 if let Some(p) = &mut paper { p.apply(e); }
                 stats.update(&mut engine, e, cfg);
                 if stats.events >= limit { break Ok(()); }
@@ -81,6 +94,7 @@ async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<
         }
     };
     tasks.abort_all();
+    if status_enabled { let _=record_tx.try_send(JournalItem::Status(stats.json(paper.as_ref(),if result.is_ok(){"stopped"}else{"error"}))); }
     drop(record_tx);
     disk.join().map_err(|_| "journal thread panicked")??;
     stats.print();
@@ -102,6 +116,7 @@ fn replay(path: &str, cfg: Config, simulate: bool) -> Result<()> {
         stats.update(&mut engine, e, cfg);
     }
     stats.print();
+    if let Some(out)=env::var_os("HFT_STATUS_PATH"){if std::path::Path::new(&out)==std::path::Path::new(path){return Err("status path must differ from journal".into());}crypto_hft_engine::status::atomic_write(std::path::Path::new(&out),&stats.json(paper.as_ref(),"replay-complete"))?;}
     if let Some(p) = paper { println!("paper (simulated, closed P&L only): {:?}", p.report()); }
     Ok(())
 }

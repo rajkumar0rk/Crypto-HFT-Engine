@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BTC HFT | Research monitor</title>
+<style>
+:root{color-scheme:dark;font:15px system-ui;background:#10151d;color:#e2e8f0}body{max-width:1000px;margin:32px auto;padding:0 18px}h1{font-size:26px;margin-bottom:6px}p{color:#a8b7ca}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px}.tile{border:1px solid #344154;border-radius:8px;padding:16px;background:#192231}.name{color:#9caec3;font-size:13px}.value{font-size:24px;font-variant-numeric:tabular-nums;margin-top:8px;overflow-wrap:anywhere}h2{font-size:18px;margin-top:28px}#health{font-weight:bold}footer{margin-top:28px;color:#a8b7ca;font-size:12px}
+</style>
+<h1>BTC HFT · Research monitor</h1><p id="health">Waiting for status.json</p>
+<h2>Market data &amp; processing</h2><div class="grid" id="market"></div>
+<h2>Paper simulation · Closed P&amp;L only</h2><div class="grid" id="paper"></div>
+<footer>Read-only monitor. No order submission. Histogram values are approximate upper bounds. Simulated fills are not exchange fills; funding and unresolved inventory are excluded.</footer>
+<script>
+const dash=v=>v===null||v===undefined?'—':String(v);
+const money=v=>v===null||v===undefined?'—':(Number(v)/1e6).toFixed(4)+' USD';
+function render(id,items){let root=document.getElementById(id);root.replaceChildren();for(const [k,v] of items){let t=document.createElement('div');t.className='tile';let a=document.createElement('div');a.className='name';a.textContent=k;let b=document.createElement('div');b.className='value';b.textContent=dash(v);t.append(a,b);root.append(t)}}
+async function update(){try{let r=await fetch('status.json',{cache:'no-store'});if(!r.ok)throw Error('HTTP '+r.status);let s=await r.json();let age=(Date.now()-s.updated_ms)/1000;document.getElementById('health').textContent=s.state+' · '+new Date(s.updated_ms).toLocaleString()+(s.state==='running'&&age>25?' · STALE':'');render('market',[['Events',s.events],['Delta quotes',s.quotes[0]],['Binance quotes',s.quotes[1]],['Bybit quotes',s.quotes[2]],['Candidates',s.candidates],['Core mean (ns)',s.core_mean_ns],['Core p95 ≤ ns',s.core_p95_ns_upper],['Core p99 ≤ ns',s.core_p99_ns_upper],['Ingress p95 ≤ ns',s.ingress_p95_ns_upper],['Ingress p99 ≤ ns',s.ingress_p99_ns_upper]]);let p=s.paper;render('paper',p?[['Entries',p.entries],['Closed trades',p.closed],['Wins',p.wins],['Net P&L',money(p.net_micro)],['Fees',money(p.fees_micro)],['Closed drawdown',money(p.max_dd_micro)],['Rejected / expired',p.rejected+' / '+p.expired],['Open inventory',p.unresolved?'UNRESOLVED':'None'],['Risk halt',p.halted?'Yes':'No']]:[['Paper mode','Disabled']]);}catch(e){document.getElementById('health').textContent='Status unavailable: '+e.message;}}
+update();setInterval(update,3000);
+</script></html>
