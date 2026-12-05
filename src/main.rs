@@ -1,0 +1,120 @@
+use crypto_hft_engine::{feed, journal, Config, Engine, Event, Quote, Venue};
+use std::{env, error::Error, fs::{File, OpenOptions}, io::{self, BufReader, BufWriter, Read, Write},
+    sync::{Arc, mpsc as sync_mpsc}, thread, time::Instant};
+use tokio::{sync::mpsc, task::JoinSet};
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const QUEUE: usize = 4096;
+const MAX_RECORDS: u64 = 10_000_000;
+
+fn config() -> Result<Config> {
+    let mut c = Config::default();
+    if let Ok(x) = env::var("HFT_USDT_USD") {
+        c.usdt_usd = crypto_hft_engine::fixed(&x, 6).filter(|v| *v > 0).ok_or("bad HFT_USDT_USD")?;
+    }
+    if let Ok(x) = env::var("HFT_BASIS_MICRO_USD") { c.basis = x.parse()?; }
+    if let Ok(x) = env::var("HFT_FEE_PPM") { c.round_trip_fee_ppm = x.parse()?; }
+    if let Ok(x) = env::var("HFT_EXTRA_COST_PPM") { c.extra_cost_ppm = x.parse()?; }
+    Ok(c)
+}
+#[derive(Default)]
+struct Stats { events: u64, quotes: [u64; 3], candidates: u64, processing_ns: u128, max_ns: u128 }
+impl Stats {
+    fn update(&mut self, engine: &mut Engine, e: Event, cfg: Config) {
+        let begin = Instant::now();
+        let count = engine.apply(e, cfg).iter().flatten().count() as u64;
+        let elapsed = begin.elapsed().as_nanos();
+        self.events += 1;
+        self.quotes[e.venue as usize] += u64::from(e.quote.is_some());
+        self.candidates += count;
+        self.processing_ns += elapsed;
+        self.max_ns = self.max_ns.max(elapsed);
+    }
+    fn print(&self) {
+        eprintln!("events={} quotes(delta/binance/bybit)={:?} candidates={} core_mean_ns={} core_max_ns={}",
+            self.events, self.quotes, self.candidates, self.processing_ns / self.events.max(1) as u128, self.max_ns);
+    }
+}
+async fn capture(path: &str, limit: u64, cfg: Config) -> Result<()> {
+    let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut writer = BufWriter::with_capacity(256*1024, file);
+    writer.write_all(journal::MAGIC)?;
+    let (record_tx, record_rx) = sync_mpsc::sync_channel::<Event>(QUEUE);
+    let disk = thread::spawn(move || -> io::Result<()> {
+        for e in record_rx { journal::write_event(&mut writer, e)?; }
+        writer.flush()?;
+        writer.get_ref().sync_all()
+    });
+    let start = Arc::new(Instant::now());
+    let (tx, mut rx) = mpsc::channel(QUEUE);
+    let mut tasks = JoinSet::new();
+    for v in Venue::ALL { tasks.spawn(feed::run(v, start.clone(), tx.clone())); }
+    drop(tx);
+    let mut engine = Engine::default();
+    let mut stats = Stats::default();
+    let mut report = tokio::time::interval(std::time::Duration::from_secs(10));
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    let result: Result<()> = loop {
+        tokio::select! {
+            _ = &mut stop => break Ok(()),
+            _ = report.tick() => stats.print(),
+            finished = tasks.join_next() => break Err(format!("feed terminated: {finished:?}").into()),
+            event = rx.recv() => {
+                let Some(e) = event else { break Err("all feeds closed".into()); };
+                if let Err(err) = record_tx.try_send(e) { break Err(format!("journal queue failure: {err}").into()); }
+                stats.update(&mut engine, e, cfg);
+                if stats.events >= limit { break Ok(()); }
+            }
+        }
+    };
+    tasks.abort_all();
+    drop(record_tx);
+    disk.join().map_err(|_| "journal thread panicked")??;
+    stats.print();
+    result
+}
+fn replay(path: &str, cfg: Config) -> Result<()> {
+    let mut file = BufReader::with_capacity(256*1024, File::open(path)?);
+    let mut header = [0; 8]; file.read_exact(&mut header)?;
+    if &header != journal::MAGIC { return Err("unsupported journal".into()); }
+    let mut engine = Engine::default();
+    let mut stats = Stats::default();
+    let mut previous = 0;
+    while let Some(e) = journal::read_event(&mut file)? {
+        if e.at_ns < previous { return Err("non-monotonic journal".into()); }
+        previous = e.at_ns;
+        stats.update(&mut engine, e, cfg);
+    }
+    stats.print();
+    Ok(())
+}
+fn bench(n: u64) {
+    let mut engine = Engine::default();
+    let cfg = Config { usdt_usd: 1_000_000, ..Config::default() };
+    let start = Instant::now();
+    let mut count = 0;
+    for i in 0..n {
+        let venue = Venue::ALL[(i % 3) as usize];
+        let bid = if venue == Venue::Delta { 50_000_000_000 } else { 50_100_000_000 };
+        let event = Event { venue, at_ns: i, quote: Some(Quote { bid, ask: bid+500_000,
+            bid_size: 100_000, ask_size: 100_000, exchange_ns: i, received_ns: i, sequence: i }) };
+        count += std::hint::black_box(engine.apply(std::hint::black_box(event), cfg)).iter().flatten().count();
+    }
+    let elapsed = start.elapsed().as_nanos();
+    println!("synthetic core events={n} candidates={count} elapsed_ns={elapsed} mean_ns={:.2}", elapsed as f64 / n.max(1) as f64);
+}
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("capture") => {
+            let path = args.get(2).ok_or("capture PATH [MAX_RECORDS]")?;
+            let limit: u64 = args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(MAX_RECORDS);
+            if limit == 0 || limit > MAX_RECORDS { return Err("record count must be 1..=10000000".into()); }
+            capture(path, limit, config()?).await
+        }
+        Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?),
+        Some("bench") => { bench(args.get(2).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000)); Ok(()) }
+        _ => { println!("crypto-hft-engine capture PATH [MAX_RECORDS] | replay PATH | bench [EVENTS]"); Ok(()) }
+    }
+}

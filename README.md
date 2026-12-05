@@ -1,3 +1,44 @@
 # Crypto-HFT-Engine
 
-BTC-only low-latency Rust research engine. Public production market data; paper research only. No authenticated order submission. See project documentation as implementation progresses.
+BTC-only public market data and low-latency convergence research, written in Rust. **Read-only: no private API keys, order submission, or claimed paper fills.**
+
+## Run
+Requires Rust 1.85+ and network access to production public WebSockets.
+
+```sh
+cargo test
+cargo build --release
+mkdir -p data
+./target/release/crypto-hft-engine capture data/btc.ticks 1000000
+./target/release/crypto-hft-engine replay data/btc.ticks
+./target/release/crypto-hft-engine bench 1000000
+```
+
+Capture creates a new file only; Ctrl+C drains the bounded journal queue and flushes. Default maximum is 10 million records (~580 MB plus header). A full queue terminates the run rather than silently dropping events. Use external process supervision and disk quotas; capture does not rotate files automatically. Journals from separate runs have distinct monotonic time origins and must not be concatenated.
+
+## Design
+- One Tokio runtime thread, three public WebSockets, and one buffered journal writer thread.
+- BTCUSD Delta India L1, BTCUSDT Binance USD-M book ticker, BTCUSDT Bybit linear L1. No candles or REST polling.
+- Fixed-point micro-price units, native venue size units scaled by 1e8 (Delta contracts are NOT BTC quantities).
+- Local monotonic nanosecond receive timestamps, source timestamps normalized to ns, fixed-size 58-byte records, deterministic replay in journal order.
+- Fixed three-slot quote state; no per-event core allocations; bounded event/journal queues; stale quote and inter-feed skew rejection; invalidate on disconnect; exponential reconnect backoff.
+- Core latency benchmark excludes sockets, TLS, decoding, queueing and disk; actual end-to-end latency and RSS must be measured on target hardware.
+
+## Research signal
+The two reference-vs-Delta directional convergence detectors compare reference bid/ask with the executable Delta side and subtract assumed round-trip fees and a cost buffer. They do not predict or guarantee convergence, and candidate counts are NOT trade counts. Signals are disabled by default because USD and USDT differ.
+
+For a controlled hypothesis only, use explicit conversion and expected basis (micro-USD):
+```sh
+HFT_USDT_USD=1.0 HFT_BASIS_MICRO_USD=0 HFT_FEE_PPM=1180 HFT_EXTRA_COST_PPM=100 ./target/release/crypto-hft-engine replay data/btc.ticks
+```
+The 1180 ppm is an assumed 0.05% taker fee per side plus 18% GST; verify current account rates. No Scalper Offer assumed. Funding, actual depth, dynamic FX/basis, fill latency, execution and liquidation are not modeled. Static FX is not suitable for automated live decisions. Source sequence numbers are not assumed contiguous on L1.
+
+## Official protocol references
+- https://docs.delta.exchange/ (ob_l1, new public endpoint; published 100 ms interval)
+- https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/Individual-Symbol-Book-Ticker-Streams
+- https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook
+
+## Milestones
+- M1-M3: first implementation of public L1 adapters, normalized recording, top-of-book state.
+- M4-M6: synthetic core benchmark, quote replay, two fee-aware convergence signal detectors implemented initially.
+- Pending: CI/live protocol smoke verification, lockfile, raw trade ticks and full depth with sequence recovery, persistent UTC anchors, end-to-end histograms, dynamic FX/basis, more strategies, fill simulator with latency/depth/funding/fees, risk and authenticated execution (disabled until separately validated), dashboard and production resource benchmark.
