@@ -68,11 +68,16 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
     }
 }
 pub async fn capture(path:&str,seconds:u64)->Result<(),Box<dyn std::error::Error>> {
+    capture_with_paper(path,seconds,None).await
+}
+pub type PaperOptions=(crate::Config,crate::paper::PaperConfig,crate::strategy::Strategy,bool);
+pub async fn capture_with_paper(path:&str,seconds:u64,options:Option<PaperOptions>)->Result<(),Box<dyn std::error::Error>> {
     if seconds==0 || seconds>86_400 {return Err("duration must be 1..86400 seconds".into());}
     let mut w=BufWriter::with_capacity(256*1024,OpenOptions::new().write(true).create_new(true).open(path)?);
     let start=Arc::new(Instant::now());
     let utc=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos().try_into().map_err(|_|"UTC overflow")?;
     w.write_all(b"HFTRAW01")?; w.write_all(&u64::to_le_bytes(utc))?;
+    let mut paper=match options{Some((c,p,s,fx))=>Some(crate::rawpaper::Session::new(utc,c,p,s,fx)?),None=>None};
     let (disk_tx,mut disk_rx)=mpsc::channel::<Frame>(QUEUE);
     let disk=std::thread::spawn(move||->io::Result<u64>{
         let mut total=16;
@@ -101,16 +106,18 @@ pub async fn capture(path:&str,seconds:u64)->Result<(),Box<dyn std::error::Error
             f=rx.recv()=>{
                 let Some(f)=f else{break Err("raw sources closed".into());};
                 if f.bytes.is_empty(){gaps[f.source as usize]+=1;}else{count[f.source as usize]+=1;}
+                if let Some(p)=&mut paper{if let Err(e)=p.apply(f.source,f.at,&f.bytes){break Err(e);}}
                 match tokio::time::timeout(Duration::from_secs(2),disk_tx.send(f)).await{Ok(Ok(()))=>{},Ok(Err(e))=>break Err(format!("raw disk queue: {e}").into()),Err(_)=>break Err("raw disk backpressure exceeded 2s".into())}
             }
         }
     };
     tasks.abort_all();while tasks.join_next().await.is_some(){}
     // On a normal timed stop, flush frames already accepted by the ingress queue.
-    if outcome.is_ok(){while let Ok(f)=rx.try_recv(){if f.bytes.is_empty(){gaps[f.source as usize]+=1;}else{count[f.source as usize]+=1;}disk_tx.send(f).await.map_err(|e|format!("raw drain: {e}"))?;}}
+    if outcome.is_ok(){while let Ok(f)=rx.try_recv(){if f.bytes.is_empty(){gaps[f.source as usize]+=1;}else{count[f.source as usize]+=1;}if let Some(p)=&mut paper{p.apply(f.source,f.at,&f.bytes)?;}disk_tx.send(f).await.map_err(|e|format!("raw drain: {e}"))?;}}
     drop(disk_tx);
     let bytes=disk.join().map_err(|_|"raw writer panicked")??;
     println!("raw frames={count:?} disconnects={gaps:?} bytes={bytes}");
+    if let Some(p)=paper{p.print(false);}
     outcome
 }
 

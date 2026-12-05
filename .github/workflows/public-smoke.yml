@@ -45,6 +45,8 @@ jobs:
         run: |
           ./target/release/crypto-hft-engine raw-paper raw.ticks
           HFT_MAKER_FEE_PPM=236 HFT_STRATEGY=imbalance ./target/release/crypto-hft-engine raw-paper raw.ticks
+      - name: Exercise live dynamic-FX paper mode
+        run: ./target/release/crypto-hft-engine live-raw-paper live-raw.ticks 10
       - uses: actions/upload-artifact@v4
         if: always()
         with:

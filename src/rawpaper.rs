@@ -25,47 +25,67 @@ fn next_settlement(lines:&mut std::io::Lines<BufReader<File>>)->R<Option<Settlem
     let s=Settlement{utc:v.next().ok_or("missing funding time")?.parse()?,rate:v.next().ok_or("missing funding rate")?.parse()?,mark:fixed(v.next().ok_or("missing funding mark")?,6).ok_or("invalid mark")?};
     if v.next().is_some()||s.mark<=0||s.rate.unsigned_abs()>100_000{return Err("bad funding row".into());}Ok(Some(s))
 }
+pub struct Session{
+    paper:Paper,strategy:Strategy,dynamic_fx:bool,last_fx:Option<u64>,last:u64,
+    trades:u64,quotes:u64,fx_count:u64,funding_count:u64,
+}
+impl Session{
+    pub fn new(anchor:u64,cfg:Config,p:PaperConfig,strategy:Strategy,dynamic_fx:bool)->R<Self>{
+        let mut paper=Paper::with_strategy(cfg,p,strategy)?;paper.set_anchor(anchor);
+        if dynamic_fx{paper.set_fx(0);}
+        Ok(Self{paper,strategy,dynamic_fx,last_fx:None,last:0,trades:0,quotes:0,fx_count:0,funding_count:0})
+    }
+    pub fn apply(&mut self,source:u8,at:u64,data:&[u8])->R<()>{
+        if source>3||data.len()>MAX_FRAME{return Err("invalid raw frame".into());}
+        if at<self.last{return Err("regressing raw timestamp".into());}
+        self.last=at;
+        if self.dynamic_fx&&self.last_fx.is_some_and(|t|at.saturating_sub(t)>FX_MAX_AGE){self.paper.set_fx(0);self.last_fx=None;}
+        let venue=match source{0=>Venue::Delta,1=>Venue::Binance,3=>Venue::Bybit,_=>return Ok(())};
+        if data.is_empty(){
+            if source==0&&self.dynamic_fx{self.paper.set_fx(0);self.last_fx=None;}
+            self.paper.apply(Event{venue,at_ns:at,quote:None});return Ok(());
+        }
+        let s=std::str::from_utf8(data)?;
+        if source==0{
+            let v:Value=serde_json::from_str(s)?;
+            if let Some(f)=fx(&v){self.fx_count+=1;if self.dynamic_fx{self.paper.set_fx(f);self.last_fx=Some(at);}}
+            if let Some(t)=delta_trade(&v,at){self.trades+=1;self.paper.trade(t);return Ok(());}
+        }
+        let quote=if source==1{
+            let v:Value=serde_json::from_str(s)?;v.get("data").and_then(|d|feed::parse(venue,&d.to_string(),at))
+        }else{feed::parse(venue,s,at)};
+        if let Some(q)=quote{self.quotes+=1;self.paper.apply(Event{venue,at_ns:at,quote:Some(q)});}
+        Ok(())
+    }
+    pub fn funding(&mut self,at:u64,rate:i64,mark:i64)->R<()>{self.paper.funding(at,rate,mark)?;self.funding_count+=1;Ok(())}
+    pub fn print(&self,funding_file:bool){
+        println!("raw paper strategy={:?} quotes={} delta_trades={} fx_updates={} settlements={} funding_file={} report={:?}",self.strategy,self.quotes,self.trades,self.fx_count,self.funding_count,funding_file,self.paper.report());
+    }
+}
 pub fn replay(path:&str,cfg:Config,p:PaperConfig,strategy:Strategy,funding:Option<&str>,dynamic_fx:bool)->R<()>{
     let mut r=BufReader::with_capacity(256*1024,File::open(path)?);
     let mut head=[0u8;16];r.read_exact(&mut head)?;
     if &head[..8]!=b"HFTRAW01"{return Err("invalid raw journal".into());}
     let anchor=u64::from_le_bytes(head[8..].try_into()?);
-    let mut paper=Paper::with_strategy(cfg,p,strategy)?;paper.set_anchor(anchor);
-    if dynamic_fx{paper.set_fx(0);}
+    let mut session=Session::new(anchor,cfg,p,strategy,dynamic_fx)?;
     let mut funding_lines=match funding{Some(f)=>Some(BufReader::new(File::open(f)?).lines()),None=>None};
     let mut settlement=match &mut funding_lines{Some(l)=>next_settlement(l)?,None=>None};
     let mut last_settlement=None;
-    let mut last=0;let mut last_fx=None;let mut trades=0;let mut quotes=0;let mut fx_count=0;let mut funding_count=0;
     let mut data=Vec::new();
     loop{
         let mut h=[0u8;13];if r.read(&mut h[..1])?==0{break;}r.read_exact(&mut h[1..])?;
-        let source=h[0];if source>3{return Err("invalid raw source".into());}
-        let at=u64::from_le_bytes(h[1..9].try_into()?);if at<last{return Err("regressing raw timestamp".into());}last=at;
+        let source=h[0];let at=u64::from_le_bytes(h[1..9].try_into()?);
         let len=u32::from_le_bytes(h[9..].try_into()?)as usize;if len>MAX_FRAME{return Err("oversized raw frame".into());}
         data.resize(len,0);r.read_exact(&mut data)?;
-        // Settlement rows are known ex-post inputs, never available to signals.
         while let Some(s)=settlement.filter(|s|s.utc<=anchor.saturating_add(at)){
             if last_settlement.is_some_and(|x|s.utc<=x){return Err("funding file not strictly sorted".into());}
             last_settlement=Some(s.utc);
-            if s.utc>=anchor{paper.funding(s.utc-anchor,s.rate,s.mark)?;funding_count+=1;}
+            if s.utc>=anchor{session.funding(s.utc-anchor,s.rate,s.mark)?;}
             settlement=next_settlement(funding_lines.as_mut().unwrap())?;
         }
-        if dynamic_fx&&last_fx.is_some_and(|t|at.saturating_sub(t)>FX_MAX_AGE){paper.set_fx(0);last_fx=None;}
-        let venue=match source{0=>Venue::Delta,1=>Venue::Binance,3=>Venue::Bybit,_=>continue};
-        if len==0{if source==0&&dynamic_fx{paper.set_fx(0);last_fx=None;}paper.apply(Event{venue,at_ns:at,quote:None});continue;}
-        let s=std::str::from_utf8(&data)?;
-        if source==0{
-            let v:Value=serde_json::from_str(s)?;
-            if let Some(f)=fx(&v){fx_count+=1;if dynamic_fx{paper.set_fx(f);last_fx=Some(at);}}
-            if let Some(t)=delta_trade(&v,at){trades+=1;paper.trade(t);continue;}
-        }
-        let quote=if source==1{
-            let v:Value=serde_json::from_str(s)?;v.get("data").and_then(|d|feed::parse(venue,&d.to_string(),at))
-        }else{feed::parse(venue,s,at)};
-        if let Some(q)=quote{quotes+=1;paper.apply(Event{venue,at_ns:at,quote:Some(q)});}
+        session.apply(source,at,&data)?;
     }
-    println!("raw paper strategy={strategy:?} quotes={quotes} delta_trades={trades} fx_updates={fx_count} settlements={funding_count} funding_file={} report={:?}",funding.is_some(),paper.report());
-    Ok(())
+    session.print(funding.is_some());Ok(())
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn documented_trade_and_fx(){
     let v:Value=serde_json::from_str(r#"{"p":"72141.5","r":"m","s":1.0,"sy":"BTCUSD","t":1775800366578410,"ts":1775800367003029,"type":"trades"}"#).unwrap();
