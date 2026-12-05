@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 pub mod feed;
 pub mod journal;
+pub mod paper;
+pub mod depth;
 
 pub const PRICE_SCALE: i64 = 1_000_000;
 pub const SIZE_SCALE: i64 = 100_000_000;

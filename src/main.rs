@@ -1,4 +1,4 @@
-use crypto_hft_engine::{feed, journal, Config, Engine, Event, Quote, Venue};
+use crypto_hft_engine::{feed, journal, paper::{Paper, PaperConfig}, Config, Engine, Event, Quote, Venue};
 use std::{env, error::Error, fs::{File, OpenOptions}, io::{self, BufReader, BufWriter, Read, Write},
     sync::{Arc, mpsc as sync_mpsc}, thread, time::Instant};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -73,19 +73,22 @@ async fn capture(path: &str, limit: u64, cfg: Config) -> Result<()> {
     stats.print();
     result
 }
-fn replay(path: &str, cfg: Config) -> Result<()> {
+fn replay(path: &str, cfg: Config, simulate: bool) -> Result<()> {
     let mut file = BufReader::with_capacity(256*1024, File::open(path)?);
     let mut header = [0; 8]; file.read_exact(&mut header)?;
     if &header != journal::MAGIC { return Err("unsupported journal".into()); }
     let mut engine = Engine::default();
     let mut stats = Stats::default();
     let mut previous = 0;
+    let mut paper = if simulate { Some(Paper::new(cfg, PaperConfig::default())?) } else { None };
     while let Some(e) = journal::read_event(&mut file)? {
         if e.at_ns < previous { return Err("non-monotonic journal".into()); }
         previous = e.at_ns;
+        if let Some(p) = &mut paper { p.apply(e); }
         stats.update(&mut engine, e, cfg);
     }
     stats.print();
+    if let Some(p) = paper { println!("paper (simulated, closed P&L only): {:?}", p.report()); }
     Ok(())
 }
 fn bench(n: u64) {
@@ -113,8 +116,9 @@ async fn main() -> Result<()> {
             if limit == 0 || limit > MAX_RECORDS { return Err("record count must be 1..=10000000".into()); }
             capture(path, limit, config()?).await
         }
-        Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?),
+        Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?, false),
+        Some("paper") => replay(args.get(2).ok_or("paper PATH")?, config()?, true),
         Some("bench") => { bench(args.get(2).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000)); Ok(()) }
-        _ => { println!("crypto-hft-engine capture PATH [MAX_RECORDS] | replay PATH | bench [EVENTS]"); Ok(()) }
+        _ => { println!("crypto-hft-engine capture PATH [MAX_RECORDS] | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
     }
 }
