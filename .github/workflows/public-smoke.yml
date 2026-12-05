@@ -16,11 +16,7 @@ jobs:
       - name: Collect 30 seconds of actual public quotes
         shell: bash
         run: |
-          set +e
-          HFT_STATUS_PATH=status.json timeout --signal=INT --kill-after=10s 30s /usr/bin/time -v ./target/release/crypto-hft-engine capture smoke.ticks 100000 2>&1 | tee smoke.log
-          rc=${PIPESTATUS[0]}
-          set -e
-          test "$rc" -eq 0 || test "$rc" -eq 124
+          HFT_STATUS_PATH=status.json /usr/bin/time -v ./target/release/crypto-hft-engine capture smoke.ticks 100000 30 2>&1 | tee smoke.log
           ./target/release/crypto-hft-engine replay smoke.ticks
           python3 - <<'PY'
           import re

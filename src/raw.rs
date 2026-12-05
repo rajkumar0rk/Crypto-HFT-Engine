@@ -1,7 +1,7 @@
 //! Optional raw research recorder. Never sends orders or uses credentials.
 use crate::{depth::Book, feed};
 use futures_util::{SinkExt, StreamExt};
-use std::{fs::OpenOptions, io::{self, BufWriter, Write}, sync::{Arc,mpsc as sync}, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
+use std::{fs::OpenOptions, io::{self, BufWriter, Write}, sync::Arc, time::{Duration,Instant,SystemTime,UNIX_EPOCH}};
 use tokio::{sync::mpsc,task::JoinSet};
 use tokio_tungstenite::{connect_async_with_config,tungstenite::{Message,protocol::WebSocketConfig}};
 const MAX_FRAME: usize = 512*1024;
@@ -42,7 +42,7 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
                                     // Verify Delta depth before trusting subsequent updates.
                                     // Save every delivered text frame, including a corrupt frame for audit.
                                     let broken = s.id==0 && raw.contains("\"ob_updates\"") && raw.contains("\"action\"") && book.apply(raw.as_ref()).is_err();
-                                    tx.try_send(Frame{source:s.id,at,bytes:raw.as_bytes().to_vec()}).map_err(|e|format!("raw queue: {e}"))?;
+                                    tokio::time::timeout(Duration::from_secs(2),tx.send(Frame{source:s.id,at,bytes:raw.as_bytes().to_vec()})).await.map_err(|_|"raw ingress backpressure exceeded 2s")?.map_err(|e|format!("raw queue: {e}"))?;
                                     if broken { eprintln!("Delta depth integrity failure; reconnecting for snapshot"); break; }
                                 }
                                 Some(Ok(Message::Ping(p)))=>{
@@ -62,7 +62,7 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
             }
         }
         // Zero-length frame is an explicit connection boundary; never bridge depth gaps.
-        tx.try_send(Frame{source:s.id,at:feed::ns(&start),bytes:Vec::new()}).map_err(|e|format!("raw gap queue: {e}"))?;
+        tokio::time::timeout(Duration::from_secs(2),tx.send(Frame{source:s.id,at:feed::ns(&start),bytes:Vec::new()})).await.map_err(|_|"raw gap backpressure exceeded 2s")?.map_err(|e|format!("raw gap queue: {e}"))?;
         tokio::time::sleep(Duration::from_secs(delay)).await;
         delay=(delay*2).min(30);
     }
@@ -73,10 +73,10 @@ pub async fn capture(path:&str,seconds:u64)->Result<(),Box<dyn std::error::Error
     let start=Arc::new(Instant::now());
     let utc=SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos().try_into().map_err(|_|"UTC overflow")?;
     w.write_all(b"HFTRAW01")?; w.write_all(&u64::to_le_bytes(utc))?;
-    let (disk_tx,disk_rx)=sync::sync_channel::<Frame>(QUEUE);
+    let (disk_tx,mut disk_rx)=mpsc::channel::<Frame>(QUEUE);
     let disk=std::thread::spawn(move||->io::Result<u64>{
         let mut total=16;
-        for f in disk_rx{
+        while let Some(f)=disk_rx.blocking_recv(){
             let len=f.bytes.len() as u32;
             let next=total+13+len as u64;
             if next>LIMIT {return Err(io::Error::other("raw capture reached 512 MiB limit"));}
@@ -101,11 +101,14 @@ pub async fn capture(path:&str,seconds:u64)->Result<(),Box<dyn std::error::Error
             f=rx.recv()=>{
                 let Some(f)=f else{break Err("raw sources closed".into());};
                 if f.bytes.is_empty(){gaps[f.source as usize]+=1;}else{count[f.source as usize]+=1;}
-                if let Err(e)=disk_tx.try_send(f){break Err(format!("raw disk queue: {e}").into());}
+                match tokio::time::timeout(Duration::from_secs(2),disk_tx.send(f)).await{Ok(Ok(()))=>{},Ok(Err(e))=>break Err(format!("raw disk queue: {e}").into()),Err(_)=>break Err("raw disk backpressure exceeded 2s".into())}
             }
         }
     };
-    tasks.abort_all();drop(disk_tx);
+    tasks.abort_all();while tasks.join_next().await.is_some(){}
+    // On a normal timed stop, flush frames already accepted by the ingress queue.
+    if outcome.is_ok(){while let Ok(f)=rx.try_recv(){if f.bytes.is_empty(){gaps[f.source as usize]+=1;}else{count[f.source as usize]+=1;}disk_tx.send(f).await.map_err(|e|format!("raw drain: {e}"))?;}}
+    drop(disk_tx);
     let bytes=disk.join().map_err(|_|"raw writer panicked")??;
     println!("raw frames={count:?} disconnects={gaps:?} bytes={bytes}");
     outcome

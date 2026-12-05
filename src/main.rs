@@ -51,7 +51,7 @@ impl Stats {
             self.events, self.quotes, self.candidates, self.processing_ns / self.events.max(1) as u128, self.max_ns);
     }
 }
-async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<()> {
+async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool, seconds:Option<u64>) -> Result<()> {
     let mut paper = if simulate { Some(paper_engine(cfg)?) } else { None };
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::with_capacity(256*1024, file);
@@ -78,9 +78,12 @@ async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<
     let mut report = tokio::time::interval(std::time::Duration::from_secs(10));
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
+    let deadline=async {match seconds{Some(s)=>tokio::time::sleep(std::time::Duration::from_secs(s)).await,None=>std::future::pending::<()>().await}};
+    tokio::pin!(deadline);
     let result: Result<()> = loop {
         tokio::select! {
             _ = &mut stop => break Ok(()),
+            _ = &mut deadline => break Ok(()),
             _ = report.tick() => { stats.print(); if let Some(p) = &paper { eprintln!("paper: {:?}", p.report()); } if status_enabled { if let Err(e)=record_tx.try_send(JournalItem::Status(stats.json(paper.as_ref(),"running"))){break Err(format!("status queue: {e}").into());} } },
             finished = tasks.join_next() => break Err(format!("feed terminated: {finished:?}").into()),
             event = rx.recv() => {
@@ -145,13 +148,15 @@ async fn main() -> Result<()> {
             let path = args.get(2).ok_or("capture PATH [MAX_RECORDS]")?;
             let limit: u64 = args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(MAX_RECORDS);
             if limit == 0 || limit > MAX_RECORDS { return Err("record count must be 1..=10000000".into()); }
-            capture(path, limit, config()?, args[1] == "live-paper").await
+            let seconds:Option<u64>=args.get(4).map(|x|x.parse()).transpose()?;
+            if seconds.is_some_and(|s|s==0 || s>86400){return Err("duration must be 1..86400 seconds".into());}
+            capture(path, limit, config()?, args[1] == "live-paper",seconds).await
         }
         Some("raw-capture") => crypto_hft_engine::raw::capture(args.get(2).ok_or("raw-capture PATH [SECONDS]")?, args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(60)).await,
         Some("raw-to-l1") => crypto_hft_engine::raw::convert(args.get(2).ok_or("raw-to-l1 INPUT OUTPUT")?,args.get(3).ok_or("raw-to-l1 INPUT OUTPUT")?),
         Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?, false),
         Some("paper") => replay(args.get(2).ok_or("paper PATH")?, config()?, true),
         Some("bench") => { bench(args.get(2).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000)); Ok(()) }
-        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] | raw-capture PATH [SECONDS] | raw-to-l1 INPUT OUTPUT | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
+        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] [SECONDS] | raw-capture PATH [SECONDS] | raw-to-l1 INPUT OUTPUT | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
     }
 }
