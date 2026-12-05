@@ -32,11 +32,19 @@ jobs:
           assert min(counts)>0, 'One or more venues delivered no valid quotes; investigate runner region, endpoint or parser'
           PY
       - name: Collect raw public feed frames
+        if: always() && !cancelled()
         run: ./target/release/crypto-hft-engine raw-capture raw.ticks 15
       - name: Convert raw quote journal and replay
+        if: always() && !cancelled()
         run: |
           ./target/release/crypto-hft-engine raw-to-l1 raw.ticks raw-l1.ticks
-          ./target/release/crypto-hft-engine replay raw-l1.ticks
+          ./target/release/crypto-hft-engine replay raw-l1.ticks 2>&1 | tee raw-replay.log
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+          m = re.search(r'quotes\(delta/binance/bybit\)=\[(\d+), (\d+), (\d+)\]',Path("raw-replay.log").read_text())
+          assert m and min(map(int,m.groups()))>0, "Incomplete raw L1 coverage"
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:

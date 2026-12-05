@@ -137,6 +137,8 @@ fn bench(n: u64) {
 }
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
+    // Explicit provider selection avoids a TLS initialization panic when transitive features overlap.
+    if rustls::crypto::CryptoProvider::get_default().is_none(){rustls::crypto::ring::default_provider().install_default().map_err(|_|"TLS provider initialization failed")?;}
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("capture") | Some("live-paper") => {

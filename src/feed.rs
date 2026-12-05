@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::{sync::Arc, time::{Duration, Instant}};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async_with_config, tungstenite::{Message,protocol::WebSocketConfig}};
 
 pub fn endpoint(v: Venue) -> &'static str {
     match v {
@@ -65,7 +65,9 @@ pub async fn run(v: Venue, start: Arc<Instant>, tx: mpsc::Sender<Event>) -> Resu
     let mut backoff = 1;
     loop {
         let mut valid = false;
-        let connected = tokio::time::timeout(Duration::from_secs(10), connect_async(endpoint(v))).await;
+        let cfg=WebSocketConfig::default().max_message_size(Some(256*1024)).max_frame_size(Some(256*1024));
+        let connected = tokio::time::timeout(Duration::from_secs(10), connect_async_with_config(endpoint(v),Some(cfg),true)).await;
+        match &connected { Ok(Err(e))=>eprintln!("{v:?} public connection failed: {e}"),Err(_)=>eprintln!("{v:?} public connection timed out"),_=>{} }
         if let Ok(Ok((mut ws, _))) = connected {
             let sub = match v {
                 Venue::Delta => Some(r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD"]}]}}"#),
@@ -94,7 +96,8 @@ pub async fn run(v: Venue, start: Arc<Instant>, tx: mpsc::Sender<Event>) -> Resu
                                 Some(Ok(Message::Ping(p))) => {
                                     if !matches!(tokio::time::timeout(Duration::from_secs(5), ws.send(Message::Pong(p))).await, Ok(Ok(()))) { break; }
                                 }
-                                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                                Some(Err(e)) => { eprintln!("{v:?} websocket read: {e}"); break; }
+                                Some(Ok(Message::Close(_))) | None => break,
                                 _ => {}
                             }
                         }

@@ -20,7 +20,9 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
     let mut delay=1;
     loop {
         let cfg=WebSocketConfig::default().max_message_size(Some(MAX_FRAME)).max_frame_size(Some(MAX_FRAME));
-        if let Ok(Ok((mut ws,_)))=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(s.url,Some(cfg),true)).await {
+        let connected=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(s.url,Some(cfg),true)).await;
+        match &connected{Ok(Err(e))=>eprintln!("raw source {} connection failed: {e}",s.id),Err(_)=>eprintln!("raw source {} connection timed out",s.id),_=>{}}
+        if let Ok(Ok((mut ws,_)))=connected {
             let mut book=Book::default();
             let mut heartbeat=tokio::time::interval(Duration::from_secs(10));
             let mut seen=Instant::now();
@@ -41,7 +43,7 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
                                     // Save every delivered text frame, including a corrupt frame for audit.
                                     let broken = s.id==0 && raw.contains("\"ob_updates\"") && raw.contains("\"action\"") && book.apply(raw.as_ref()).is_err();
                                     tx.try_send(Frame{source:s.id,at,bytes:raw.as_bytes().to_vec()}).map_err(|e|format!("raw queue: {e}"))?;
-                                    if broken { break; }
+                                    if broken { eprintln!("Delta depth integrity failure; reconnecting for snapshot"); break; }
                                 }
                                 Some(Ok(Message::Ping(p)))=>{
                                     if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))) {break;}
