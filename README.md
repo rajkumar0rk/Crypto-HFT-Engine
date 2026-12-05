@@ -81,3 +81,9 @@ HFT_STATUS_PATH=data/status.json HFT_STRATEGY=imbalance ./target/release/crypto-
 ```
 
 Status includes approximate power-of-two core and ingress latency percentiles. Ingress means userspace frame delivery to core entry, not exchange-to-host delay. Dashboard polls every three seconds and marks running status stale after 25 seconds. Public smoke workflow separately verifies real quote delivery and raw capture (may fail due to GitHub runner geographic restrictions). CI measures synthetic core process RSS with GNU time. Neither is a substitute for target VPS soak testing.
+
+### Versioned journals and deployment package
+
+New L1 files use HFTL1V02 magic plus an eight-byte UTC nanosecond anchor followed by the unchanged 58-byte event records. Legacy HFTL1V01 journals remain readable. Raw conversion now preserves the source anchor. This timestamp mapping is a local wall-clock approximation, not proof of exchange-to-host latency.
+
+CI packages a Linux x86_64 binary, SHA256 checksum, service unit, install script and dashboard. Extract the artifact, then run install.sh as root only on the intended VPS. Installation never starts a service automatically. The optional read-only service rotates approximately 58MB quote segments and stops before exceeding a 512MiB data directory budget or falling below 1GiB free disk space. No retention deletion is enabled. Do not use it on a shared live trading VPS without measuring contention first.

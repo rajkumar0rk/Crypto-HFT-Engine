@@ -16,3 +16,15 @@ jobs:
       - run: cargo build --release
       - run: /usr/bin/time -v ./target/release/crypto-hft-engine bench 1000000
       - run: ls -lh target/release/crypto-hft-engine
+      - name: Package Linux binary
+        run: |
+          mkdir -p dist
+          cp target/release/crypto-hft-engine dist/
+          cp deploy/crypto-hft.service deploy/install.sh deploy/capture-loop.sh dist/
+          cp dashboard/index.html dist/
+          (cd dist && sha256sum crypto-hft-engine > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crypto-hft-linux-x86_64
+          path: dist/
+          retention-days: 7

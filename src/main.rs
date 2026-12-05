@@ -1,5 +1,5 @@
 use crypto_hft_engine::{feed, journal, paper::{Paper, PaperConfig}, Config, Engine, Event, Quote, Venue};
-use std::{env, error::Error, fs::{File, OpenOptions}, io::{self, BufReader, BufWriter, Read, Write},
+use std::{env, error::Error, fs::{File, OpenOptions}, io::{self, BufReader, BufWriter, Write},
     sync::{Arc, mpsc as sync_mpsc}, thread, time::Instant};
 use tokio::{sync::mpsc, task::JoinSet};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -55,7 +55,8 @@ async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<
     let mut paper = if simulate { Some(paper_engine(cfg)?) } else { None };
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::with_capacity(256*1024, file);
-    writer.write_all(journal::MAGIC)?;
+    let start = Arc::new(Instant::now());
+    journal::write_header(&mut writer,journal::utc_ns()?)?;
     let status_path=env::var_os("HFT_STATUS_PATH").map(std::path::PathBuf::from);
     if status_path.as_ref().is_some_and(|p|p==std::path::Path::new(path)){return Err("status path must differ from journal".into());}
     let status_enabled=status_path.is_some();
@@ -68,7 +69,6 @@ async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<
         writer.flush()?;
         writer.get_ref().sync_all()
     });
-    let start = Arc::new(Instant::now());
     let (tx, mut rx) = mpsc::channel(QUEUE);
     let mut tasks = JoinSet::new();
     for v in Venue::ALL { tasks.spawn(feed::run(v, start.clone(), tx.clone())); }
@@ -103,8 +103,8 @@ async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<
 }
 fn replay(path: &str, cfg: Config, simulate: bool) -> Result<()> {
     let mut file = BufReader::with_capacity(256*1024, File::open(path)?);
-    let mut header = [0; 8]; file.read_exact(&mut header)?;
-    if &header != journal::MAGIC { return Err("unsupported journal".into()); }
+    let anchor=journal::read_header(&mut file)?;
+    if let Some(utc)=anchor{eprintln!("journal UTC anchor ns={utc}");}
     let mut engine = Engine::default();
     let mut stats = Stats::default();
     let mut previous = 0;

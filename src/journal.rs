@@ -2,6 +2,10 @@ use crate::{Event, Quote, Venue};
 use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 8] = b"HFTL1V01";
+pub const MAGIC_V2: &[u8;8]=b"HFTL1V02";
+pub fn utc_ns()->io::Result<u64>{std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos().try_into().map_err(io::Error::other)}
+pub fn write_header(w:&mut impl Write,anchor:u64)->io::Result<()>{w.write_all(MAGIC_V2)?;w.write_all(&anchor.to_le_bytes())}
+pub fn read_header(r:&mut impl Read)->io::Result<Option<u64>>{let mut magic=[0u8;8];r.read_exact(&mut magic)?;if &magic==MAGIC{return Ok(None);}if &magic!=MAGIC_V2{return Err(io::Error::new(io::ErrorKind::InvalidData,"unsupported journal"));}let mut anchor=[0u8;8];r.read_exact(&mut anchor)?;Ok(Some(u64::from_le_bytes(anchor)))}
 pub const RECORD_BYTES: usize = 58;
 pub fn write_event(w: &mut impl Write, e: Event) -> io::Result<()> {
     let mut bytes = [0u8; RECORD_BYTES];

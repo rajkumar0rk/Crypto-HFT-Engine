@@ -8,9 +8,14 @@ Type=simple
 DynamicUser=yes
 StateDirectory=crypto-hft
 WorkingDirectory=/var/lib/crypto-hft
-ExecStart=/bin/sh -c 'exec /usr/local/bin/crypto-hft-engine capture capture-$(date -u +%%Y%%m%%dT%%H%%M%%S).ticks 10000000'
-Restart=no
+ExecStart=/usr/local/bin/crypto-hft-capture-loop
+Environment=HFT_MAX_KIB=524288
+Environment=HFT_MIN_FREE_KIB=1048576
+Environment=HFT_SEGMENT_RECORDS=1000000
+Restart=on-failure
+RestartSec=15
 KillSignal=SIGINT
+KillMode=control-group
 TimeoutStopSec=20
 NoNewPrivileges=yes
 ProtectSystem=strict

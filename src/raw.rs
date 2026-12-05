@@ -118,7 +118,7 @@ pub fn convert(input:&str,output:&str)->Result<(),Box<dyn std::error::Error>>{
     let mut header=[0u8;16];r.read_exact(&mut header)?;
     if &header[..8]!=b"HFTRAW01"{return Err("invalid raw header".into());}
     let mut w=BufWriter::with_capacity(256*1024,OpenOptions::new().write(true).create_new(true).open(output)?);
-    w.write_all(journal::MAGIC)?;
+    journal::write_header(&mut w,u64::from_le_bytes(header[8..16].try_into()?))?;
     let mut last=0;
     let mut count=0;
     loop{
