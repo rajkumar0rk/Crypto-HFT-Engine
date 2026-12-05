@@ -49,7 +49,7 @@ impl Paper {
     pub fn set_anchor(&mut self,utc:u64){self.anchor=Some(utc);}
     pub fn set_fx(&mut self,fx:i64){
         self.cfg.usdt_usd=fx;
-        if fx<=0 && matches!(self.signals.strategy,Strategy::Convergence|Strategy::Consensus|Strategy::LeadLag|Strategy::SpreadReversion){
+        if fx<=0 && matches!(self.signals.strategy,Strategy::Convergence|Strategy::Consensus|Strategy::LeadLag|Strategy::SpreadReversion|Strategy::TradeLeadLag){
             self.cancel_entry();
         }
     }
@@ -84,6 +84,38 @@ impl Paper {
             }
         }
         Ok(())
+    }
+    pub fn reference_trade_signal(&mut self,venue:Venue,at:u64,trade_price:i64,prior_price:i64){
+        if self.signals.strategy!=Strategy::TradeLeadLag||venue==Venue::Delta||self.cfg.usdt_usd<=0||prior_price<=0||trade_price<=0{return;}
+        let Some(q)=self.engine.quote(venue)else{return;};
+        let Some(d)=self.engine.quote(Venue::Delta)else{return;};
+        if at.checked_sub(q.received_ns).is_none_or(|x|x>self.cfg.max_age_ns)
+            || at.checked_sub(d.received_ns).is_none_or(|x|x>self.cfg.max_age_ns)
+            ||q.received_ns.abs_diff(d.received_ns)>self.cfg.max_skew_ns{return;}
+        let move_ppm=(trade_price as i128-prior_price as i128)*1_000_000/prior_price as i128;
+        let conv=|v:i64|v as i128*self.cfg.usdt_usd as i128/1_000_000-self.cfg.basis as i128;
+        let cost=self.cfg.round_trip_fee_ppm as i128+self.cfg.extra_cost_ppm as i128;
+        let long=(conv(q.bid)-d.ask as i128)*1_000_000/d.ask as i128;
+        let short=(d.bid as i128-conv(q.ask))*1_000_000/d.bid as i128;
+        if move_ppm>=20&&long>cost{self.external_entry(at,Side::Long,d);}
+        if move_ppm<=-20&&short>cost{self.external_entry(at,Side::Short,d);}
+    }
+    pub fn spot_basis_signal(&mut self,at:u64,index:i64){
+        if self.signals.strategy!=Strategy::SpotBasis||index<=0{return;}
+        let Some(d)=self.engine.quote(Venue::Delta)else{return;};
+        if at.checked_sub(d.received_ns).is_none_or(|x|x>self.cfg.max_age_ns){return;}
+        let ref_price=index as i128-self.cfg.basis as i128;
+        let cost=self.cfg.round_trip_fee_ppm as i128+self.cfg.extra_cost_ppm as i128;
+        let long=(ref_price-d.ask as i128)*1_000_000/d.ask as i128;
+        let short=(d.bid as i128-ref_price)*1_000_000/d.bid as i128;
+        if long>cost{self.external_entry(at,Side::Long,d);}
+        if short>cost{self.external_entry(at,Side::Short,d);}
+    }
+    fn external_entry(&mut self,at:u64,side:Side,d:Quote){
+        if at<self.last||self.report.halted||self.position.is_some()||self.resting.is_some()||self.pending.is_some(){return;}
+        self.last=at;
+        let limit=if self.p.maker_fee_ppm.is_some(){if self.anchor.is_none(){return;}Some(if side==Side::Long{d.bid}else{d.ask})}else{None};
+        self.pending=Some(Pending{side,sent:at,limit,ready:at.saturating_add(self.p.latency_ns),expires:at.saturating_add(self.p.order_timeout_ns)});
     }
     fn notional(&self, price: i64) -> i128 {
         price as i128 * self.p.lots as i128 * self.p.btc_per_lot_sats as i128 / SIZE_SCALE as i128

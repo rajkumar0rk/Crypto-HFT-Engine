@@ -27,22 +27,33 @@ fn next_settlement(lines:&mut std::io::Lines<BufReader<File>>)->R<Option<Settlem
 }
 pub struct Session{
     paper:Paper,strategy:Strategy,dynamic_fx:bool,last_fx:Option<u64>,last:u64,
-    trades:u64,quotes:u64,fx_count:u64,funding_count:u64,
+    trades:u64,quotes:u64,fx_count:u64,funding_count:u64,prior_ref:[Option<(u64,i64)>;2],ref_trades:u64,spot_updates:u64,funding_updates:u64,
 }
 impl Session{
     pub fn new(anchor:u64,cfg:Config,p:PaperConfig,strategy:Strategy,dynamic_fx:bool)->R<Self>{
         let mut paper=Paper::with_strategy(cfg,p,strategy)?;paper.set_anchor(anchor);
         if dynamic_fx{paper.set_fx(0);}
-        Ok(Self{paper,strategy,dynamic_fx,last_fx:None,last:0,trades:0,quotes:0,fx_count:0,funding_count:0})
+        Ok(Self{paper,strategy,dynamic_fx,last_fx:None,last:0,trades:0,quotes:0,fx_count:0,funding_count:0,prior_ref:[None;2],ref_trades:0,spot_updates:0,funding_updates:0})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8])->R<()>{
         if source>3||data.len()>MAX_FRAME{return Err("invalid raw frame".into());}
         if at<self.last{return Err("regressing raw timestamp".into());}
         self.last=at;
         if self.dynamic_fx&&self.last_fx.is_some_and(|t|at.saturating_sub(t)>FX_MAX_AGE){self.paper.set_fx(0);self.last_fx=None;}
+        if source==2{
+            if data.is_empty(){self.prior_ref[0]=None;return Ok(());}
+            if self.strategy==Strategy::TradeLeadLag{
+                let v:Value=serde_json::from_slice(data)?;
+                if let Some(d)=v.get("data").filter(|d|d.get("e").and_then(Value::as_str)==Some("aggTrade")&&d.get("s").and_then(Value::as_str)==Some("BTCUSDT")){
+                    if let Some(price)=d.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6)){self.reference(Venue::Binance,at,price);}
+                }
+            }
+            return Ok(());
+        }
         let venue=match source{0=>Venue::Delta,1=>Venue::Binance,3=>Venue::Bybit,_=>return Ok(())};
         if data.is_empty(){
             if source==0&&self.dynamic_fx{self.paper.set_fx(0);self.last_fx=None;}
+            if source==1{self.prior_ref[0]=None;}if source==3{self.prior_ref[1]=None;}
             self.paper.apply(Event{venue,at_ns:at,quote:None});return Ok(());
         }
         let s=std::str::from_utf8(data)?;
@@ -50,6 +61,20 @@ impl Session{
             let v:Value=serde_json::from_str(s)?;
             if let Some(f)=fx(&v){self.fx_count+=1;if self.dynamic_fx{self.paper.set_fx(f);self.last_fx=Some(at);}}
             if let Some(t)=delta_trade(&v,at){self.trades+=1;self.paper.trade(t);return Ok(());}
+            if v.get("type").and_then(Value::as_str)==Some("spot_price")&&v.get("sy").and_then(Value::as_str)==Some(".DEXBTUSD"){
+                if let Some(price)=v.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6)){self.spot_updates+=1;self.paper.spot_basis_signal(at,price);}
+            }
+            if v.get("type").and_then(Value::as_str)==Some("funding_rate")&&v.get("sy").and_then(Value::as_str)==Some("BTCUSD"){self.funding_updates+=1;}
+        }
+        if source==3&&self.strategy==Strategy::TradeLeadLag&&s.contains("publicTrade.BTCUSDT"){
+            let v:Value=serde_json::from_str(s)?;
+            if v.get("topic").and_then(Value::as_str)==Some("publicTrade.BTCUSDT"){
+                if let Some(trades)=v.get("data").and_then(Value::as_array){
+                    for t in trades{if t.get("s").and_then(Value::as_str)==Some("BTCUSDT"){
+                        if let Some(price)=t.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6)){self.reference(Venue::Bybit,at,price);}
+                    }}
+                }
+            }
         }
         let quote=if source==1{
             let v:Value=serde_json::from_str(s)?;v.get("data").and_then(|d|feed::parse(venue,&d.to_string(),at))
@@ -57,9 +82,16 @@ impl Session{
         if let Some(q)=quote{self.quotes+=1;self.paper.apply(Event{venue,at_ns:at,quote:Some(q)});}
         Ok(())
     }
+    fn reference(&mut self,venue:Venue,at:u64,price:i64){
+        let i=if venue==Venue::Binance{0}else{1};
+        if let Some((prev_at,prev_price))=self.prior_ref[i]{
+            if at>prev_at&&at-prev_at<=300_000_000{self.paper.reference_trade_signal(venue,at,price,prev_price);}
+        }
+        self.prior_ref[i]=Some((at,price));self.ref_trades+=1;
+    }
     pub fn funding(&mut self,at:u64,rate:i64,mark:i64)->R<()>{self.paper.funding(at,rate,mark)?;self.funding_count+=1;Ok(())}
     pub fn print(&self,funding_file:bool){
-        println!("raw paper strategy={:?} quotes={} delta_trades={} fx_updates={} settlements={} funding_file={} report={:?}",self.strategy,self.quotes,self.trades,self.fx_count,self.funding_count,funding_file,self.paper.report());
+        println!("raw paper strategy={:?} quotes={} delta_trades={} fx_updates={} settlements={} funding_file={} reference_trades={} spot_updates={} funding_updates={} report={:?}",self.strategy,self.quotes,self.trades,self.fx_count,self.funding_count,funding_file,self.ref_trades,self.spot_updates,self.funding_updates,self.paper.report());
     }
 }
 pub fn replay(path:&str,cfg:Config,p:PaperConfig,strategy:Strategy,funding:Option<&str>,dynamic_fx:bool)->R<()>{

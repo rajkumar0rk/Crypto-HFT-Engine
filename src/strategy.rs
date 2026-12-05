@@ -2,14 +2,14 @@
 use crate::{Candidate,Config,Event,Side,Venue,features::FeatureEngine};
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
 pub enum Strategy {
-    #[default] Convergence, Consensus, Imbalance, Microprice, OrderFlow, Momentum, LeadLag, SpreadReversion,
+    #[default] Convergence, Consensus, Imbalance, Microprice, OrderFlow, Momentum, LeadLag, SpreadReversion, TradeLeadLag, SpotBasis,
 }
 impl Strategy {
     pub fn parse(s:&str)->Option<Self>{
         Some(match s {
             "convergence"=>Self::Convergence,"consensus"=>Self::Consensus,
             "imbalance"=>Self::Imbalance,"microprice"=>Self::Microprice,
-            "orderflow"=>Self::OrderFlow,"momentum"=>Self::Momentum,"leadlag"=>Self::LeadLag,"spread-reversion"=>Self::SpreadReversion,_=>return None,
+            "orderflow"=>Self::OrderFlow,"momentum"=>Self::Momentum,"leadlag"=>Self::LeadLag,"spread-reversion"=>Self::SpreadReversion,"trade-leadlag"=>Self::TradeLeadLag,"spot-basis"=>Self::SpotBasis,_=>return None,
         })
     }
 }
@@ -21,6 +21,7 @@ impl Signals{
         if e.venue==Venue::Delta{self.last_delta=e.quote.filter(|q|q.valid());}
         if e.quote.is_none(){self.basis=None;self.samples=0;self.last_sample=0;}
         let score=match self.strategy{
+            Strategy::TradeLeadLag|Strategy::SpotBasis=>return None,
             Strategy::LeadLag=>{
                 if e.venue==Venue::Delta || cfg.usdt_usd<=0{return None;}
                 let f=f?;

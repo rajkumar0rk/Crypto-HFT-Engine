@@ -1,0 +1,52 @@
+name: BTC research soak
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/soak.yml'
+permissions:
+  contents: read
+jobs:
+  soak:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - run: cargo build --release --bin crypto-hft-engine
+      - name: Two minute normalized live quote capture
+        run: |
+          HFT_STATUS_PATH=soak-status.json /usr/bin/time -v ./target/release/crypto-hft-engine capture soak.ticks 10000000 120 2>&1 | tee quote-soak.log
+          ./target/release/crypto-hft-engine replay soak.ticks
+      - name: One minute live raw paper capture
+        run: |
+          HFT_STRATEGY=trade-leadlag /usr/bin/time -v ./target/release/crypto-hft-engine live-raw-paper soak-raw.ticks 60 2>&1 | tee raw-soak.log
+          ./target/release/crypto-hft-engine raw-to-l1 soak-raw.ticks soak-raw-l1.ticks
+          ./target/release/crypto-hft-engine replay soak-raw-l1.ticks
+      - name: Replay ten independent hypotheses with identical data
+        run: |
+          for s in convergence consensus imbalance microprice orderflow momentum leadlag spread-reversion trade-leadlag spot-basis; do
+            HFT_STRATEGY="$s" ./target/release/crypto-hft-engine raw-paper soak-raw.ticks
+            HFT_STRATEGY="$s" HFT_MAKER_FEE_PPM=236 ./target/release/crypto-hft-engine raw-paper soak-raw.ticks
+          done | tee strategy-soak.log
+      - name: Verify quote coverage
+        run: |
+          python3 - <<'PY'
+          import json
+          with open('soak-status.json') as f: s=json.load(f)
+          assert s['state']=='stopped'
+          assert min(s['quotes'])>0
+          assert s['events']>1000
+          print(s)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: btc-soak-report
+          path: |
+            soak-status.json
+            quote-soak.log
+            raw-soak.log
+            strategy-soak.log
+          retention-days: 7

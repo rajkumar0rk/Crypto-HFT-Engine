@@ -19,7 +19,7 @@ fn paper_config()->Result<(PaperConfig,crypto_hft_engine::strategy::Strategy)>{
     if let Ok(x)=env::var("HFT_MAKER_FEE_PPM"){p.maker_fee_ppm=Some(x.parse()?);}
     Ok((p,strategy))
 }
-fn paper_engine(cfg:Config)->Result<Paper>{let(p,s)=paper_config()?;if p.maker_fee_ppm.is_some(){return Err("maker requires raw-paper trade data".into());}Ok(Paper::with_strategy(cfg,p,s)?)
+fn paper_engine(cfg:Config)->Result<Paper>{let(p,s)=paper_config()?;if p.maker_fee_ppm.is_some()||matches!(s,crypto_hft_engine::strategy::Strategy::TradeLeadLag|crypto_hft_engine::strategy::Strategy::SpotBasis){return Err("selected strategy or maker mode requires raw-paper or live-raw-paper data".into());}Ok(Paper::with_strategy(cfg,p,s)?)
 }
 fn config() -> Result<Config> {
     let mut c = Config::default();
