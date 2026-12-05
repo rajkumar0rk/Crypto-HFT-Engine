@@ -1,4 +1,4 @@
-use crate::{Config, Engine, Event, Quote, Side, Venue, SIZE_SCALE};
+use crate::{Config, Engine, Event, Quote, Side, Venue, SIZE_SCALE, strategy::{Signals,Strategy}};
 #[derive(Clone, Copy, Debug)]
 pub struct PaperConfig {
     pub capital_micro: i64,
@@ -29,18 +29,19 @@ pub struct Report {
     pub unresolved: bool, pub halted: bool,
 }
 pub struct Paper {
-    engine: Engine, cfg: Config, p: PaperConfig,
+    engine: Engine, cfg: Config, p: PaperConfig, signals: Signals,
     pending: Option<Pending>, position: Option<Position>, exit: Option<u64>,
     report: Report, peak: i128, last: u64,
 }
 impl Paper {
-    pub fn new(cfg: Config, p: PaperConfig) -> Result<Self, &'static str> {
+    pub fn new(cfg: Config, p: PaperConfig) -> Result<Self, &'static str> { Self::with_strategy(cfg,p,Strategy::Convergence) }
+    pub fn with_strategy(cfg: Config, p: PaperConfig, strategy:Strategy) -> Result<Self, &'static str> {
         if p.lots == 0 || p.lots > 1000 || p.btc_per_lot_sats == 0 || p.btc_per_lot_sats > 100_000_000
             || p.capital_micro <= 0 || p.loss_limit_micro <= 0 || p.latency_ns == 0
             || p.order_timeout_ns <= p.latency_ns || p.hold_ns == 0 || p.stop_ppm <= 0
             || p.take_ppm <= 0 || p.max_trades == 0 || p.slip_ppm > 100_000
             || cfg.round_trip_fee_ppm > 100_000 { return Err("invalid paper configuration"); }
-        Ok(Self { engine: Engine::default(), cfg, p, pending: None, position: None, exit: None,
+        Ok(Self { engine: Engine::default(), cfg, p, signals:Signals::new(strategy), pending: None, position: None, exit: None,
             report: Report::default(), peak: 0, last: 0 })
     }
     fn notional(&self, price: i64) -> i128 {
@@ -62,6 +63,9 @@ impl Paper {
         if e.at_ns < self.last { self.report.halted = true; self.pending = None; return; }
         self.last = e.at_ns;
         let candidates = self.engine.apply(e, self.cfg);
+        // Never fill on an invalid or regressing quote rejected by the shared engine.
+        let e = Event { quote: self.engine.quote(e.venue).filter(|q|Some(*q)==e.quote), ..e };
+        let side=self.signals.apply(e,self.cfg,candidates);
         if e.quote.is_none() {
             if self.pending.take().is_some() { self.report.expired += 1; }
         }
@@ -94,7 +98,7 @@ impl Paper {
                         self.report.max_dd_micro = self.report.max_dd_micro.max(self.peak - self.report.net_micro);
                         self.position = None; self.exit = None;
                         if self.report.net_micro <= -(self.p.loss_limit_micro as i128)
-                            || self.report.closed >= self.p.max_trades { self.report.halted = true; }
+                            || self.report.max_dd_micro >= self.p.loss_limit_micro as i128 || self.report.closed >= self.p.max_trades { self.report.halted = true; }
                     }
                 }
             }
@@ -118,8 +122,8 @@ impl Paper {
             }
             return;
         }
-        if let Some(c) = candidates.into_iter().flatten().max_by_key(|c| c.edge_ppm) {
-            self.pending = Some(Pending { side: c.side, sent: e.at_ns,
+        if let Some(side) = side {
+            self.pending = Some(Pending { side, sent: e.at_ns,
                 ready: e.at_ns.saturating_add(self.p.latency_ns), expires: e.at_ns.saturating_add(self.p.order_timeout_ns) });
         }
     }

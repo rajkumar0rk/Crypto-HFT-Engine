@@ -5,6 +5,7 @@ pub mod paper;
 pub mod depth;
 pub mod raw;
 pub mod features;
+pub mod strategy;
 
 pub const PRICE_SCALE: i64 = 1_000_000;
 pub const SIZE_SCALE: i64 = 100_000_000;
@@ -69,6 +70,7 @@ pub struct Candidate { pub reference: Venue, pub side: Side, pub edge_ppm: i64 }
 #[derive(Default)]
 pub struct Engine { quotes: [Option<Quote>; 3], last_ns: u64 }
 impl Engine {
+    pub fn quote(&self,v:Venue)->Option<Quote>{self.quotes[v as usize]}
     pub fn apply(&mut self, e: Event, cfg: Config) -> [Option<Candidate>; 2] {
         if e.at_ns < self.last_ns { self.quotes = [None; 3]; return [None; 2]; }
         self.last_ns = e.at_ns;

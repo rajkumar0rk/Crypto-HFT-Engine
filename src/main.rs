@@ -6,6 +6,17 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const QUEUE: usize = 4096;
 const MAX_RECORDS: u64 = 10_000_000;
 
+fn paper_engine(cfg:Config)->Result<Paper>{
+    let s=env::var("HFT_STRATEGY").unwrap_or_else(|_|"convergence".to_owned());
+    let strategy=crypto_hft_engine::strategy::Strategy::parse(&s).ok_or("unknown HFT_STRATEGY")?;
+    let mut p=PaperConfig::default();
+    if let Ok(x)=env::var("HFT_CAPITAL_USD"){p.capital_micro=crypto_hft_engine::fixed(&x,6).ok_or("bad capital")?;}
+    if let Ok(x)=env::var("HFT_LOTS"){p.lots=x.parse()?;}
+    if let Ok(x)=env::var("HFT_LATENCY_MS"){p.latency_ns=x.parse::<u64>()?.checked_mul(1_000_000).ok_or("latency overflow")?;}
+    if let Ok(x)=env::var("HFT_HOLD_MS"){p.hold_ns=x.parse::<u64>()?.checked_mul(1_000_000).ok_or("hold overflow")?;}
+    if let Ok(x)=env::var("HFT_SLIP_PPM"){p.slip_ppm=x.parse()?;}
+    Ok(Paper::with_strategy(cfg,p,strategy)?)
+}
 fn config() -> Result<Config> {
     let mut c = Config::default();
     if let Ok(x) = env::var("HFT_USDT_USD") {
@@ -35,7 +46,7 @@ impl Stats {
     }
 }
 async fn capture(path: &str, limit: u64, cfg: Config, simulate: bool) -> Result<()> {
-    let mut paper = if simulate { Some(Paper::new(cfg, PaperConfig::default())?) } else { None };
+    let mut paper = if simulate { Some(paper_engine(cfg)?) } else { None };
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     let mut writer = BufWriter::with_capacity(256*1024, file);
     writer.write_all(journal::MAGIC)?;
@@ -83,7 +94,7 @@ fn replay(path: &str, cfg: Config, simulate: bool) -> Result<()> {
     let mut engine = Engine::default();
     let mut stats = Stats::default();
     let mut previous = 0;
-    let mut paper = if simulate { Some(Paper::new(cfg, PaperConfig::default())?) } else { None };
+    let mut paper = if simulate { Some(paper_engine(cfg)?) } else { None };
     while let Some(e) = journal::read_event(&mut file)? {
         if e.at_ns < previous { return Err("non-monotonic journal".into()); }
         previous = e.at_ns;
@@ -120,9 +131,10 @@ async fn main() -> Result<()> {
             capture(path, limit, config()?, args[1] == "live-paper").await
         }
         Some("raw-capture") => crypto_hft_engine::raw::capture(args.get(2).ok_or("raw-capture PATH [SECONDS]")?, args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(60)).await,
+        Some("raw-to-l1") => crypto_hft_engine::raw::convert(args.get(2).ok_or("raw-to-l1 INPUT OUTPUT")?,args.get(3).ok_or("raw-to-l1 INPUT OUTPUT")?),
         Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?, false),
         Some("paper") => replay(args.get(2).ok_or("paper PATH")?, config()?, true),
         Some("bench") => { bench(args.get(2).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000)); Ok(()) }
-        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] | raw-capture PATH [SECONDS] | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
+        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] | raw-capture PATH [SECONDS] | raw-to-l1 INPUT OUTPUT | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
     }
 }

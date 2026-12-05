@@ -13,7 +13,7 @@ const SOURCES:[Source;4]=[
     Source{id:0,url:"wss://public-socket.india.delta.exchange",sub:Some(r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_updates","symbols":["BTCUSD"]},{"name":"trades","symbols":["BTCUSD"]},{"name":"ob_l1","symbols":["BTCUSD"]},{"name":"funding_rate","symbols":["BTCUSD"]},{"name":"spot_price","symbols":[".DEXBTUSD",".DEUSDTUSD"]}]}}"#)},
     Source{id:1,url:"wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker/btcusdt@depth@100ms",sub:None},
     Source{id:2,url:"wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/btcusdt@markPrice@1s",sub:None},
-    Source{id:3,url:"wss://stream.bybit.com/v5/public/linear",sub:Some(r#"{"op":"subscribe","args":["orderbook.50.BTCUSDT","publicTrade.BTCUSDT","tickers.BTCUSDT"]}"#)},
+    Source{id:3,url:"wss://stream.bybit.com/v5/public/linear",sub:Some(r#"{"op":"subscribe","args":["orderbook.1.BTCUSDT","orderbook.50.BTCUSDT","publicTrade.BTCUSDT","tickers.BTCUSDT"]}"#)},
 ];
 struct Frame { source:u8, at:u64, bytes:Vec<u8> }
 async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),String> {
@@ -107,4 +107,35 @@ pub async fn capture(path:&str,seconds:u64)->Result<(),Box<dyn std::error::Error
     let bytes=disk.join().map_err(|_|"raw writer panicked")??;
     println!("raw frames={count:?} disconnects={gaps:?} bytes={bytes}");
     outcome
+}
+
+pub fn convert(input:&str,output:&str)->Result<(),Box<dyn std::error::Error>>{
+    use std::io::{BufReader,Read};
+    use crate::{Event,Venue,journal};
+    let mut r=BufReader::with_capacity(256*1024,std::fs::File::open(input)?);
+    let mut header=[0u8;16];r.read_exact(&mut header)?;
+    if &header[..8]!=b"HFTRAW01"{return Err("invalid raw header".into());}
+    let mut w=BufWriter::with_capacity(256*1024,OpenOptions::new().write(true).create_new(true).open(output)?);
+    w.write_all(journal::MAGIC)?;
+    let mut last=0;
+    let mut count=0;
+    loop{
+        let mut h=[0u8;13];if r.read(&mut h[..1])?==0{break;}r.read_exact(&mut h[1..])?;
+        let source=h[0];if source>3{return Err("invalid source".into());}
+        let at=u64::from_le_bytes(h[1..9].try_into()?);
+        if at<last{return Err("regressing timestamp".into());}last=at;
+        let len=u32::from_le_bytes(h[9..13].try_into()?)as usize;
+        if len>MAX_FRAME{return Err("raw frame too large".into());}
+        let mut data=vec![0u8;len];r.read_exact(&mut data)?;
+        let venue=match source{0=>Venue::Delta,1=>Venue::Binance,3=>Venue::Bybit,_=>continue};
+        if len==0{journal::write_event(&mut w,Event{venue,at_ns:at,quote:None})?;continue;}
+        let s=std::str::from_utf8(&data)?;
+        let q=if source==1{
+            let v:serde_json::Value=serde_json::from_str(s)?;
+            v.get("data").and_then(|d|feed::parse(venue,&d.to_string(),at))
+        }else{feed::parse(venue,s,at)};
+        if let Some(q)=q{journal::write_event(&mut w,Event{venue,at_ns:at,quote:Some(q)})?;count+=1;}
+    }
+    w.flush()?;w.get_ref().sync_all()?;println!("converted quotes={count}");
+    Ok(())
 }

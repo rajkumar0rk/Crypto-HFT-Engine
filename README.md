@@ -56,3 +56,14 @@ Paper execution models a future Delta L1 quote after assumed 100ms order latency
 Optional raw recorder preserves received text frames from Delta depth/trades/quotes/funding/index, Binance depth/book ticker/aggregate trades/mark price and Bybit depth/trades/ticker. Binance aggregate trades are not individual matching-engine fills. Raw format: 8-byte HFTRAW01 magic, u64 UTC epoch anchor, then u8 source (0 Delta,1 Binance public,2 Binance market,3 Bybit), u64 local monotonic ns, u32 length, payload (little endian). Zero-length frame denotes a disconnect. Delta depth checks consecutive sequence and CRC32; any failure reconnects and starts with a new snapshot. Binance and Bybit raw depth reconstruction is not yet implemented. Recorder is bounded to 512 MiB and 64 frames per queue; no automatic deletion or retention. Raw data is not yet ingested into paper replay.
 
 Feature module computes L1 imbalance, microprice offset, best-level order flow imbalance, quote momentum and fresh Binance/Bybit consensus; these are research features, not separately tested strategy P&Ls. No authenticated orders or maker queue simulation. A sample systemd unit with a 256 MiB memory cap and 80% CPU quota is provided; review disk capacity and binary installation before enabling. It stops at the record cap instead of restarting indefinitely.
+
+### Strategy selection and raw conversion
+
+`HFT_STRATEGY` selects one independent paper hypothesis: convergence (default), consensus, imbalance, microprice, orderflow, momentum. Non-convergence thresholds are research defaults and have no demonstrated expectancy. Each paper run has one position at most. Set HFT_CAPITAL_USD, HFT_LOTS, HFT_LATENCY_MS (must remain below the 500ms entry timeout), HFT_HOLD_MS and HFT_SLIP_PPM for sensitivity tests. Default costs are charged even for directional feature hypotheses.
+
+```sh
+./target/release/crypto-hft-engine raw-to-l1 data/raw.ticks data/converted.ticks
+HFT_STRATEGY=imbalance ./target/release/crypto-hft-engine paper data/converted.ticks
+```
+
+Raw conversion reads only valid L1 quotes plus disconnect markers; raw trade, depth and funding data are retained for subsequent research, not yet consumed by the simulator. Historical raw files without Bybit L1 subscriptions will lack Bybit L1 quotes. Converted journals do not retain the raw UTC anchor, so preserve the source file.
