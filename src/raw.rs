@@ -33,6 +33,8 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
             };
             if ok {
                 loop {
+                    // Reserve before reading; timestamp and enqueue synchronously on the one runtime thread.
+                    let permit=tokio::time::timeout(Duration::from_secs(2),tx.reserve()).await.map_err(|_|"raw ingress backpressure exceeded 2s")?.map_err(|e|format!("raw queue: {e}"))?;
                     tokio::select! {
                         m=ws.next()=>{
                             let at=feed::ns(&start);
@@ -42,7 +44,7 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
                                     // Verify Delta depth before trusting subsequent updates.
                                     // Save every delivered text frame, including a corrupt frame for audit.
                                     let broken = s.id==0 && raw.contains("\"ob_updates\"") && raw.contains("\"action\"") && book.apply(raw.as_ref()).is_err();
-                                    tokio::time::timeout(Duration::from_secs(2),tx.send(Frame{source:s.id,at,bytes:raw.as_bytes().to_vec()})).await.map_err(|_|"raw ingress backpressure exceeded 2s")?.map_err(|e|format!("raw queue: {e}"))?;
+                                    permit.send(Frame{source:s.id,at,bytes:raw.as_bytes().to_vec()});
                                     if broken { eprintln!("Delta depth integrity failure; reconnecting for snapshot"); break; }
                                 }
                                 Some(Ok(Message::Ping(p)))=>{
@@ -62,7 +64,8 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
             }
         }
         // Zero-length frame is an explicit connection boundary; never bridge depth gaps.
-        tokio::time::timeout(Duration::from_secs(2),tx.send(Frame{source:s.id,at:feed::ns(&start),bytes:Vec::new()})).await.map_err(|_|"raw gap backpressure exceeded 2s")?.map_err(|e|format!("raw gap queue: {e}"))?;
+        let permit=tokio::time::timeout(Duration::from_secs(2),tx.reserve()).await.map_err(|_|"raw gap backpressure exceeded 2s")?.map_err(|e|format!("raw gap queue: {e}"))?;
+        permit.send(Frame{source:s.id,at:feed::ns(&start),bytes:Vec::new()});
         tokio::time::sleep(Duration::from_secs(delay)).await;
         delay=(delay*2).min(30);
     }
@@ -81,7 +84,9 @@ pub async fn capture_with_paper(path:&str,seconds:u64,options:Option<PaperOption
     let (disk_tx,mut disk_rx)=mpsc::channel::<Frame>(QUEUE);
     let disk=std::thread::spawn(move||->io::Result<u64>{
         let mut total=16;
+        let mut last=0;
         while let Some(f)=disk_rx.blocking_recv(){
+            if f.at<last{return Err(io::Error::new(io::ErrorKind::InvalidData,"raw timestamp regression"));}last=f.at;
             let len=f.bytes.len() as u32;
             let next=total+13+len as u64;
             if next>LIMIT {return Err(io::Error::other("raw capture reached 512 MiB limit"));}
@@ -150,4 +155,25 @@ pub fn convert(input:&str,output:&str)->Result<(),Box<dyn std::error::Error>>{
     }
     w.flush()?;w.get_ref().sync_all()?;println!("converted quotes={count}");
     Ok(())
+}
+
+#[cfg(test)]
+mod queue_tests{
+    use super::*;
+    #[tokio::test(flavor="current_thread")]
+    async fn reservation_precedes_timestamp_even_under_backpressure(){
+        let (tx,mut rx)=mpsc::channel(1);
+        let start=Arc::new(Instant::now());
+        let mut tasks=JoinSet::new();
+        for id in 0..4{let tx=tx.clone();let start=start.clone();tasks.spawn(async move{
+            for _ in 0..100{
+                let permit=tx.reserve().await.unwrap();
+                permit.send(Frame{source:id,at:feed::ns(&start),bytes:vec![1]});
+            }
+        });}
+        drop(tx);let mut last=0;let mut count=0;
+        while let Some(f)=rx.recv().await{assert!(f.at>=last);last=f.at;count+=1;tokio::task::yield_now().await;}
+        assert_eq!(count,400);
+        while let Some(t)=tasks.join_next().await{t.unwrap();}
+    }
 }

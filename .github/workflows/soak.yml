@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/soak.yml'
+      - 'src/raw.rs'
 permissions:
   contents: read
 jobs:
