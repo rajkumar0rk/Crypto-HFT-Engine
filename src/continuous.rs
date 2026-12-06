@@ -16,7 +16,7 @@ impl Segment{
         let dir=root.join(format!("{index:08}.partial"));
         fs::create_dir(&dir)?;
         let mut writer=BufWriter::with_capacity(256*1024,OpenOptions::new().create_new(true).write(true).open(dir.join("raw.ticks"))?);
-        writer.write_all(b"HFTRAW01")?;writer.write_all(&anchor.to_le_bytes())?;
+        writer.write_all(b"HFTRAW01")?;writer.write_all(&anchor.to_le_bytes())?;writer.flush()?;writer.get_ref().sync_all()?;File::open(&dir)?.sync_all()?;File::open(root)?.sync_all()?;
         Ok(Self{dir,writer,bytes:16,last:0,first:None})
     }
     fn push(&mut self,f:&Frame)->io::Result<()>{
@@ -46,11 +46,20 @@ fn capacity(data:&Path,budget:u64)->io::Result<bool>{
 }
 fn read_segment(path:&Path,offset:u64,portfolio:&mut Portfolio,allow_partial:bool)->R<u64>{
     use std::io::{BufReader,Read};
-    let raw=path.join("raw.ticks");
     let mut child=None;
-    let input:Box<dyn Read>=if let Ok(f)=File::open(&raw){Box::new(f)}else{
-        let gz=path.join("raw.ticks.gz");
-        let mut p=Command::new("gzip").arg("-dc").arg(gz).stdout(std::process::Stdio::piped()).spawn()?;
+    // Open the file descriptor before the archive worker can rename the segment.
+    let mut opened=None;
+    for _ in 0..5{
+        for candidate in [path.to_path_buf(),path.with_extension("done"),path.with_extension("ready")]{
+            if let Ok(f)=File::open(candidate.join("raw.ticks")){opened=Some((f,false));break;}
+            if let Ok(f)=File::open(candidate.join("raw.ticks.gz")){opened=Some((f,true));break;}
+        }
+        if opened.is_some(){break;}
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (f,compressed)=opened.ok_or("recovery archive missing")?;
+    let input:Box<dyn Read>=if !compressed{Box::new(f)}else{
+        let mut p=Command::new("gzip").arg("-dc").stdin(std::process::Stdio::from(f)).stdout(std::process::Stdio::piped()).spawn()?;
         let out=p.stdout.take().ok_or("gzip stdout missing")?;child=Some(p);Box::new(out)
     };
     let mut r=BufReader::with_capacity(256*1024,input);
@@ -180,7 +189,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     if offset<portfolio.last_event(){return Err("clock regressed while recovering".into());}
     if portfolio.event_count()>0{portfolio.recover_gap(offset)?;}
     let run=format!("live-{boot}");
-    let root=data.join("live").join(&run);fs::create_dir_all(&root)?;
+    let root=data.join("live").join(&run);fs::create_dir_all(&root)?;File::open(root.parent().unwrap())?.sync_all()?;File::open(data)?.sync_all()?;
     eprintln!("Portfolio startup: recovered_events={recovered} cumulative_events={} anchor={anchor}",portfolio.event_count());
     let (disk_tx,disk_rx)=mpsc::channel(QUEUE);
     let stop_flag=Arc::new(AtomicBool::new(false));
