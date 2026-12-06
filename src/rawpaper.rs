@@ -34,7 +34,7 @@ fn next_settlement(lines:&mut std::io::Lines<BufReader<File>>)->R<Option<Settlem
 // Decode a raw event once, then fan out the typed event to independent portfolios.
 #[derive(Debug)]
 pub enum Decoded{
-    Gap(u8),Quote(Venue,crate::Quote),DeltaTrade(Trade),Fx(i64),Spot(i64),Funding,Reference(Venue,Vec<i64>),Ignore
+    Gap(u8),Quote(Venue,crate::Quote),DeltaTrade(Trade),Fx(i64),Spot(i64),Funding(Option<(u64,u64,i64)>),Mark(i64),Reference(Venue,Vec<i64>),Ignore
 }
 pub fn decode(source:u8,at:u64,data:&[u8])->R<Decoded>{
     if source>3||data.len()>MAX_FRAME{return Err("invalid raw frame".into());}
@@ -50,7 +50,19 @@ pub fn decode(source:u8,at:u64,data:&[u8])->R<Decoded>{
                 feed::parse(Venue::Delta,s,at).map(|q|Decoded::Quote(Venue::Delta,q)).unwrap_or(Decoded::Ignore)
             }else if (string("type")==Some("spot_price")&&string("sy")==Some(".DEXBTUSD"))||(string("type")==Some("ticker")&&string("sy")==Some("BTCUSD")){
                 string(if string("type")==Some("ticker"){"sp"}else{"p"}).and_then(index_price).map(Decoded::Spot).unwrap_or(Decoded::Ignore)
-            }else if string("type")==Some("funding_rate")&&string("sy")==Some("BTCUSD"){Decoded::Funding}else{Decoded::Ignore}
+            }else if string("type")==Some("funding_rate")&&string("sy")==Some("BTCUSD"){
+                // Delta WS fr is a percent, e.g. 0.01 means 100 ppm.
+                let sample=(||{
+                    let rate=v.get("fr")?.as_f64()?;
+                    if !rate.is_finite()||rate.abs()>10.0{return None;}
+                    let next=v.get("nfr")?.as_u64()?.checked_mul(1000)?;
+                    let interval=v.get("fi")?.as_u64()?.checked_mul(1_000_000_000)?;
+                    if !(3_600_000_000_000..=86_400_000_000_000).contains(&interval){return None;}
+                    Some((next,interval,(rate*10_000.0).round() as i64))
+                })();Decoded::Funding(sample)
+            }else if string("type")==Some("mark_price")&&string("sy")==Some("MARK:BTCUSD"){
+                string("p").and_then(index_price).map(Decoded::Mark).unwrap_or(Decoded::Ignore)
+            }else{Decoded::Ignore}
         }
         1=>{
             if let Some(d)=v.get("data").filter(|d|d.get("e").and_then(Value::as_str)==Some("bookTicker")){
@@ -113,7 +125,8 @@ impl Session{
             }
             Decoded::Fx(f)=>{self.fx_count+=1;if self.dynamic_fx{self.paper.set_fx(*f);self.last_fx=Some(at);}}
             Decoded::Spot(price)=>{self.spot_updates+=1;self.paper.spot_basis_signal(at,*price);}
-            Decoded::Funding=>self.funding_updates+=1,
+            Decoded::Funding(_)=>self.funding_updates+=1,
+            Decoded::Mark(_)=>{},
             Decoded::Reference(venue,prices)=>{
                 if self.strategy==Strategy::TradeLeadLag{for price in prices{self.reference(*venue,at,*price);}}
             }
@@ -121,6 +134,8 @@ impl Session{
         }
         Ok(())
     }
+    pub fn position_open(&self)->bool{self.market.as_ref().map(|m|m.position_open()).unwrap_or_else(||self.paper.position_open())}
+    pub fn funding_ambiguous(&self)->bool{self.market.as_ref().is_some_and(|m|m.report().invalid_gap)}
     pub fn recover_gap(&mut self,at:u64){self.paper.recover_gap(at);}
     pub fn report_json(&self)->Value{
         let mut v=if let Some(m)=&self.market{

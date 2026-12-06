@@ -188,6 +188,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     let offset=boot.checked_sub(anchor).ok_or("clock before portfolio anchor")?;
     if offset<portfolio.last_event(){return Err("clock regressed while recovering".into());}
     if portfolio.event_count()>0{portfolio.recover_gap(offset)?;}
+    portfolio.enable_funding(offset);
     let run=format!("live-{boot}");
     let root=data.join("live").join(&run);fs::create_dir_all(&root)?;File::open(root.parent().unwrap())?.sync_all()?;File::open(data)?.sync_all()?;
     eprintln!("Portfolio startup: recovered_events={recovered} cumulative_events={} anchor={anchor}",portfolio.event_count());

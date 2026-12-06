@@ -4,10 +4,13 @@ use serde_json::{Value,json};
 use std::time::Instant;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 pub const STRATEGIES:[&str;10]=["convergence","consensus","imbalance","microprice","orderflow","momentum","leadlag","spread-reversion","trade-leadlag","spot-basis"];
+#[derive(Default,serde::Serialize,serde::Deserialize)]
+struct FundingClock{enabled:bool,epoch:u64,next:u64,interval:u64,quote:Option<(u64,u64,i64)>,mark:Option<(u64,i64)>,boundaries:u64,flat_boundaries:u64}
 #[derive(serde::Serialize,serde::Deserialize)]
-struct Lane{name:String,mode:String,session:Session,capital:i64}
+struct Lane{name:String,mode:String,session:Session,capital:i64,#[serde(default)] missing_funding:u64,#[serde(default)] estimated_funding:u64}
 #[derive(serde::Serialize,serde::Deserialize)]
 pub struct Portfolio{
+    #[serde(default)] funding:FundingClock,
     lanes:Vec<Lane>,anchor:u64,quotes:[u64;3],last_quote:[Option<u64>;3],frames:[u64;4],gaps:[u64;4],events:u64,at:u64,eval:Hist,ingress:Hist
 }
 impl Portfolio{
@@ -16,27 +19,73 @@ impl Portfolio{
         for name in STRATEGIES{
             for (mode,fee) in [("taker",None),("maker-entry",Some(236))]{
                 let p=PaperConfig{maker_fee_ppm:fee,..p};
-                lanes.push(Lane{name:name.to_owned(),mode:mode.to_owned(),capital:p.capital_micro,session:Session::new(anchor,cfg,p,Strategy::parse(name).unwrap(),true)?});
+                lanes.push(Lane{name:name.to_owned(),mode:mode.to_owned(),capital:p.capital_micro,missing_funding:0,estimated_funding:0,session:Session::new(anchor,cfg,p,Strategy::parse(name).unwrap(),true)?});
             }
         }
         let p=PaperConfig{capital_micro:p.capital_micro.checked_mul(2).ok_or("capital overflow")?,maker_fee_ppm:Some(236),..p};
-        lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
-        Ok(Self{lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
+        lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,missing_funding:0,estimated_funding:0,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
+        Ok(Self{funding:FundingClock::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8],now:u64)->R<()>{
         if at<self.at{return Err("non-monotonic portfolio input".into());}
         let start=Instant::now();
         let decoded=crate::rawpaper::decode(source,at,data)?;
+        self.settle_before(at)?;
         self.at=at;self.events+=1;
         if data.is_empty(){self.gaps[source as usize]+=1;}else{self.frames[source as usize]+=1;}
         match &decoded{
             Decoded::Quote(v,_)=>{self.quotes[*v as usize]+=1;self.last_quote[*v as usize]=Some(at);}
             Decoded::Gap(s)=>{let v=match s{0=>Some(0),1=>Some(1),3=>Some(2),_=>None};if let Some(v)=v{self.last_quote[v]=None;}}
+            Decoded::Funding(Some((next,interval,rate)))=>{
+                let utc=self.anchor.saturating_add(at);
+                if *next>utc&&next.saturating_sub(utc)<=*interval+5_000_000_000{
+                    if self.funding.enabled{self.funding.next=*next;self.funding.interval=*interval;}
+                    self.funding.quote=Some((*next,at,*rate));
+                }
+            }
+            Decoded::Mark(mark)=>self.funding.mark=Some((at,*mark)),
             _=>{}
         }
+        if matches!(decoded,Decoded::Gap(0)){self.funding.quote=None;self.funding.mark=None;}
         for lane in &mut self.lanes{lane.session.apply_decoded(at,&decoded)?;}
         self.eval.add(start.elapsed().as_nanos().min(u64::MAX as u128)as u64);
         self.ingress.add(now.saturating_sub(at));
+        Ok(())
+    }
+    // Activate at the start of a new accounting epoch. Existing legacy realized P&L is never rewritten.
+    pub fn enable_funding(&mut self,at:u64){
+        if !self.funding.enabled{
+            let utc=self.anchor.saturating_add(at);
+            self.funding.enabled=true;self.funding.interval=8*3600*1_000_000_000;
+            self.funding.next=(utc/self.funding.interval+1)*self.funding.interval;
+            if let Some((next,_,_))=self.funding.quote.filter(|(n,_,_)|*n>utc){self.funding.next=next;}
+            self.funding.epoch=utc;
+        }
+    }
+    fn settle_before(&mut self,at:u64)->R<()>{
+        if !self.funding.enabled{return Ok(());}
+        let utc=self.anchor.saturating_add(at);
+        while self.funding.next!=0&&self.funding.next<=utc{
+            let boundary=self.funding.next;
+            let t=boundary.saturating_sub(self.anchor);
+            let quote=self.funding.quote.filter(|(n,seen,_)|*n==boundary&&*seen<=t&&t-*seen<=120_000_000_000);
+            let mark=self.funding.mark.filter(|(seen,_)|*seen<=t&&t-*seen<=5_000_000_000);
+            let fresh=at.saturating_sub(t)<=5_000_000_000&&self.last_quote[0].is_some_and(|q|q<=t&&t-q<=5_000_000_000);
+            let mut exposed=0;
+            for lane in &mut self.lanes{
+                if !lane.session.position_open(){continue;}
+                exposed+=1;
+                if let (Some((_,_,rate)),Some((_,price)))=(quote,mark){
+                    if fresh&&!lane.session.funding_ambiguous(){
+                        lane.session.funding(t,rate,price)?;lane.estimated_funding+=1;continue;
+                    }
+                }
+                lane.missing_funding+=1;
+            }
+            self.funding.boundaries+=1;
+            if exposed==0{self.funding.flat_boundaries+=1;}
+            self.funding.next=boundary.checked_add(self.funding.interval).ok_or("funding schedule overflow")?;
+        }
         Ok(())
     }
     pub fn recover_gap(&mut self,at:u64)->R<()>{
@@ -58,14 +107,25 @@ impl Portfolio{
     pub fn snapshot(&self,run:&str,state:&str,now:u64)->Value{
         let rows=self.lanes.iter().map(|l|{
             let mut r=l.session.report_json();
-            r["strategy"]=l.name.clone().into();r["mode"]=l.mode.clone().into();r["capital_micro"]=l.capital.into();r
+            r["strategy"]=l.name.clone().into();r["mode"]=l.mode.clone().into();r["capital_micro"]=l.capital.into();if self.funding.enabled{r["estimated_funding_events"]=l.estimated_funding.into();r["missing_funding_events"]=l.missing_funding.into();}r
         }).collect::<Vec<_>>();
         let age=self.last_quote.map(|v|v.map(|t|now.saturating_sub(t)/1_000_000));
-        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"strategies":rows})
+        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows})
     }
 }
 #[cfg(test)]mod tests{
  use super::*;
+ #[test]fn funding_schedule_uses_no_future_data_and_marks_flat_boundary(){
+   let anchor=28_800_000_000_000-1_000_000_000;
+   let mut p=Portfolio::new(anchor,Config::default(),PaperConfig::default()).unwrap();
+   p.enable_funding(0);
+   p.apply(0,1,br#"{"type":"funding_rate","sy":"BTCUSD","fr":0.01,"fi":28800,"nfr":28800000000}"#,1).unwrap();
+   p.apply(0,2,br#"{"type":"mark_price","sy":"MARK:BTCUSD","p":"50000.12345678"}"#,2).unwrap();
+   p.apply(0,1_000_000_001,b"{}",1_000_000_001).unwrap();
+   let s=p.snapshot("x","running",1_000_000_001);
+   assert_eq!(s["funding_boundaries"],1);assert_eq!(s["flat_funding_boundaries"],1);
+   assert_eq!(s["funding_rate_observed"],true);assert_eq!(s["mark_price_observed"],true);
+ }
  #[test]fn shared_decoding_and_independent_lanes(){
   let mut p=Portfolio::new(1_775_000_000_000_000_000,Config::default(),PaperConfig::default()).unwrap();
   let raw=br#"{"ap":"68519.0","as":"285","bp":"68518.0","bs":"2452","sy":"BTCUSD","ts":1775037882748105,"type":"ob_l1"}"#;
