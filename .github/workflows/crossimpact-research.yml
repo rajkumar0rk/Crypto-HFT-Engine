@@ -45,7 +45,7 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
           scp "${opts[@]}" hft.tar.gz "$VPS_USER@$VPS_HOST:.hft-crossimpact-$GITHUB_RUN_ID.tar.gz"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/retire-experiments.sh
-      - name: Backtest one fixed candidate on completed VPS journals
+      - name: Backtest frozen candidate on all three venue L1 archives
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}

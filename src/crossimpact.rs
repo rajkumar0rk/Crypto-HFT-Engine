@@ -208,6 +208,11 @@ fn segments(data:&Path)->R<Vec<(String,u64,PathBuf)>>{
     }
     out.sort_by(|a,b|(&a.0,a.1).cmp(&(&b.0,b.1)));Ok(out)
 }
+fn relevant(source:u8,bytes:&[u8])->bool{
+    if bytes.is_empty(){return true;}
+    let pattern:&[u8]=match source{0=>b"\"ob_l1\"",1=>b"bookTicker",3=>b"orderbook.1.BTCUSDT",_=>return false};
+    bytes.windows(pattern.len()).any(|x|x==pattern)
+}
 fn extract(data:&Path,tmp:&Path)->R<(u64,u64,u64,usize,u64)>{
     let files=segments(data)?;if files.is_empty(){return Err("no verified completed live journals".into());}
     let mut s=Samples{features:Features::default(),pending:VecDeque::new(),out:BufWriter::new(File::create(tmp)?),first:0,last:0,rows:0};
@@ -228,7 +233,7 @@ fn extract(data:&Path,tmp:&Path)->R<(u64,u64,u64,usize,u64)>{
             let len=u32::from_le_bytes(h[9..].try_into()?)as usize;
             if source>3||len>512*1024||at<last{return Err("invalid or unordered raw journal".into());}
             bytes.resize(len,0);r.read_exact(&mut bytes)?;last=at;frames+=1;
-            if len==0||match source{0=>bytes.windows(7).any(|x|x==b"\"ob_l1\""),1=>bytes.windows(10).any(|x|x==b"bookTicker"),3=>bytes.windows(18).any(|x|x==b"orderbook.1.BTCUSDT"),_=>false}{s.apply(at,rawpaper::decode(source,at,&bytes)?)?;}
+            if relevant(source,&bytes){s.apply(at,rawpaper::decode(source,at,&bytes)?)?;}
         }
         drop(r);if !child.wait()?.success(){return Err("gzip invalid".into());}
     }
@@ -297,6 +302,12 @@ pub fn research(data:&Path,output:&Path)->R<()>{
 #[cfg(test)]mod tests{
     use super::*;
     fn q(at:u64,mid:i64)->Quote{Quote{bid:mid-100000,ask:mid+100000,bid_size:2*SIZE_SCALE,ask_size:2*SIZE_SCALE,exchange_ns:at,received_ns:at,sequence:0}}
+    #[test]fn filters_all_three_l1_streams(){
+        assert!(relevant(0,br#"{"type":"ob_l1"}"#));
+        assert!(relevant(1,br#"{"e":"bookTicker"}"#));
+        assert!(relevant(3,br#"{"topic":"orderbook.1.BTCUSDT"}"#));
+        assert!(relevant(2,b""));assert!(!relevant(3,br#"{"topic":"orderbook.50.BTCUSDT"}"#));
+    }
     #[test]fn trial_has_delayed_fill_and_exit(){
         let mut t=Trial::new(SEC,[1.0;N],q(SEC,50_000_000_000));
         assert!(t.advance(q(SEC+99*MS,50_000_000_000)).is_none());assert!(t.entry.is_none());

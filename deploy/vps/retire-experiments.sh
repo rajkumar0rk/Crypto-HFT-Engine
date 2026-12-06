@@ -37,7 +37,7 @@ assert s["anchor_ns"]==old["anchor_ns"] and s["events"]>=old["events"]
 assert s["retired_configurations"]==21 and s["active_paper_configurations"]==0
 assert len(s["strategies"])==1 and s["strategies"][0]["state"]=="awaiting-validation"
 assert all(x["halted"] for x in s["retired_strategies"])
-assert all(x["entries"]==y["entries"] for x,y in zip(s["retired_strategies"],old["strategies"]))
+assert all(x["entries"]==y["entries"] for x,y in zip(s["retired_strategies"],old.get("retired_strategies") or old["strategies"]))
 print("RETIREMENT_VERIFIED",json.dumps({k:s[k] for k in ["events","quotes","retired_configurations","active_paper_configurations","strategies"]}))
 PY
   then break;fi
