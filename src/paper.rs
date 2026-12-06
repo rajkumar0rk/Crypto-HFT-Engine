@@ -210,8 +210,10 @@ impl Paper {
                 ready: e.at_ns.saturating_add(self.p.latency_ns), expires: e.at_ns.saturating_add(self.p.order_timeout_ns) });
         }
     }
+    pub fn position_open(&self)->bool{self.position.is_some()}
+    pub fn entry_pending(&self)->bool{self.pending.is_some()||self.resting.is_some()}
     pub fn report(&self) -> Report {
-        Report { unresolved: self.position.is_some() || self.resting.is_some(), ..self.report }
+        Report { unresolved: self.position.is_some() || self.resting.is_some() || self.pending.is_some(), ..self.report }
     }
 }
 #[cfg(test)]

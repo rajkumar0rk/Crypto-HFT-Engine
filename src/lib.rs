@@ -10,6 +10,7 @@ pub mod status;
 pub mod maker;
 pub mod rawpaper;
 pub mod marketmaker;
+pub mod portfolio;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
 

@@ -31,6 +31,49 @@ fn next_settlement(lines:&mut std::io::Lines<BufReader<File>>)->R<Option<Settlem
     let s=Settlement{utc:v.next().ok_or("missing funding time")?.parse()?,rate:v.next().ok_or("missing funding rate")?.parse()?,mark:fixed(v.next().ok_or("missing funding mark")?,6).ok_or("invalid mark")?};
     if v.next().is_some()||s.mark<=0||s.rate.unsigned_abs()>100_000{return Err("bad funding row".into());}Ok(Some(s))
 }
+// Decode a raw event once, then fan out the typed event to independent portfolios.
+#[derive(Debug)]
+pub enum Decoded{
+    Gap(u8),Quote(Venue,crate::Quote),DeltaTrade(Trade),Fx(i64),Spot(i64),Funding,Reference(Venue,Vec<i64>),Ignore
+}
+pub fn decode(source:u8,at:u64,data:&[u8])->R<Decoded>{
+    if source>3||data.len()>MAX_FRAME{return Err("invalid raw frame".into());}
+    if data.is_empty(){return Ok(Decoded::Gap(source));}
+    let s=std::str::from_utf8(data)?;
+    let v:Value=serde_json::from_slice(data)?;
+    let string=|k:&str|v.get(k).and_then(Value::as_str);
+    let result=match source{
+        0=>{
+            if let Some(f)=fx(&v){Decoded::Fx(f)}
+            else if let Some(t)=delta_trade(&v,at){Decoded::DeltaTrade(t)}
+            else if string("type")==Some("ob_l1"){
+                feed::parse(Venue::Delta,s,at).map(|q|Decoded::Quote(Venue::Delta,q)).unwrap_or(Decoded::Ignore)
+            }else if (string("type")==Some("spot_price")&&string("sy")==Some(".DEXBTUSD"))||(string("type")==Some("ticker")&&string("sy")==Some("BTCUSD")){
+                string(if string("type")==Some("ticker"){"sp"}else{"p"}).and_then(index_price).map(Decoded::Spot).unwrap_or(Decoded::Ignore)
+            }else if string("type")==Some("funding_rate")&&string("sy")==Some("BTCUSD"){Decoded::Funding}else{Decoded::Ignore}
+        }
+        1=>{
+            if let Some(d)=v.get("data").filter(|d|d.get("e").and_then(Value::as_str)==Some("bookTicker")){
+                feed::parse(Venue::Binance,&d.to_string(),at).map(|q|Decoded::Quote(Venue::Binance,q)).unwrap_or(Decoded::Ignore)
+            }else{Decoded::Ignore}
+        }
+        2=>{
+            if let Some(price)=v.get("data").filter(|d|d.get("e").and_then(Value::as_str)==Some("aggTrade")&&d.get("s").and_then(Value::as_str)==Some("BTCUSDT")).and_then(|d|d.get("p")).and_then(Value::as_str).and_then(|s|fixed(s,6)){
+                Decoded::Reference(Venue::Binance,vec![price])
+            }else{Decoded::Ignore}
+        }
+        3=>{
+            if string("topic")==Some("orderbook.1.BTCUSDT"){
+                feed::parse(Venue::Bybit,s,at).map(|q|Decoded::Quote(Venue::Bybit,q)).unwrap_or(Decoded::Ignore)
+            }else if string("topic")==Some("publicTrade.BTCUSDT"){
+                let prices=v.get("data").and_then(Value::as_array).into_iter().flatten().filter(|t|t.get("s").and_then(Value::as_str)==Some("BTCUSDT")).filter_map(|t|t.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6))).collect();
+                Decoded::Reference(Venue::Bybit,prices)
+            }else{Decoded::Ignore}
+        }
+        _=>unreachable!()
+    };
+    Ok(result)
+}
 pub struct Session{
     paper:Paper,market:Option<crate::marketmaker::MarketMaker>,strategy:Strategy,dynamic_fx:bool,last_fx:Option<u64>,last:u64,
     trades:u64,quotes:u64,fx_count:u64,funding_count:u64,prior_ref:[Option<(u64,i64)>;2],ref_trades:u64,spot_updates:u64,funding_updates:u64,
@@ -43,56 +86,49 @@ impl Session{
         Ok(Self{paper,market,strategy,dynamic_fx,last_fx:None,last:0,trades:0,quotes:0,fx_count:0,funding_count:0,prior_ref:[None;2],ref_trades:0,spot_updates:0,funding_updates:0})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8])->R<()>{
-        if source>3||data.len()>MAX_FRAME{return Err("invalid raw frame".into());}
+        let decoded=decode(source,at,data)?;
+        self.apply_decoded(at,&decoded)
+    }
+    pub fn apply_decoded(&mut self,at:u64,decoded:&Decoded)->R<()>{
         if at<self.last{return Err("regressing raw timestamp".into());}
         self.last=at;
         if self.dynamic_fx&&self.last_fx.is_some_and(|t|at.saturating_sub(t)>FX_MAX_AGE){self.paper.set_fx(0);self.last_fx=None;}
-        if source==2{
-            if data.is_empty(){self.prior_ref[0]=None;return Ok(());}
-            if self.strategy==Strategy::TradeLeadLag{
-                let v:Value=serde_json::from_slice(data)?;
-                if let Some(d)=v.get("data").filter(|d|d.get("e").and_then(Value::as_str)==Some("aggTrade")&&d.get("s").and_then(Value::as_str)==Some("BTCUSDT")){
-                    if let Some(price)=d.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6)){self.reference(Venue::Binance,at,price);}
-                }
+        match decoded{
+            Decoded::Gap(source)=>{
+                if *source==2{self.prior_ref[0]=None;return Ok(());}
+                let venue=match source{0=>Venue::Delta,1=>Venue::Binance,3=>Venue::Bybit,_=>return Err("invalid source".into())};
+                if *source==0{if let Some(m)=&mut self.market{m.gap();}if self.dynamic_fx{self.paper.set_fx(0);self.last_fx=None;}}
+                if *source==1{self.prior_ref[0]=None;}if *source==3{self.prior_ref[1]=None;}
+                self.paper.apply(Event{venue,at_ns:at,quote:None});
             }
-            return Ok(());
-        }
-        let venue=match source{0=>Venue::Delta,1=>Venue::Binance,3=>Venue::Bybit,_=>return Ok(())};
-        if data.is_empty(){
-            if source==0{if let Some(m)=&mut self.market{m.gap();}}
-            if source==0&&self.dynamic_fx{self.paper.set_fx(0);self.last_fx=None;}
-            if source==1{self.prior_ref[0]=None;}if source==3{self.prior_ref[1]=None;}
-            self.paper.apply(Event{venue,at_ns:at,quote:None});return Ok(());
-        }
-        let s=std::str::from_utf8(data)?;
-        if source==0{
-            let v:Value=serde_json::from_str(s)?;
-            if let Some(f)=fx(&v){self.fx_count+=1;if self.dynamic_fx{self.paper.set_fx(f);self.last_fx=Some(at);}}
-            if let Some(t)=delta_trade(&v,at){self.trades+=1;if let Some(m)=&mut self.market{m.trade(t);}else{self.paper.trade(t);}return Ok(());}
-            let is_index=v.get("type").and_then(Value::as_str)==Some("spot_price")&&v.get("sy").and_then(Value::as_str)==Some(".DEXBTUSD");
-            let is_ticker=v.get("type").and_then(Value::as_str)==Some("ticker")&&v.get("sy").and_then(Value::as_str)==Some("BTCUSD");
-            if is_index||is_ticker{
-                // Index inputs can carry more than six decimal places; truncate only this research reference.
-                // Unlike executable quote prices, the index is not a tradable price level.
-                if let Some(price)=v.get(if is_index{"p"}else{"sp"}).and_then(Value::as_str).and_then(index_price){self.spot_updates+=1;self.paper.spot_basis_signal(at,price);}
+            Decoded::Quote(venue,q)=>{
+                self.quotes+=1;
+                if let Some(m)=&mut self.market{if *venue==Venue::Delta{m.quote(*q);}}
+                else{self.paper.apply(Event{venue:*venue,at_ns:at,quote:Some(*q)});}
             }
-            if v.get("type").and_then(Value::as_str)==Some("funding_rate")&&v.get("sy").and_then(Value::as_str)==Some("BTCUSD"){self.funding_updates+=1;}
-        }
-        if source==3&&self.strategy==Strategy::TradeLeadLag&&s.contains("publicTrade.BTCUSDT"){
-            let v:Value=serde_json::from_str(s)?;
-            if v.get("topic").and_then(Value::as_str)==Some("publicTrade.BTCUSDT"){
-                if let Some(trades)=v.get("data").and_then(Value::as_array){
-                    for t in trades{if t.get("s").and_then(Value::as_str)==Some("BTCUSDT"){
-                        if let Some(price)=t.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6)){self.reference(Venue::Bybit,at,price);}
-                    }}
-                }
+            Decoded::DeltaTrade(t)=>{
+                self.trades+=1;
+                if let Some(m)=&mut self.market{m.trade(*t);}else{self.paper.trade(*t);}
             }
+            Decoded::Fx(f)=>{self.fx_count+=1;if self.dynamic_fx{self.paper.set_fx(*f);self.last_fx=Some(at);}}
+            Decoded::Spot(price)=>{self.spot_updates+=1;self.paper.spot_basis_signal(at,*price);}
+            Decoded::Funding=>self.funding_updates+=1,
+            Decoded::Reference(venue,prices)=>{
+                if self.strategy==Strategy::TradeLeadLag{for price in prices{self.reference(*venue,at,*price);}}
+            }
+            Decoded::Ignore=>{}
         }
-        let quote=if source==1{
-            let v:Value=serde_json::from_str(s)?;v.get("data").and_then(|d|feed::parse(venue,&d.to_string(),at))
-        }else{feed::parse(venue,s,at)};
-        if let Some(q)=quote{self.quotes+=1;if let Some(m)=&mut self.market{if venue==Venue::Delta{m.quote(q);}}else{self.paper.apply(Event{venue,at_ns:at,quote:Some(q)});}}
         Ok(())
+    }
+    pub fn report_json(&self)->Value{
+        let mut v=if let Some(m)=&self.market{
+            let r=m.report();
+            serde_json::json!({"entries":r.entries,"closed":r.maker_exits+r.taker_exits,"wins":r.wins,"net_micro":r.net_micro.to_string(),"fees_micro":r.fees_micro.to_string(),"funding_micro":r.funding_micro.to_string(),"max_dd_micro":r.max_dd_micro.to_string(),"unresolved":r.unresolved,"halted":r.halted,"invalid_gap":r.invalid_gap,"quote_pairs":r.quote_pairs,"maker_exits":r.maker_exits,"taker_exits":r.taker_exits})
+        }else{
+            let r=self.paper.report();
+            serde_json::json!({"entries":r.entries,"closed":r.closed,"wins":r.wins,"expired":r.expired,"rejected":r.rejected,"net_micro":r.net_micro.to_string(),"fees_micro":r.fees_micro.to_string(),"funding_micro":r.funding_micro.to_string(),"max_dd_micro":r.max_dd_micro.to_string(),"unresolved":r.unresolved,"halted":r.halted,"position_open":self.paper.position_open(),"entry_pending":self.paper.entry_pending()})
+        };
+        v["delta_trades"]=self.trades.into();v["reference_trades"]=self.ref_trades.into();v["fx_updates"]=self.fx_count.into();v["spot_updates"]=self.spot_updates.into();v["funding_updates"]=self.funding_updates.into();v
     }
     fn reference(&mut self,venue:Venue,at:u64,price:i64){
         let i=if venue==Venue::Binance{0}else{1};
