@@ -12,6 +12,7 @@ pub mod rawpaper;
 pub mod marketmaker;
 pub mod portfolio;
 pub mod continuous;
+pub mod crossimpact;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
 

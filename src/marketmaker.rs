@@ -30,6 +30,7 @@ impl MarketMaker{
         let n=self.notional(p);
         if maker{(n*self.maker_fee as i128+999_999)/1_000_000}else{(n*self.cfg.round_trip_fee_ppm as i128+1_999_999)/2_000_000}
     }
+    pub fn retire(&mut self){self.gap();self.report.halted=true;}
     pub fn position_open(&self)->bool{self.inventory.is_some()}
     pub fn gap(&mut self){
         if self.pair.is_some()||self.inventory.is_some()||self.pending.is_some(){

@@ -136,6 +136,8 @@ impl Session{
     }
     pub fn position_open(&self)->bool{self.market.as_ref().map(|m|m.position_open()).unwrap_or_else(||self.paper.position_open())}
     pub fn funding_ambiguous(&self)->bool{self.market.as_ref().is_some_and(|m|m.report().invalid_gap)}
+    pub fn retire(&mut self,at:u64){self.paper.retire(at);if let Some(m)=&mut self.market{m.retire();}}
+    pub fn needs_retirement_exit(&self)->bool{self.market.is_none()&&self.paper.position_open()}
     pub fn recover_gap(&mut self,at:u64){self.paper.recover_gap(at);}
     pub fn report_json(&self)->Value{
         let mut v=if let Some(m)=&self.market{

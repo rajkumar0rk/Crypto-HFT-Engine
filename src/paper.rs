@@ -216,6 +216,7 @@ impl Paper {
         }
     }
     // Downtime is a market-data gap; pending entries cancel, open positions retain their cost and must exit at fresh observed prices.
+    pub fn retire(&mut self,at:u64){self.report.halted=true;self.recover_gap(at);}
     pub fn recover_gap(&mut self,at:u64){self.cancel_entry();if self.position.is_some(){self.exit=Some(at.saturating_add(self.p.latency_ns));}}
     pub fn position_open(&self)->bool{self.position.is_some()}
     pub fn entry_pending(&self)->bool{self.pending.is_some()||self.resting.is_some()}

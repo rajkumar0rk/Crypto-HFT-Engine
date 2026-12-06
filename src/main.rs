@@ -155,6 +155,7 @@ async fn main() -> Result<()> {
             if seconds.is_some_and(|s|s==0 || s>86400){return Err("duration must be 1..86400 seconds".into());}
             capture(path, limit, config()?, args[1] == "live-paper",seconds).await
         }
+        Some("research-crossimpact")=>crypto_hft_engine::crossimpact::research(std::path::Path::new(args.get(2).ok_or("research-crossimpact DATA_DIR REPORT_PATH")?),std::path::Path::new(args.get(3).ok_or("missing report path")?)),
         Some("live-portfolio") => {
             let data=std::path::Path::new(args.get(2).ok_or("live-portfolio DATA_DIR STATUS_PATH [ROTATE_SECONDS] [DURATION_SECONDS]")?);
             let status=std::path::Path::new(args.get(3).ok_or("missing status path")?);

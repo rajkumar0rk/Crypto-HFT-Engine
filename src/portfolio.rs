@@ -11,6 +11,8 @@ struct Lane{name:String,mode:String,session:Session,capital:i64,#[serde(default)
 #[derive(serde::Serialize,serde::Deserialize)]
 pub struct Portfolio{
     #[serde(default)] funding:FundingClock,
+    #[serde(default)] retired:bool,
+    #[serde(default)] candidate:Option<crate::crossimpact::Live>,
     lanes:Vec<Lane>,anchor:u64,quotes:[u64;3],last_quote:[Option<u64>;3],frames:[u64;4],gaps:[u64;4],events:u64,at:u64,eval:Hist,ingress:Hist
 }
 impl Portfolio{
@@ -24,7 +26,7 @@ impl Portfolio{
         }
         let p=PaperConfig{capital_micro:p.capital_micro.checked_mul(2).ok_or("capital overflow")?,maker_fee_ppm:Some(236),..p};
         lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,missing_funding:0,estimated_funding:0,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
-        Ok(Self{funding:FundingClock::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
+        Ok(Self{funding:FundingClock::default(),retired:false,candidate:None,lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8],now:u64)->R<()>{
         if at<self.at{return Err("non-monotonic portfolio input".into());}
@@ -47,7 +49,8 @@ impl Portfolio{
             _=>{}
         }
         if matches!(decoded,Decoded::Gap(0)){self.funding.quote=None;self.funding.mark=None;}
-        for lane in &mut self.lanes{lane.session.apply_decoded(at,&decoded)?;}
+        for lane in &mut self.lanes{if !self.retired||lane.session.needs_retirement_exit(){lane.session.apply_decoded(at,&decoded)?;}}
+        if let Some(c)=&mut self.candidate{c.apply(self.anchor,at,&decoded)?;}
         self.eval.add(start.elapsed().as_nanos().min(u64::MAX as u128)as u64);
         self.ingress.add(now.saturating_sub(at));
         Ok(())
@@ -95,6 +98,20 @@ impl Portfolio{
         for l in &mut self.lanes{l.session.recover_gap(at);}
         Ok(())
     }
+    pub fn retire_experiments(&mut self,at:u64){
+        if !self.retired{
+            for l in &mut self.lanes{l.session.retire(at);}
+            self.retired=true;
+            self.candidate=Some(crate::crossimpact::Live::default());
+        }
+    }
+    pub fn load_candidate(&mut self,model_path:&std::path::Path)->R<()>{
+        if self.retired&&model_path.exists(){
+            let m=crate::crossimpact::load_model(model_path)?;
+            if let Some(c)=&mut self.candidate{c.install(m)?;}
+        }
+        Ok(())
+    }
     pub fn anchor(&self)->u64{self.anchor}
     pub fn last_event(&self)->u64{self.at}
     pub fn event_count(&self)->u64{self.events}
@@ -111,8 +128,11 @@ impl Portfolio{
             let mut r=l.session.report_json();
             r["strategy"]=l.name.clone().into();r["mode"]=l.mode.clone().into();r["capital_micro"]=l.capital.into();if self.funding.enabled{r["estimated_funding_events"]=l.estimated_funding.into();r["missing_funding_events"]=l.missing_funding.into();}r
         }).collect::<Vec<_>>();
+        let retired_count=if self.retired{rows.len()}else{0};
+        let retired_rows=if self.retired{rows.clone()}else{vec![]};
+        let rows=if self.retired{self.candidate.as_ref().map(|c|vec![c.report()]).unwrap_or_default()}else{rows};
         let age=self.last_quote.map(|v|v.map(|t|now.saturating_sub(t)/1_000_000));
-        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows})
+        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows,"retired_configurations":retired_count,"retired_strategies":retired_rows,"active_paper_configurations":if self.retired{self.candidate.as_ref().map(|c|usize::from(c.enabled())).unwrap_or(0)}else{21},"research_validation_required":self.retired})
     }
 }
 #[cfg(test)]mod tests{
@@ -127,6 +147,16 @@ impl Portfolio{
    let s=p.snapshot("x","running",1_000_000_001);
    assert_eq!(s["funding_boundaries"],1);assert_eq!(s["flat_funding_boundaries"],1);
    assert_eq!(s["funding_rate_observed"],true);assert_eq!(s["mark_price_observed"],true);
+ }
+ #[test]fn retirement_preserves_history_and_blocks_old_entries(){
+   let mut p=Portfolio::new(1000,Config::default(),PaperConfig::default()).unwrap();
+   p.retire_experiments(1);
+   let raw=br#"{"ap":"68519.0","as":"285","bp":"68518.0","bs":"2452","sy":"BTCUSD","ts":1775037882748105,"type":"ob_l1"}"#;
+   p.apply(0,2,raw,2).unwrap();
+   let s=p.snapshot("x","running",2);
+   assert_eq!(s["retired_configurations"],21);assert_eq!(s["active_paper_configurations"],0);
+   assert_eq!(s["strategies"].as_array().unwrap().len(),1);
+   assert!(s["retired_strategies"].as_array().unwrap().iter().all(|r|r["halted"]==true));
  }
  #[test]fn shared_decoding_and_independent_lanes(){
   let mut p=Portfolio::new(1_775_000_000_000_000_000,Config::default(),PaperConfig::default()).unwrap();
