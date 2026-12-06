@@ -4,7 +4,7 @@
 use crate::{Quote,Venue,rawpaper::{self,Decoded},status,SIZE_SCALE};
 use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
-use std::{collections::{VecDeque,BTreeMap},fs::{self,File},io::{self,BufRead,BufReader,BufWriter,Read,Write},path::{Path,PathBuf},process::{Command,Stdio}};
+use std::{collections::{VecDeque,BTreeMap},fs::{self,File},io::{BufRead,BufReader,BufWriter,Read,Write},path::{Path,PathBuf},process::{Command,Stdio}};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const N:usize=7;
 const MS:u64=1_000_000;
@@ -165,7 +165,7 @@ impl Live{
         Ok(())
     }
     pub fn report(&self)->Value{
-        json!({"strategy":NAME,"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.model.is_some(){"paper-enabled"}else{"awaiting-validation"},"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":self.metrics.unresolved,"halted":self.halted,"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.is_some()})
+        json!({"strategy":NAME,"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.model.is_some(){"paper-enabled"}else{"awaiting-validation"},"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.is_some()})
     }
 }
 struct Samples{features:Features,pending:VecDeque<Trial>,out:BufWriter<File>,first:u64,last:u64,rows:u64}
@@ -228,7 +228,7 @@ fn extract(data:&Path,tmp:&Path)->R<(u64,u64,u64,usize,u64)>{
             let len=u32::from_le_bytes(h[9..].try_into()?)as usize;
             if source>3||len>512*1024||at<last{return Err("invalid or unordered raw journal".into());}
             bytes.resize(len,0);r.read_exact(&mut bytes)?;last=at;frames+=1;
-            if source!=2||len==0{s.apply(at,rawpaper::decode(source,at,&bytes)?)?;}
+            if len==0||match source{0=>bytes.windows(7).any(|x|x==b"\"ob_l1\""),1=>bytes.windows(10).any(|x|x==b"bookTicker"),3=>bytes.windows(18).any(|x|x==b"orderbook.1.BTCUSDT"),_=>false}{s.apply(at,rawpaper::decode(source,at,&bytes)?)?;}
         }
         drop(r);if !child.wait()?.success(){return Err("gzip invalid".into());}
     }
