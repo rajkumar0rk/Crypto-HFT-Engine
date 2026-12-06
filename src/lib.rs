@@ -11,6 +11,7 @@ pub mod maker;
 pub mod rawpaper;
 pub mod marketmaker;
 pub mod portfolio;
+pub mod continuous;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
 

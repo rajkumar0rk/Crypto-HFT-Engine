@@ -15,7 +15,10 @@ const SOURCES:[Source;4]=[
     Source{id:2,url:"wss://fstream.binance.com/market/stream?streams=btcusdt@aggTrade/btcusdt@markPrice@1s",sub:None},
     Source{id:3,url:"wss://stream.bybit.com/v5/public/linear",sub:Some(r#"{"op":"subscribe","args":["orderbook.1.BTCUSDT","orderbook.50.BTCUSDT","publicTrade.BTCUSDT","tickers.BTCUSDT"]}"#)},
 ];
-struct Frame { source:u8, at:u64, bytes:Vec<u8> }
+pub(crate) struct Frame { pub source:u8, pub at:u64, pub bytes:Vec<u8> }
+pub(crate) fn spawn_sources(start:Arc<Instant>,tx:mpsc::Sender<Frame>)->JoinSet<Result<(),String>>{
+    let mut tasks=JoinSet::new();for s in SOURCES{tasks.spawn(source(s,start.clone(),tx.clone()));}tasks
+}
 async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),String> {
     let mut delay=1;
     loop {

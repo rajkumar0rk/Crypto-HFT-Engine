@@ -155,6 +155,15 @@ async fn main() -> Result<()> {
             if seconds.is_some_and(|s|s==0 || s>86400){return Err("duration must be 1..86400 seconds".into());}
             capture(path, limit, config()?, args[1] == "live-paper",seconds).await
         }
+        Some("live-portfolio") => {
+            let data=std::path::Path::new(args.get(2).ok_or("live-portfolio DATA_DIR STATUS_PATH [ROTATE_SECONDS] [DURATION_SECONDS]")?);
+            let status=std::path::Path::new(args.get(3).ok_or("missing status path")?);
+            let rotate=args.get(4).map(|x|x.parse()).transpose()?.unwrap_or(120);
+            let duration=args.get(5).map(|x|x.parse()).transpose()?;
+            let(p,_)=paper_config()?;
+            let budget=env::var("HFT_DATA_BUDGET_KIB").unwrap_or_else(|_|"8388608".to_owned()).parse()?;
+            crypto_hft_engine::continuous::run(data,status,rotate,duration,config()?,p,budget).await
+        }
         Some("raw-capture") => crypto_hft_engine::raw::capture(args.get(2).ok_or("raw-capture PATH [SECONDS]")?, args.get(3).map(|x| x.parse()).transpose()?.unwrap_or(60)).await,
         Some("live-raw-paper") => {let(p,s)=paper_config()?;let cfg=config()?;let dynamic=env::var("HFT_USDT_USD").is_err();crypto_hft_engine::raw::capture_with_paper(args.get(2).ok_or("live-raw-paper PATH [SECONDS]")?,args.get(3).map(|x|x.parse()).transpose()?.unwrap_or(60),Some((cfg,p,s,dynamic))).await},
         Some("raw-paper") => {let(p,s)=paper_config()?;let cfg=config()?;let dynamic=env::var("HFT_USDT_USD").is_err();crypto_hft_engine::rawpaper::replay(args.get(2).ok_or("raw-paper PATH [SETTLEMENT_CSV]")?,cfg,p,s,args.get(3).map(String::as_str),dynamic)},
@@ -162,6 +171,6 @@ async fn main() -> Result<()> {
         Some("replay") => replay(args.get(2).ok_or("replay PATH")?, config()?, false),
         Some("paper") => replay(args.get(2).ok_or("paper PATH")?, config()?, true),
         Some("bench") => { bench(args.get(2).map(|x| x.parse()).transpose()?.unwrap_or(1_000_000)); Ok(()) }
-        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] [SECONDS] | raw-capture PATH [SECONDS] | live-raw-paper PATH [SECONDS] | raw-paper PATH [SETTLEMENT_CSV] | raw-to-l1 INPUT OUTPUT | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
+        _ => { println!("crypto-hft-engine capture/live-paper PATH [MAX_RECORDS] [SECONDS] | live-portfolio DATA_DIR STATUS_PATH [ROTATE_SECONDS] [DURATION_SECONDS] | raw-capture PATH [SECONDS] | live-raw-paper PATH [SECONDS] | raw-paper PATH [SETTLEMENT_CSV] | raw-to-l1 INPUT OUTPUT | replay PATH | paper PATH | bench [EVENTS]"); Ok(()) }
     }
 }
