@@ -1,0 +1,42 @@
+name: Reuse existing HTTPS dashboard for HFT
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/hft-public-dashboard.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  expose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reuse old authenticated HTTPS reverse proxy only
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[0-9.]+$ ]]
+          ssh -F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $VPS_HOST $GITHUB_RUN_ID" < deploy/vps/public-dashboard.sh
+      - name: Verify external trusted HTTPS and authentication gate
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          set -euo pipefail
+          for path in / /status.json; do
+            code=$(curl -sS --connect-timeout 8 --max-time 15 -o /dev/null -w '%{http_code}' "https://$VPS_HOST$path")
+            [[ "$code" == 401 ]]
+          done
+          echo "External HTTPS verified: dashboard and JSON require login."
