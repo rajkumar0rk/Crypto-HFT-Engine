@@ -74,6 +74,7 @@ pub fn decode(source:u8,at:u64,data:&[u8])->R<Decoded>{
     };
     Ok(result)
 }
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Session{
     paper:Paper,market:Option<crate::marketmaker::MarketMaker>,strategy:Strategy,dynamic_fx:bool,last_fx:Option<u64>,last:u64,
     trades:u64,quotes:u64,fx_count:u64,funding_count:u64,prior_ref:[Option<(u64,i64)>;2],ref_trades:u64,spot_updates:u64,funding_updates:u64,
@@ -120,6 +121,7 @@ impl Session{
         }
         Ok(())
     }
+    pub fn recover_gap(&mut self,at:u64){self.paper.recover_gap(at);}
     pub fn report_json(&self)->Value{
         let mut v=if let Some(m)=&self.market{
             let r=m.report();

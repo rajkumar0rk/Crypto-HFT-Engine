@@ -3,6 +3,7 @@ use crate::{Side,Quote,SIZE_SCALE};
 #[derive(Clone,Copy,Debug)]
 pub struct Trade {pub at_ns:u64,pub exchange_ns:u64,pub price:i64,pub size:i64,pub aggressor:Side}
 #[derive(Clone,Copy,Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Resting {pub side:Side,pub price:i64,pub expires:u64,pub active_ns:u64,pub min_exchange_ns:u64,pub ahead:i128,pub last_exchange_ns:u64}
 impl Resting{
     pub fn activate(side:Side,price:i64,q:Quote,expires:u64,anchor:u64,clock_guard_ns:u64)->Option<Self>{

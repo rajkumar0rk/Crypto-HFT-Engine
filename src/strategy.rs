@@ -1,6 +1,7 @@
 //! Independently selectable research hypotheses; no claim of positive expectancy.
 use crate::{Candidate,Config,Event,Side,Venue,features::FeatureEngine};
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub enum Strategy {
     #[default] Convergence, Consensus, Imbalance, Microprice, OrderFlow, Momentum, LeadLag, SpreadReversion, TradeLeadLag, SpotBasis, MarketMaking,
 }
@@ -13,6 +14,7 @@ impl Strategy {
         })
     }
 }
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Signals { pub strategy:Strategy, features:FeatureEngine, last_delta:Option<crate::Quote>, basis:Option<i128>, samples:u32,last_sample:u64 }
 impl Signals{
     pub fn new(strategy:Strategy)->Self{Self{strategy,features:FeatureEngine::default(),last_delta:None,basis:None,samples:0,last_sample:0}}

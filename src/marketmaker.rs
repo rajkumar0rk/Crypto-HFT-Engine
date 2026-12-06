@@ -1,16 +1,21 @@
 //! Two-sided passive quote-cycle simulator. A data gap invalidates outstanding simulated orders.
 use crate::{Config,Quote,Side,SIZE_SCALE,maker::{Resting,Trade},paper::PaperConfig};
 #[derive(Clone,Copy,Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct Pending{bid:i64,ask:i64,ready:u64,expires:u64}
 #[derive(Clone,Copy,Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct Pair{bid:Resting,ask:Resting}
 #[derive(Clone,Copy,Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct Inventory{side:Side,price:i64,fee:i128,opened:u64,opposite:Resting,funding:i128}
 #[derive(Clone,Copy,Debug,Default)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct MarketReport{
     pub quote_pairs:u64,pub rejected_pairs:u64,pub cancelled_pairs:u64,pub entries:u64,pub maker_exits:u64,pub taker_exits:u64,
     pub wins:u64,pub net_micro:i128,pub fees_micro:i128,pub funding_micro:i128,pub max_dd_micro:i128,pub halted:bool,pub unresolved:bool,pub invalid_gap:bool,
 }
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct MarketMaker{
     p:PaperConfig,cfg:Config,anchor:u64,maker_fee:u32,pending:Option<Pending>,pair:Option<Pair>,inventory:Option<Inventory>,report:MarketReport,peak:i128,last:u64,last_trade:Option<(u64,i64,i64,Side)>,last_funding:Option<u64>,last_quote:Option<Quote>,
 }

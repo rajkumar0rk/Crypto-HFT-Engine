@@ -20,12 +20,14 @@ pub const SIZE_SCALE: i64 = 100_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub enum Venue { Delta = 0, Binance = 1, Bybit = 2 }
 impl Venue {
     pub const ALL: [Self; 3] = [Self::Delta, Self::Binance, Self::Bybit];
     pub fn from_id(id: u8) -> Option<Self> { Self::ALL.get(id as usize).copied() }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Quote {
     pub bid: i64, pub ask: i64, pub bid_size: i64, pub ask_size: i64,
     pub exchange_ns: u64, pub received_ns: u64, pub sequence: u64,
@@ -56,6 +58,7 @@ pub fn fixed(s: &str, digits: u32) -> Option<i64> {
     Some(n)
 }
 #[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Config {
     pub max_age_ns: u64,
     pub max_skew_ns: u64,
@@ -71,11 +74,13 @@ impl Default for Config {
         round_trip_fee_ppm: 1180, extra_cost_ppm: 100, usdt_usd: 0, basis: 0 } }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub enum Side { Long, Short }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Candidate { pub reference: Venue, pub side: Side, pub edge_ppm: i64 }
 
 #[derive(Default)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Engine { quotes: [Option<Quote>; 3], last_ns: u64 }
 impl Engine {
     pub fn quote(&self,v:Venue)->Option<Quote>{self.quotes[v as usize]}

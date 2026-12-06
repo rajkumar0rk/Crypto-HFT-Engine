@@ -4,7 +4,9 @@ use serde_json::{Value,json};
 use std::time::Instant;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 pub const STRATEGIES:[&str;10]=["convergence","consensus","imbalance","microprice","orderflow","momentum","leadlag","spread-reversion","trade-leadlag","spot-basis"];
-struct Lane{name:&'static str,mode:&'static str,session:Session,capital:i64}
+#[derive(serde::Serialize,serde::Deserialize)]
+struct Lane{name:String,mode:String,session:Session,capital:i64}
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Portfolio{
     lanes:Vec<Lane>,anchor:u64,quotes:[u64;3],last_quote:[Option<u64>;3],frames:[u64;4],gaps:[u64;4],events:u64,at:u64,eval:Hist,ingress:Hist
 }
@@ -14,11 +16,11 @@ impl Portfolio{
         for name in STRATEGIES{
             for (mode,fee) in [("taker",None),("maker-entry",Some(236))]{
                 let p=PaperConfig{maker_fee_ppm:fee,..p};
-                lanes.push(Lane{name,mode,capital:p.capital_micro,session:Session::new(anchor,cfg,p,Strategy::parse(name).unwrap(),true)?});
+                lanes.push(Lane{name:name.to_owned(),mode:mode.to_owned(),capital:p.capital_micro,session:Session::new(anchor,cfg,p,Strategy::parse(name).unwrap(),true)?});
             }
         }
         let p=PaperConfig{capital_micro:p.capital_micro.checked_mul(2).ok_or("capital overflow")?,maker_fee_ppm:Some(236),..p};
-        lanes.push(Lane{name:"market-making",mode:"two-sided",capital:p.capital_micro,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
+        lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
         Ok(Self{lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8],now:u64)->R<()>{
@@ -37,10 +39,26 @@ impl Portfolio{
         self.ingress.add(now.saturating_sub(at));
         Ok(())
     }
+    pub fn recover_gap(&mut self,at:u64)->R<()>{
+        for source in 0..4{self.apply(source,at,b"",at)?;}
+        for l in &mut self.lanes{l.session.recover_gap(at);}
+        Ok(())
+    }
+    pub fn anchor(&self)->u64{self.anchor}
+    pub fn last_event(&self)->u64{self.at}
+    pub fn event_count(&self)->u64{self.events}
+    pub fn validate_checkpoint(&self)->R<()>{
+        if self.lanes.len()!=21{return Err("checkpoint lane count mismatch".into());}
+        for (i,l) in self.lanes.iter().enumerate(){
+            let (name,mode)=if i==20{("market-making","two-sided")}else{(STRATEGIES[i/2],if i%2==0{"taker"}else{"maker-entry"})};
+            if l.name!=name||l.mode!=mode{return Err("checkpoint lane order mismatch".into());}
+        }
+        Ok(())
+    }
     pub fn snapshot(&self,run:&str,state:&str,now:u64)->Value{
         let rows=self.lanes.iter().map(|l|{
             let mut r=l.session.report_json();
-            r["strategy"]=l.name.into();r["mode"]=l.mode.into();r["capital_micro"]=l.capital.into();r
+            r["strategy"]=l.name.clone().into();r["mode"]=l.mode.clone().into();r["capital_micro"]=l.capital.into();r
         }).collect::<Vec<_>>();
         let age=self.last_quote.map(|v|v.map(|t|now.saturating_sub(t)/1_000_000));
         json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"strategies":rows})

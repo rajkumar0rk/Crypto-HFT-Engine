@@ -5,8 +5,19 @@ pub fn atomic_write(path:&Path, body:&str)->io::Result<()> {
     fs::write(&temp,body)?;
     fs::rename(temp,path)
 }
+// Durable checkpoint replacement; parent directory is synced after rename.
+pub fn durable_write(path:&Path,body:&[u8])->io::Result<()>{
+    use std::io::Write;
+    let mut temp=path.as_os_str().to_owned();temp.push(".tmp");
+    let temp=std::path::PathBuf::from(temp);
+    let mut f=fs::OpenOptions::new().write(true).create(true).truncate(true).open(&temp)?;
+    f.write_all(body)?;f.sync_all()?;drop(f);fs::rename(temp,path)?;
+    if let Some(parent)=path.parent(){fs::File::open(parent)?.sync_all()?;}
+    Ok(())
+}
 pub fn unix_ms()->u64{SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis().min(u64::MAX as u128)as u64}
 #[derive(Default)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Hist { bins:[u64;32], n:u64 }
 impl Hist{
     pub fn add(&mut self,ns:u64){let i=if ns==0{0}else{(64-ns.leading_zeros()).min(31)as usize};self.bins[i]+=1;self.n+=1;}

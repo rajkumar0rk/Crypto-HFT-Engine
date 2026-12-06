@@ -3,6 +3,7 @@ use crate::{Event,Quote,Venue};
 #[derive(Clone,Copy,Debug,Default)]
 pub struct Features { pub imbalance_ppm:i64, pub microprice_offset_ppm:i64, pub ofi_native:i128, pub momentum_ppm:i64 }
 #[derive(Default)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct FeatureEngine { prev:[Option<Quote>;3] }
 impl FeatureEngine {
     pub fn apply(&mut self,e:Event)->Option<Features>{

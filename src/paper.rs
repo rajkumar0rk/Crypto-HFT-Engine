@@ -1,5 +1,6 @@
 use crate::{Config, Engine, Event, Quote, Side, Venue, SIZE_SCALE, strategy::{Signals,Strategy},maker::{Resting,Trade}};
 #[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct PaperConfig {
     pub capital_micro: i64,
     pub lots: u32,
@@ -21,15 +22,19 @@ impl Default for PaperConfig {
         stop_ppm: 2000, take_ppm: 2500, slip_ppm: 50, loss_limit_micro: 10_000_000, max_trades: 100, maker_fee_ppm:None, clock_guard_ns:50_000_000 } }
 }
 #[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct Pending { side: Side, sent: u64, ready: u64, expires: u64, limit:Option<i64> }
 #[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize,serde::Deserialize)]
 struct Position { side: Side, price: i64, opened: u64, fee: i128, funding:i128 }
 #[derive(Clone, Copy, Debug, Default)]
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Report {
     pub entries: u64, pub closed: u64, pub wins: u64, pub expired: u64, pub rejected: u64,
     pub net_micro: i128, pub fees_micro: i128, pub max_dd_micro: i128, pub funding_micro:i128,
     pub unresolved: bool, pub halted: bool,
 }
+#[derive(serde::Serialize,serde::Deserialize)]
 pub struct Paper {
     engine: Engine, cfg: Config, p: PaperConfig, signals: Signals,
     pending: Option<Pending>, position: Option<Position>, exit: Option<u64>,
@@ -210,6 +215,8 @@ impl Paper {
                 ready: e.at_ns.saturating_add(self.p.latency_ns), expires: e.at_ns.saturating_add(self.p.order_timeout_ns) });
         }
     }
+    // Downtime is a market-data gap; pending entries cancel, open positions retain their cost and must exit at fresh observed prices.
+    pub fn recover_gap(&mut self,at:u64){self.cancel_entry();if self.position.is_some(){self.exit=Some(at.saturating_add(self.p.latency_ns));}}
     pub fn position_open(&self)->bool{self.position.is_some()}
     pub fn entry_pending(&self)->bool{self.pending.is_some()||self.resting.is_some()}
     pub fn report(&self) -> Report {
