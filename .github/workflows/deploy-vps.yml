@@ -1,0 +1,81 @@
+name: Deploy BTC HFT research to VPS
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/deploy-vps.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Verify and build research binary only
+        run: |
+          cargo test
+          cargo build --release --bin crypto-hft-engine
+      - name: Package and checksum
+        run: |
+          mkdir package
+          cp target/release/crypto-hft-engine package/
+          cp deploy/vps/capture.sh deploy/vps/analyze.sh deploy/vps/summarize.py deploy/vps/index.html deploy/vps/*.service package/
+          (cd package && sha256sum * > SHA256SUMS)
+          tar -czf hft.tar.gz -C package .
+      - name: Deploy through verified SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          # Confirm host identity and initial target state before uploading.
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test ! -e "$HOME/.local/share/crypto-hft-engine"'
+          scp "${opts[@]}" hft.tar.gz "$VPS_USER@$VPS_HOST:.hft-deploy-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/install-user.sh
+      - name: Verify first completed paper report on VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          ssh -F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          for i in $(seq 1 48); do
+            if [[ -s "$HOME/.local/share/crypto-hft-engine/public/status.json" ]]; then break; fi
+            sleep 5
+          done
+          for u in crypto-hft-engine-collector crypto-hft-engine-worker crypto-hft-engine-dashboard; do
+            systemctl --user is-active "$u.service"
+          done
+          python3 - <<'PY'
+          import json,os
+          s=json.load(open(os.path.expanduser("~/.local/share/crypto-hft-engine/public/status.json")))
+          assert s["mode"]=="paper_replay_only"
+          assert len(s["strategies"])==21
+          assert s["all_venues_received"]
+          print(json.dumps(s))
+          PY
+          echo "Deployment validated on target: all venues, all 21 paper configurations."
+          REMOTE

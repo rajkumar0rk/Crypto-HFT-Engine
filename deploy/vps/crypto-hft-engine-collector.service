@@ -1,0 +1,20 @@
+[Unit]
+Description=Crypto HFT BTC production public data collector
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=3
+[Service]
+Type=simple
+ExecStart=%h/.local/share/crypto-hft-engine/bin/capture.sh
+WorkingDirectory=%h/.local/share/crypto-hft-engine
+Restart=on-failure
+RestartSec=15
+KillSignal=SIGINT
+TimeoutStopSec=25
+Nice=5
+CPUQuota=55%
+MemoryMax=192M
+NoNewPrivileges=yes
+UMask=0077
+[Install]
+WantedBy=default.target
