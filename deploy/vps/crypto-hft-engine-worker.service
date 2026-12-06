@@ -1,15 +1,15 @@
 [Unit]
-Description=Crypto HFT independent BTC paper replay worker
+Description=Crypto HFT BTC lossless journal archive worker
 StartLimitIntervalSec=300
 StartLimitBurst=3
 [Service]
 Type=simple
-ExecStart=%h/.local/share/crypto-hft-engine/bin/analyze.sh
+ExecStart=%h/.local/share/crypto-hft-engine/bin/archive.sh
 WorkingDirectory=%h/.local/share/crypto-hft-engine
 Restart=on-failure
 RestartSec=15
 Nice=15
-CPUQuota=35%
+CPUQuota=20%
 MemoryMax=128M
 NoNewPrivileges=yes
 UMask=0077
