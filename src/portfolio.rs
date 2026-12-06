@@ -89,6 +89,8 @@ impl Portfolio{
         Ok(())
     }
     pub fn recover_gap(&mut self,at:u64)->R<()>{
+        // A missed boundary during downtime is unknown, never infer a settlement from pre-gap data.
+        self.funding.quote=None;self.funding.mark=None;self.last_quote[0]=None;
         for source in 0..4{self.apply(source,at,b"",at)?;}
         for l in &mut self.lanes{l.session.recover_gap(at);}
         Ok(())
