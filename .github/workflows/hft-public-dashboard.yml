@@ -12,10 +12,10 @@ concurrency:
 jobs:
   expose:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
-      - name: Reuse old authenticated HTTPS reverse proxy only
+      - name: Restore retired HTTPS proxy with password authentication
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -29,7 +29,7 @@ jobs:
           printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
           printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[0-9.]+$ ]]
-          ssh -F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $VPS_HOST $GITHUB_RUN_ID" < deploy/vps/public-dashboard.sh
+          ssh -F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $VPS_HOST $GITHUB_RUN_ID" < deploy/vps/restore-public-dashboard.sh
       - name: Verify external trusted HTTPS and authentication gate
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
