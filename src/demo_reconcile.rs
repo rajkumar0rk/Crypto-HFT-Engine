@@ -184,3 +184,154 @@ pub(crate) async fn funding_window(t:&Testnet,account:u64,pid:u64,start_us:u64,e
         assert_eq!(position(&json!({"success":true,"result":{"size":5}})).unwrap(),5);
     }
 }
+
+#[cfg(test)]
+mod end_to_end {
+    // The actual writer validation/journal and reconciliation decoders are
+    // exercised through a deterministic mock exchange. No HTTP or secrets.
+    use super::*;
+    use crate::{Quote,Venue,demo_order::{Prepared,DemoQuote},demo_writer::{Transport,Submission,submit_once},
+        leadlag_store::DurableRuntime,leadlag_runtime::{PaperEvidence,DemoEvidence},
+        leadlag_paper::{Terms,Funding,Mark},leadlag_execution::{Outcome,Direction}};
+    use serde_json::json;
+    use std::{fs,path::{Path,PathBuf}};
+    #[cfg(unix)]use std::os::unix::fs::PermissionsExt;
+    const T:u64=1_775_000_000_000_000_000;
+    const ACCOUNT:u64=42;
+    const PRODUCTS:[u64;2]=[12,13];
+    fn index(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
+    fn base(a:Asset)->i64{if a==Asset::Btc{50_000_000_000}else{2_000_000_000}}
+    fn product(a:Asset)->Product{Product{asset:a,id:PRODUCTS[index(a)],tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590}}
+    fn q(p:i64,t:u64)->Quote{Quote{bid:p,ask:p+100_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t}}
+    fn evidence(a:Asset,t:u64)->PaperEvidence{PaperEvidence{
+        terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),
+        funding:Some(Funding{at:t,due:T+3600_000_000_000,interval:3600_000_000_000,rate_ppm:100}),
+        mark:Some(Mark{at:t,price:base(a)})}}
+    fn demo(a:Asset,t:u64,owned:i32)->DemoEvidence{DemoEvidence{product:product(a),quote:DemoQuote{quote:q(base(a),t),mark_micro:base(a),mark_at:t},account_verified:true,
+        isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
+    struct Temp(PathBuf);
+    impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("hft-e2e-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));fs::create_dir(&p).unwrap();#[cfg(unix)]fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();Self(p)}}
+    impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+    struct Mock{calls:usize,reply:Option<Value>,body:Option<Value>}
+    impl Transport for Mock{
+        async fn post(&mut self,body:&str)->R<Value>{
+            self.calls+=1;self.body=Some(serde_json::from_str(body)?);
+            self.reply.take().ok_or_else(||"simulated connection loss after POST".into())
+        }
+    }
+    fn order_json(a:Asset,i:&Intent,oid:u64,filled:i32)->Value{
+        json!({"success":true,"result":{"id":oid,"user_id":ACCOUNT,"product_id":i.product_id,"product_symbol":symbol(a),
+        "client_order_id":i.id,"size":i.size,"unfilled_size":i.size-filled,"state":if filled==i.size{"closed"}else{"cancelled"},
+        "side":if i.side==Direction::Buy{"buy"}else{"sell"},"reduce_only":i.reduce_only}})
+    }
+    // Use the real Step 3 parsers, not invented reconciliation booleans.
+    fn receipts(a:Asset,i:&Intent,oid:u64,filled:i32,t:u64)->Evidence{
+        let (order,exchange_order_id)=super::order(&order_json(a,i,oid,filled),i,ACCOUNT,a).unwrap();
+        let actual=i.before+if i.side==Direction::Buy{filled}else{-filled};
+        let actual_lots=position(&json!({"success":true,"result":{"size":actual}})).unwrap();
+        let price=(base(a)/1_000_000).to_string();
+        let fs=if filled==0{vec![]}else{vec![json!({"id":format!("fill-{oid}"),"order_id":oid,"product_id":i.product_id,"product_symbol":symbol(a),
+            "side":if i.side==Direction::Buy{"buy"}else{"sell"},"size":filled,"fill_type":"normal","settling_asset_symbol":"USD","price":price,
+            "commission":"0.125","created_at":"2026-04-02T00:00:00Z"})]};
+        let fills=super::fills(&fs,i,&order,oid,a).unwrap();
+        let (m,active)=if actual==0{(json!([]),json!([]))}else{
+            let b=base(a)/1_000_000;
+            let liq=if actual>0{b*9/10}else{b*11/10};
+            let stop=if actual>0{liq+2}else{liq-2};
+            (json!([{"user_id":ACCOUNT,"product_id":i.product_id,"product_symbol":symbol(a),"size":actual,"liquidation_price":liq.to_string(),"mark_price":b.to_string(),"margin_mode":"isolated","auto_topup":false}]),
+             json!([{"user_id":ACCOUNT,"id":oid+1000,"product_id":i.product_id,"side":if actual>0{"sell"}else{"buy"},"size":actual.unsigned_abs(),"reduce_only":true,
+                "state":"pending","stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":stop.to_string()}]))
+        };
+        let protection_verified=protection(&json!({"success":true,"result":m}),&json!({"success":true,"result":active}),product(a),ACCOUNT,actual).unwrap();
+        let available_e8=wallet(&json!({"success":true,"result":[{"user_id":ACCOUNT,"asset_symbol":"USD","available_balance":"100"}]}),ACCOUNT).unwrap();
+        Evidence{order,exchange_order_id,fills,actual_lots,protection_verified,isolated_verified:true,available_e8,observed_ns:t}
+    }
+    fn verify(s:&mut DurableRuntime,t:u64){
+        for a in [Asset::Btc,Asset::Eth]{let owned=s.runtime().demo[index(a)].owned;assert!(s.verify_recovered_mock(a,demo(a,t,owned),t).unwrap());}
+    }
+    fn signal(s:&mut DurableRuntime,a:Asset,t:u64,open:bool){
+        let b=base(a);let gap=if a==Asset::Btc{150_000_000}else{4_000_000};
+        s.market(a,Venue::Delta,Some(q(b,t)),t,evidence(a,t)).unwrap();
+        s.market(a,Venue::Binance,Some(q(b+if open{gap}else{0},t)),t,evidence(a,t)).unwrap();
+    }
+    fn prepare(s:&mut DurableRuntime,a:Asset,t:u64,id:&str)->Prepared{
+        let owned=s.runtime().demo[index(a)].owned;
+        s.prepare_mock(a,demo(a,t,owned),t,id).unwrap().unwrap()
+    }
+    async fn send(s:&DurableRuntime,a:Asset,p:&Prepared,d:&Path,t:u64,m:&mut Mock)->R<Submission>{
+        submit_once(m,a,ACCOUNT,product(a).id,p,&s.runtime().demo[index(a)],d,||Ok(t)).await
+    }
+    #[tokio::test]
+    async fn both_assets_entry_ack_fill_restart_and_reduce_only_exit(){
+        let d=Temp::new();let mut s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();verify(&mut s,T);
+        for a in [Asset::Btc,Asset::Eth]{
+            signal(&mut s,a,T,true);
+            let p=prepare(&mut s,a,T,if a==Asset::Btc{"btc-entry"}else{"eth-entry"});
+            let oid=100+index(a)as u64;
+            let mut m=Mock{calls:0,reply:Some(order_json(a,&p.intent,oid,5)),body:None};
+            assert_eq!(send(&s,a,&p,&d.0,T,&mut m).await.unwrap(),Submission::Acknowledged{exchange_order_id:oid});
+            assert_eq!(m.body.as_ref().unwrap(),&p.body);
+            assert_eq!(s.runtime().demo[index(a)].owned,0); // ack is not fill
+            assert!(s.runtime().demo[index(a)].pending.is_some());
+            assert!(send(&s,a,&p,&d.0,T,&mut m).await.is_err());assert_eq!(m.calls,1);
+            let e=receipts(a,&p.intent,oid,5,T);
+            assert_eq!(s.reconcile_verified(a,&e,T).unwrap(),Outcome::Reconciled);
+            assert_eq!(s.runtime().demo[index(a)].owned,5);
+        }
+        let reserved=s.runtime().wallet.reserved();assert!(reserved>0&&reserved<100_000_000);
+        drop(s);let mut s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();
+        assert_eq!(s.runtime().wallet.reserved(),reserved);assert!(!s.recovery_ready());
+        for a in [Asset::Btc,Asset::Eth]{assert_eq!(s.runtime().demo[index(a)].owned,5);assert!(s.runtime().paper[index(a)].position.is_some());}
+        let t=T+100_000_000;verify(&mut s,t);
+        for a in [Asset::Btc,Asset::Eth]{
+            signal(&mut s,a,t,false);
+            let p=prepare(&mut s,a,t,if a==Asset::Btc{"btc-exit"}else{"eth-exit"});
+            assert!(p.intent.reduce_only);assert!(p.stop_micro.is_none());
+            let oid=200+index(a)as u64;let mut m=Mock{calls:0,reply:Some(order_json(a,&p.intent,oid,5)),body:None};
+            assert_eq!(send(&s,a,&p,&d.0,t,&mut m).await.unwrap(),Submission::Acknowledged{exchange_order_id:oid});
+            let e=receipts(a,&p.intent,oid,5,t);
+            assert_eq!(s.reconcile_verified(a,&e,t).unwrap(),Outcome::Reconciled);
+            assert_eq!(s.runtime().paper[index(a)].closed,1);
+        }
+        assert_eq!(s.runtime().wallet.reserved(),0);
+        drop(s);let s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();
+        assert_eq!(s.runtime().wallet.reserved(),0);
+        assert!(s.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()));
+        assert!(s.runtime().paper.iter().all(|l|l.closed==1));
+    }
+    #[tokio::test]
+    async fn lost_response_restart_partial_fill_and_no_resubmission(){
+        let d=Temp::new();let mut s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();verify(&mut s,T);
+        signal(&mut s,Asset::Btc,T,true);let p=prepare(&mut s,Asset::Btc,T,"unknown");
+        let mut m=Mock{calls:0,reply:None,body:None};
+        assert_eq!(send(&s,Asset::Btc,&p,&d.0,T,&mut m).await.unwrap(),Submission::Unknown);
+        let reserve=s.runtime().wallet.reserved();
+        drop(s);let mut s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();
+        assert!(!s.recovery_ready());assert_eq!(s.runtime().wallet.reserved(),reserve);
+        assert!(send(&s,Asset::Btc,&p,&d.0,T,&mut m).await.is_err());assert_eq!(m.calls,1);
+        signal(&mut s,Asset::Btc,T+1,true);
+        assert!(s.prepare_mock(Asset::Btc,demo(Asset::Btc,T+1,0),T+1,"duplicate").unwrap().is_none());
+        let e=receipts(Asset::Btc,&p.intent,300,2,T+1);
+        assert_eq!(s.reconcile_verified(Asset::Btc,&e,T+1).unwrap(),Outcome::PartialHalt);
+        assert!(s.runtime().demo[0].halted);assert_eq!(s.runtime().demo[0].owned,2);
+        assert_eq!(s.runtime().wallet.reserved(),reserve);
+        drop(s);let s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();
+        assert!(s.runtime().demo[0].halted);assert_eq!(s.runtime().demo[0].owned,2);assert!(!s.recovery_ready());
+    }
+    #[tokio::test]
+    async fn zero_fill_releases_margin_and_unprotected_fill_halts(){
+        let d=Temp::new();let mut s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();verify(&mut s,T);
+        signal(&mut s,Asset::Eth,T,true);let p=prepare(&mut s,Asset::Eth,T,"zero");
+        let mut m=Mock{calls:0,reply:Some(order_json(Asset::Eth,&p.intent,400,0)),body:None};
+        send(&s,Asset::Eth,&p,&d.0,T,&mut m).await.unwrap();
+        assert_eq!(s.reconcile_verified(Asset::Eth,&receipts(Asset::Eth,&p.intent,400,0,T),T).unwrap(),Outcome::Reconciled);
+        assert_eq!(s.runtime().wallet.reserved(),0);
+        let t=T+1;signal(&mut s,Asset::Eth,t,true);let p=prepare(&mut s,Asset::Eth,t,"unprotected");
+        let mut m=Mock{calls:0,reply:Some(order_json(Asset::Eth,&p.intent,401,5)),body:None};
+        send(&s,Asset::Eth,&p,&d.0,t,&mut m).await.unwrap();
+        let mut e=receipts(Asset::Eth,&p.intent,401,5,t);e.protection_verified=false;
+        assert_eq!(s.reconcile_verified(Asset::Eth,&e,t).unwrap(),Outcome::IntegrityHalt);
+        assert!(s.runtime().demo[1].halted);assert!(s.runtime().demo[1].pending.is_some());assert!(s.runtime().wallet.reserved()>0);
+        drop(s);let s=DurableRuntime::open(&d.0,ACCOUNT,PRODUCTS).unwrap();assert!(s.runtime().demo[1].halted);assert!(!s.recovery_ready());
+    }
+}

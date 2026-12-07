@@ -45,7 +45,7 @@ fn verify_ack(v:&Value,i:&Intent,account:u64,asset:Asset)->Option<u64>{
        o.get("reduce_only")?.as_bool()!=Some(i.reduce_only){return None}
     number(o.get("id")?).filter(|n|*n>0)
 }
-trait Transport{
+pub(crate) trait Transport{
     async fn post(&mut self,body:&str)->R<Value>;
 }
 struct ExchangeTransport<'a>(&'a Testnet);
@@ -54,7 +54,7 @@ impl Transport for ExchangeTransport<'_>{
 }
 // A distinct write-ahead submission record prevents duplicate POSTs even
 // if a previous response was lost. Never infer a fill from this record.
-async fn submit_once<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>)->R<Submission>{
+pub(crate) async fn submit_once<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>)->R<Submission>{
     validate(p,lane,pid,clock()?)?;
     let path=dir.join(format!("{}.intent.json",p.intent.id));
     let mut buf=Vec::new();File::open(path)?.take(4097).read_to_end(&mut buf)?;
