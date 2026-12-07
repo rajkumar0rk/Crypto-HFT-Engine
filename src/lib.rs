@@ -22,6 +22,8 @@ pub mod leadlag_runtime;
 #[cfg(feature="testnet-execution")]
 pub mod demo_writer;
 #[cfg(feature="testnet-execution")]
+pub mod demo_reconcile;
+#[cfg(feature="testnet-execution")]
 pub mod execution;
 
 pub const PRICE_SCALE: i64 = 1_000_000;

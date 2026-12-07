@@ -111,6 +111,16 @@ impl DemoWriter{
         if products[0]==products[1]{return Err("product identity collision".into())}
         Ok(Self{transport,account,products})
     }
+    /// Read-only reconciliation for an already recorded pending intent.
+    pub async fn reconcile_pending(&self,asset:Asset,product:crate::demo_order::Product,lane:&Lane,start_us:u64)->R<crate::demo_reconcile::Evidence>{
+        let pid=self.products[if asset==Asset::Btc{0}else{1}];
+        if product.asset!=asset||product.id!=pid||lane.product_id!=pid{return Err("reconciliation product mismatch".into())}
+        let i=lane.pending.as_ref().ok_or("no pending intent")?;
+        crate::demo_reconcile::reconcile(&self.transport,self.account,product,i,start_us).await
+    }
+    pub async fn funding_receipts(&self,asset:Asset,start_us:u64,end_us:u64)->R<Vec<crate::demo_reconcile::FundingReceipt>>{
+        crate::demo_reconcile::funding_window(&self.transport,self.account,self.products[if asset==Asset::Btc{0}else{1}],start_us,end_us).await
+    }
     /// Step 2 must provide the recovered, single-owner lane and verified
     /// current market/position/protection/wallet evidence. This only transports
     /// the already validated, persisted order. It never retries a submission.
