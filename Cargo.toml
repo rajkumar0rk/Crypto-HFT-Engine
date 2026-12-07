@@ -13,6 +13,11 @@ name = "delta-testnet"
 path = "src/bin/delta-testnet.rs"
 required-features = ["testnet-execution"]
 
+[[bin]]
+name = "demo-preflight"
+path = "src/bin/demo-preflight.rs"
+required-features = ["testnet-execution"]
+
 [dependencies]
 tokio = { version = "1.43", features = ["rt", "macros", "net", "time", "sync", "signal"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
