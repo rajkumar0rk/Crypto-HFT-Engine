@@ -34,7 +34,7 @@ pub struct Product{pub asset:Asset,pub id:u64,pub tick_micro:i64,pub maintenance
 #[derive(Clone,Copy,Debug)]
 pub struct DemoQuote{pub quote:Quote,pub mark_micro:i64,pub mark_at:u64}
 #[derive(Clone,Debug)]
-pub struct Prepared{pub intent:Intent,pub body:Value,pub limit_micro:i64,pub stop_micro:Option<i64>,pub valid_until_ns:u64}
+pub struct Prepared{pub intent:Intent,pub body:Value,pub limit_micro:i64,pub stop_micro:Option<i64>,pub valid_until_ns:u64,pub reserve_micro:i64}
 impl Product{
     pub fn prepare(self,i:&Intent,d:DemoQuote,now:u64,available_micro:i64)->Option<Prepared>{
         let q=d.quote;let tick=self.tick_micro as i128;
@@ -54,11 +54,14 @@ impl Product{
         let mut body=json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"limit_order",
             "limit_price":decimal(limit),"time_in_force":"ioc","reduce_only":i.reduce_only,"client_order_id":i.id});
         let mut stop=None;
+        let mut reserve_micro=0;
         if !i.reduce_only{
             let denom=if self.asset==Asset::Btc{1000}else{100};
             let notional=(limit.max(q.ask as i128)*i.size as i128+denom-1)/denom;
-            let required=(notional+9)/10+(notional*2000+999999)/1000000;
+            let fee_ppm=(self.fee_gst_ppm as i128*2).max(2000);
+            let required=(notional+9)/10+(notional*fee_ppm+999999)/1000000;
             if required>100_000_000||required>available_micro as i128{return None}
+            reserve_micro=required as i64;
             // Conservative provisional estimate, not exchange liquidation.
             // 0.5% extra cushion; verify exchange-reported liquidation after fill.
             let r=if buy{limit.max(d.mark_micro as i128)}else{limit.min(d.mark_micro as i128)};
@@ -73,7 +76,7 @@ impl Product{
             stop=Some(p as i64);
         }
         let valid_until=q.exchange_ns.min(d.mark_at).saturating_add(MAX_AGE_NS);
-        Some(Prepared{intent:i.clone(),body,limit_micro:limit as i64,stop_micro:stop,valid_until_ns:valid_until})
+        Some(Prepared{intent:i.clone(),body,limit_micro:limit as i64,stop_micro:stop,valid_until_ns:valid_until,reserve_micro})
     }
     // Native stop must be reduce-only, correct instrument, full owned size,
     // opposite direction, mark triggered, and outside the liquidation buffer.

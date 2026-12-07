@@ -25,7 +25,7 @@ impl Lane{
     // Call only on a verified current snapshot. Caller must also enforce
     // account identity, margin, protection and executable Demo quote gates.
     pub fn plan(&self,signal:Signal,asset:Asset,id:&str,actual:i32)->Option<Intent>{
-        if self.halted||self.pending.is_some()||signal.asset!=asset||self.owned!=actual||actual.abs()>LOTS||
+        if self.halted||self.pending.is_some()||signal.asset!=asset||self.owned!=actual||actual.unsigned_abs()>LOTS as u32||
             id.is_empty()||id.len()>32||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return None}
         let (side,size,reduce_only)=match signal.evaluate().for_position(self.position()){
             Action::OpenLong if actual==0=>(Direction::Buy,LOTS,false),
@@ -66,7 +66,7 @@ impl Lane{
         }
         let expected=i.before+if i.side==Direction::Buy{o.filled}else{-o.filled};
         if actual!=expected{return Outcome::Wait}
-        if actual.abs()>LOTS||(actual!=0&&!protection_verified){self.halted=true;return Outcome::IntegrityHalt}
+        if actual.unsigned_abs()>LOTS as u32||(actual!=0&&!protection_verified){self.halted=true;return Outcome::IntegrityHalt}
         let partial=o.filled>0&&o.filled<i.size;
         self.owned=actual;self.pending=None;
         // Partial fills require explicit review; don't silently assume a full lot.
