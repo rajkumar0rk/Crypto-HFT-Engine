@@ -25,9 +25,13 @@ impl Lane{
     // Call only on a verified current snapshot. Caller must also enforce
     // account identity, margin, protection and executable Demo quote gates.
     pub fn plan(&self,signal:Signal,asset:Asset,id:&str,actual:i32)->Option<Intent>{
-        if self.halted||self.pending.is_some()||signal.asset!=asset||self.owned!=actual||actual.unsigned_abs()>LOTS as u32||
+        if signal.asset!=asset{return None}
+        self.plan_action(signal.evaluate().for_position(self.position()),id,actual)
+    }
+    pub(crate) fn plan_action(&self,action:Action,id:&str,actual:i32)->Option<Intent>{
+        if self.halted||self.pending.is_some()||self.owned!=actual||actual.unsigned_abs()>LOTS as u32||
             id.is_empty()||id.len()>32||!id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return None}
-        let (side,size,reduce_only)=match signal.evaluate().for_position(self.position()){
+        let (side,size,reduce_only)=match action{
             Action::OpenLong if actual==0=>(Direction::Buy,LOTS,false),
             Action::OpenShort if actual==0=>(Direction::Sell,LOTS,false),
             Action::CloseLong if actual>0=>(Direction::Sell,actual,true),

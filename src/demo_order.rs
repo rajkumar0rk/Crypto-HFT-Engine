@@ -21,6 +21,7 @@ impl SharedWallet{
         if owned!=0||pending{return false}
         self.reserved[if asset==Asset::Btc{0}else{1}]=0;true
     }
+    pub(crate) fn reserved_for(&self,a:Asset)->i64{self.reserved[if a==Asset::Btc{0}else{1}]}
     pub fn reserved(&self)->i64{self.reserved[0]+self.reserved[1]}
 }
 fn id_ok(s:&str)->bool{!s.is_empty()&&s.len()<=32&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}

@@ -31,9 +31,13 @@ impl Signal{
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Rules{pub flat:Action,pub long:Action,pub short:Action}
 impl Rules{pub fn for_position(self,p:Option<Side>)->Action{match p{None=>self.flat,Some(Side::Long)=>self.long,Some(Side::Short)=>self.short}}}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Decisions{pub signal:Signal,pub paper:Action,pub demo:Action}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Decisions{pub signal:Signal,pub rules:Rules,pub paper:Action,pub demo:Action}
 #[derive(Default)]pub struct Shared{quotes:[[Option<Quote>;2];2],last_ns:[u64;2]}
 impl Shared{
+    pub(crate) fn quote(&self,a:Asset,v:Venue,now:u64)->Option<Quote>{
+        let ai=if a==Asset::Btc{0}else{1};let vi=match v{Venue::Delta=>0,Venue::Binance=>1,_=>return None};
+        self.quotes[ai][vi].filter(|q|valid(*q,now))
+    }
     pub fn update(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,paper:Option<Side>,demo:Option<Side>)->Option<Decisions>{
         let ai=match a{Asset::Btc=>0,Asset::Eth=>1};
         let vi=match v{Venue::Delta=>0,Venue::Binance=>1,_=>return None};
@@ -49,7 +53,7 @@ impl Shared{
         }else{*slot=None;return None}
         let signal=Signal::new(a,self.quotes[ai][1]?,self.quotes[ai][0]?,now)?;
         let rules=signal.evaluate();
-        Some(Decisions{signal,paper:rules.for_position(paper),demo:rules.for_position(demo)})
+        Some(Decisions{signal,rules,paper:rules.for_position(paper),demo:rules.for_position(demo)})
     }
 }
 fn q(bid:i64,ask:i64,t:u64)->Quote{Quote{bid,ask,bid_size:5,ask_size:5,exchange_ns:t,received_ns:t,sequence:t}}
@@ -118,7 +122,7 @@ struct BinanceL1<'a>{
 }
 #[derive(serde::Deserialize)]
 struct Combined<'a>{#[serde(borrow)]data:BinanceL1<'a>}
-fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue,Quote)>{
+pub(crate) fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue,Quote)>{
     let (asset,venue,b,a,bs,asz,exchange_ns,sequence)=match source{
         0=>{
             let d:DeltaL1=serde_json::from_slice(bytes).ok()?;

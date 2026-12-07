@@ -66,11 +66,15 @@ impl Lane{
     }
     // Inputs can include a mark update without a synchronized cross-venue signal.
     pub fn step(&mut self,asset:Asset,now:u64,signal:Option<Signal>,delta:Option<Quote>,terms:Option<Terms>,funding:Option<Funding>,mark:Option<Mark>)->Option<Trade>{
+        let action=signal.filter(|s|s.asset==asset&&Signal::new(asset,s.binance,s.delta,now).is_some()).map(|s|s.evaluate().for_position(self.position.as_ref().map(|p|p.side))).unwrap_or(Action::Hold);
+        self.step_action(asset,now,action,delta,terms,funding,mark)
+    }
+    // Shared runtime supplies a freshly evaluated decision; avoid recomputing the thresholds.
+    pub(crate) fn step_action(&mut self,asset:Asset,now:u64,action:Action,delta:Option<Quote>,terms:Option<Terms>,funding:Option<Funding>,mark:Option<Mark>)->Option<Trade>{
         if now<self.last_ns{self.halted=true;return None}self.last_ns=now;
         self.settle(asset,now,funding,mark);
         let t=terms.filter(|t|valid_terms(*t,now));
         let m=mark.filter(|m|m.price>0&&recent(m.at,now,5*SEC));
-        let sig=signal.filter(|s|s.asset==asset&&Signal::new(asset,s.binance,s.delta,now).is_some());
         if let Some(p)=self.position.as_mut(){
             if let (Some(t),Some(m))=(t,m){
                 let buffer=if asset==Asset::Btc{1_000_000}else{200_000};
@@ -79,7 +83,7 @@ impl Lane{
                 let required=notional(asset,risk_mark)*(t.maintenance_ppm as i128+t.taker_gst_ppm as i128)/1_000_000;
                 if equity<=required||!p.funding_complete{p.pending_exit=true;}
             }
-            let normal=sig.is_some_and(|s|matches!(s.evaluate().for_position(Some(p.side)),Action::CloseLong|Action::CloseShort));
+            let normal=matches!((p.side,action),(Side::Long,Action::CloseLong)|(Side::Short,Action::CloseShort));
             if !normal&&!p.pending_exit{return None}
             let exit=fill(delta?,if p.side==Side::Long{Side::Short}else{Side::Long},now)?;
             let exit_fee=fee(asset,exit,t?.taker_gst_ppm);
@@ -94,8 +98,8 @@ impl Lane{
             return Some(Trade{side:p.side,entry:p.entry,exit,entry_at:p.at,exit_at:now,gross_micro:gross,fees_micro:fees,funding_micro:p.funding_complete.then_some(p.funding),net_micro:net,risk_exit:p.pending_exit});
         }
         if self.halted{return None}
-        let s=sig?;let t=t?;let _=m?;let f=funding.filter(|f|valid_funding(*f,now))?;
-        let side=match s.evaluate().flat{Action::OpenLong=>Side::Long,Action::OpenShort=>Side::Short,_=>return None};
+        let t=t?;let _=m?;let f=funding.filter(|f|valid_funding(*f,now))?;
+        let side=match action{Action::OpenLong=>Side::Long,Action::OpenShort=>Side::Short,_=>return None};
         let entry=fill(delta?,side,now)?;
         let n=notional(asset,entry);let margin=(n+9)/10;let entry_fee=fee(asset,entry,t.taker_gst_ppm);
         if n>t.max_notional_micro as i128||margin+entry_fee>CAPITAL||self.cash_micro?<margin+entry_fee{return None}

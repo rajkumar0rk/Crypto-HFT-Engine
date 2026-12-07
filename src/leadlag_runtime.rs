@@ -2,7 +2,7 @@
 //! Does not contact an exchange or submit orders. The external owner must
 //! supply verified account/position/order/protection snapshots; do not use
 //! this as an exchange adapter or treat mock executions as actual fills.
-use crate::{Quote,Venue,leadlag::{Asset,Shared,Signal,MAX_AGE_NS},leadlag_paper::{Lane as Paper,Terms,Funding,Mark,Trade},
+use crate::{Quote,Venue,leadlag::{Action,Asset,Shared,Signal,Rules,MAX_AGE_NS},leadlag_paper::{Lane as Paper,Terms,Funding,Mark,Trade},
     leadlag_execution::{Lane,Outcome,OrderEvidence},demo_order::{Product,DemoQuote,Prepared,SharedWallet}};
 use std::path::Path;
 #[derive(Clone,Copy)]
@@ -14,20 +14,38 @@ pub struct DemoEvidence{
 }
 pub struct Runtime{
     shared:Shared,pub paper:[Paper;2],pub demo:[Lane;2],pub wallet:SharedWallet,
-    delta:[Option<Quote>;2],signal:[Option<Signal>;2],
+    signal:[Option<(Signal,Rules)>;2],
 }
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
 impl Runtime{
     pub fn new(btc:u64,eth:u64)->Option<Self>{
         if btc==eth{return None}
         Some(Self{shared:Shared::default(),paper:[Paper::default(),Paper::default()],
-            demo:[Lane::new(btc)?,Lane::new(eth)?],wallet:SharedWallet::default(),delta:[None;2],signal:[None;2]})
+            demo:[Lane::new(btc)?,Lane::new(eth)?],wallet:SharedWallet::default(),signal:[None;2]})
     }
     pub fn market(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence)->Option<Trade>{
-        let i=idx(a);if v==Venue::Delta{self.delta[i]=q;}
+        if !matches!(v,Venue::Delta|Venue::Binance){return None}
+        let i=idx(a);
         let decisions=self.shared.update(a,v,q,now,self.paper[i].position.as_ref().map(|p|p.side),self.demo[i].position());
-        self.signal[i]=decisions.map(|d|d.signal);
-        self.paper[i].step(a,now,self.signal[i],self.delta[i],p.terms,p.funding,p.mark)
+        self.signal[i]=decisions.map(|d|(d.signal,d.rules));
+        let action=decisions.map(|d|d.paper).unwrap_or(Action::Hold);
+        self.paper[i].step_action(a,now,action,self.shared.quote(a,Venue::Delta,now),p.terms,p.funding,p.mark)
+    }
+    /// Decode the collector's raw BTC/ETH Level-1 frames once, including gaps.
+    /// No new production WebSocket connections. No disk or network on this path.
+    pub fn ingest_raw(&mut self,source:u8,received:u64,bytes:&[u8],now:u64,evidence:[PaperEvidence;2])->[Option<Trade>;2]{
+        let mut out=[None,None];
+        let venue=match source{0=>Venue::Delta,1=>Venue::Binance,_=>return out};
+        if bytes.is_empty(){for asset in [Asset::Btc,Asset::Eth]{let i=idx(asset);out[i]=self.market(asset,venue,None,now,evidence[i]);}return out}
+        let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
+        if !bytes.windows(marker.len()).any(|w|w==marker){return out}
+        if let Some((a,v,q))=crate::leadlag::decode_l1(source,bytes,received){let i=idx(a);out[i]=self.market(a,v,Some(q),now,evidence[i]);}
+        else{for asset in [Asset::Btc,Asset::Eth]{let i=idx(asset);out[i]=self.market(asset,venue,None,now,evidence[i]);}}
+        out
+    }
+    pub fn candidate(&self,a:Asset,now:u64)->Option<(Action,Action)>{
+        let i=idx(a);let(s,r)=self.signal[i]?;Signal::new(a,s.binance,s.delta,now)?;
+        Some((r.for_position(self.paper[i].position.as_ref().map(|p|p.side)),r.for_position(self.demo[i].position())))
     }
     // The mock caller explicitly requests preparation. Persist before returning a
     // payload. Unknown outcomes retain both the pending order and wallet reserve.
@@ -36,8 +54,8 @@ impl Runtime{
         if !e.account_verified||!e.isolated_10x||e.product.asset!=a||e.product.id!=self.demo[i].product_id||
             e.snapshot_ns>now||now-e.snapshot_ns>MAX_AGE_NS||e.position_lots!=self.demo[i].owned||
             (e.position_lots!=0&&!e.protection_verified){return Ok(None)}
-        let Some(s)=self.signal[i].and_then(|s|Signal::new(a,s.binance,s.delta,now))else{return Ok(None)};
-        let Some(intent)=self.demo[i].plan(s,a,id,e.position_lots)else{return Ok(None)};
+        let Some((_,action))=self.candidate(a,now)else{return Ok(None)};
+        let Some(intent)=self.demo[i].plan_action(action,id,e.position_lots)else{return Ok(None)};
         let Some(p)=e.product.prepare(&intent,e.quote,now,e.available_micro)else{return Ok(None)};
         if now>p.valid_until_ns{return Ok(None)}
         if !intent.reduce_only&&!self.wallet.reserve(a,p.reserve_micro,e.available_micro){return Ok(None)}
@@ -47,6 +65,23 @@ impl Runtime{
             self.demo[i].halted=true;return Err(err)
         }
         Ok(Some(p))
+    }
+    // The same persisted intent is consumable by the Step 1 writer. This
+    // method deliberately has no automatic caller. Step 3 must verify live
+    // evidence and Step 4 must restore durable ownership before wiring a task.
+    #[cfg(feature="testnet-execution")]
+    pub async fn submit_prepared(&mut self,a:Asset,p:&Prepared,writer:&mut crate::demo_writer::DemoWriter,dir:&Path)->Result<crate::demo_writer::Submission,Box<dyn std::error::Error>>{
+        let i=idx(a);let now=crate::journal::utc_ns()?;
+        let action=self.candidate(a,now).map(|(_,d)|d).ok_or("shared signal stale or unavailable")?;
+        let expected=match (p.intent.side,p.intent.reduce_only){
+            (crate::leadlag_execution::Direction::Buy,false)=>Action::OpenLong,
+            (crate::leadlag_execution::Direction::Sell,false)=>Action::OpenShort,
+            (crate::leadlag_execution::Direction::Buy,true)=>Action::CloseShort,
+            (crate::leadlag_execution::Direction::Sell,true)=>Action::CloseLong,
+        };
+        if action!=expected{return Err("shared decision changed before submission; reconcile pending intent".into())}
+        if !p.intent.reduce_only&&self.wallet.reserved_for(a)!=p.reserve_micro{return Err("margin reservation mismatch".into())}
+        writer.submit(a,p,&self.demo[i],dir).await
     }
     pub fn reconcile_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,o:Option<&OrderEvidence>)->Outcome{
         let i=idx(a);
@@ -69,6 +104,28 @@ impl Runtime{
     fn demo(t:u64,position_lots:i32)->DemoEvidence{DemoEvidence{product:Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},
         quote:DemoQuote{quote:q(50_000_000_000,50_001_000_000,t),mark_micro:50_000_000_000,mark_at:t},account_verified:true,isolated_10x:true,
         position_lots,available_micro:100_000_000,snapshot_ns:t,protection_verified:position_lots!=0}}
+    #[test]fn raw_ingestion_routes_both_assets_and_invalidates_gaps(){
+        let mut r=Runtime::new(12,13).unwrap();
+        let t=1_775_000_000_000_000_000;
+        let none=PaperEvidence{terms:None,funding:None,mark:None};
+        r.ingest_raw(0,t,br#"{"type":"ob_l1","sy":"ETHUSD","bp":"2000","ap":"2000","bs":"5","as":"5","ts":1775000000000000}"#,t,[none;2]);
+        r.ingest_raw(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2003","a":"2003","B":"1","A":"1","T":1775000000000,"u":1}}"#,t,[none;2]);
+        assert_eq!(r.candidate(Asset::Eth,t),Some((Action::OpenLong,Action::OpenLong)));
+        assert_eq!(r.candidate(Asset::Btc,t),None);
+        assert_eq!(r.paper[1].entries,0);
+        r.ingest_raw(1,t+1,b"",t+1,[none;2]);
+        assert_eq!(r.candidate(Asset::Eth,t+1),None);
+    }
+    #[test]fn regressing_delta_quote_cannot_fill_risk_exit(){
+        let mut r=Runtime::new(12,13).unwrap();
+        r.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,T)),T,evidence(T));
+        r.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,T)),T,evidence(T));
+        assert_eq!(r.paper[0].entries,1);
+        let t=T+100;let mut e=evidence(t);e.mark=Some(Mark{at:t,price:45_000_000_000});
+        assert!(r.market(Asset::Btc,Venue::Delta,Some(q(45_000_000_000,45_001_000_000,T-1)),t,e).is_none());
+        assert!(r.paper[0].position.is_some());
+        assert!(r.market(Asset::Btc,Venue::Delta,Some(q(45_000_000_000,45_001_000_000,t+1)),t+1,e).is_some());
+    }
     #[test]fn signal_to_paper_and_demo_intent_to_confirmed_exit(){
         let dir=std::env::temp_dir().join(format!("hft-runtime-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));std::fs::create_dir(&dir).unwrap();
         let mut r=Runtime::new(12,13).unwrap();
