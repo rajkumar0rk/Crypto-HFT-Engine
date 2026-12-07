@@ -1,7 +1,7 @@
 //! M9 local read-only owner for Demo recovery. No POST, no cancel, no
 //! credentials in files or reports. Only an explicit operator invocation
 //! may query the authenticated Demo account. No production account endpoint.
-use crate::{execution::{Testnet,TESTNET,verify_preferences,verify_product,read_leverage},
+use crate::{execution::{Testnet,TESTNET,verify_product,read_leverage},
     demo_order::Product,demo_reconcile,leadlag::Asset,leadlag_store::DurableRuntime,
     leadlag_execution::Outcome};
 use reqwest::Method;
@@ -38,9 +38,7 @@ impl Reader{
         demo_reconcile::reconcile(&self.transport,self.account,self.products[index(a)],i,start).await
     }
     async fn preferences(&self)->R<bool>{
-        let p=self.transport.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-        let p=result(&p)?;verify_preferences(p,self.account)?;
-        Ok(p.get("margin_mode").and_then(Value::as_str)==Some("isolated"))
+        self.transport.isolated_profile(self.account).await
     }
     pub async fn connect()->R<Self>{
         if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("explicit Demo endpoint required".into())}
@@ -48,7 +46,7 @@ impl Reader{
         let account=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
         if account==main||account==other||main==other{return Err("account isolation mismatch".into())}
         let t=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
-        let p=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;verify_preferences(result(&p)?,account)?;
+        if !t.isolated_profile(account).await?{return Err("account profile is not isolated".into())}
         let b=t.request(Method::GET,"/v2/products/BTCUSD","","").await?;
         let e=t.request(Method::GET,"/v2/products/ETHUSD","","").await?;
         let products=[product(result(&b)?,Asset::Btc)?,product(result(&e)?,Asset::Eth)?];

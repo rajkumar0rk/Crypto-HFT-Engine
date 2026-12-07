@@ -2,7 +2,7 @@
 //! Only called by an explicitly activated, single-owner runtime after
 //! recovery, account checks and margin reservations. CI uses mock transport.
 use crate::{demo_order::Prepared,leadlag::Asset,leadlag_execution::{Direction,Intent,Lane,LOTS},
-    execution::{Testnet,TESTNET,verify_preferences,verify_product,read_leverage}};
+    execution::{Testnet,TESTNET,verify_product,read_leverage}};
 use reqwest::Method;
 use serde_json::{json,Value};
 use std::{fs::{File,OpenOptions},io::{Read,Write},path::Path};
@@ -95,12 +95,7 @@ impl DemoWriter{
         let account=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
         if account==main||account==other||main==other{return Err("account identity collision".into())}
         let transport=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
-        let p=transport.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-        let prefs=p.get("result").ok_or("missing account preferences")?;
-        verify_preferences(prefs,account)?;
-        // An absent margin-mode field is not evidence of isolated margin.
-        // Do not enable writes until Step 3 provides verified account evidence.
-        if prefs.get("margin_mode").and_then(Value::as_str)!=Some("isolated"){return Err("isolated margin not verified by Demo API".into())}
+        if !transport.isolated_profile(account).await?{return Err("isolated margin not verified by Demo profile".into())}
         let mut products=[0;2];
         for (index,(s,contract)) in [("BTCUSD",1000),("ETHUSD",10000)].into_iter().enumerate(){
             let p=transport.request(Method::GET,&format!("/v2/products/{s}"),"","").await?;

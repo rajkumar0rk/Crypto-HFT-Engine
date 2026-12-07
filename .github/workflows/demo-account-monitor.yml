@@ -19,10 +19,10 @@ jobs:
       - name: Build and test read-only service
         run: |
           cargo test --features testnet-execution
-          cargo build --locked --release --features testnet-execution --bin demo-account-monitor
+          cargo build --locked --release --features testnet-execution --bin demo-account-monitor --bin demo-preflight
           mkdir package
-          cp target/release/demo-account-monitor package/
-          (cd package && sha256sum demo-account-monitor > SHA256SUMS)
+          cp target/release/demo-account-monitor target/release/demo-preflight package/
+          (cd package && sha256sum demo-account-monitor demo-preflight > SHA256SUMS)
           tar -czf account-monitor.tar.gz -C package .
       - name: Install binary only; never run authenticated requests in CI
         env:

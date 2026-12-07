@@ -14,6 +14,10 @@ trap 'rm -rf "$stage";rm -f "$package"' EXIT
 tar -xzf "$package" -C "$stage"
 (cd "$stage" && sha256sum -c SHA256SUMS)
 "$stage/demo-account-monitor" --help
+"$stage/demo-preflight" --help
+install -m 0700 "$stage/demo-preflight" "$root/bin/demo-preflight.new"
+mv "$root/bin/demo-preflight.new" "$root/bin/demo-preflight"
+printf '%s\n' "$commit" > "$root/DEMO_PREFLIGHT_COMMIT"
 install -m 0700 "$stage/demo-account-monitor" "$root/bin/demo-account-monitor.new"
 mv "$root/bin/demo-account-monitor.new" "$root/bin/demo-account-monitor"
 mkdir -p "$HOME/.config/systemd/user"
@@ -41,4 +45,4 @@ WantedBy=default.target
 EOF
 systemctl --user daemon-reload
 printf '%s\n' "$commit" > "$root/DEMO_ACCOUNT_MONITOR_COMMIT"
-echo "M9_AUTHENTICATED_MONITOR_INSTALLED: local start required; no account reads or order writes by CI"
+echo "M9_PROFILE_VERIFICATION_INSTALLED: local restart required; no account reads or order writes by CI"

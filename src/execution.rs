@@ -20,6 +20,18 @@ pub(crate) fn verify_preferences(v:&Value,expected:u64)->R<()>{
     if v.get("margin_mode").is_some_and(|m|m.as_str()!=Some("isolated")){return Err("Demo margin mode is not isolated".into());}
     Ok(())
 }
+// Match the existing Delta-Algo-Demo account_identity implementation:
+// preferences identify the account, profile reports the actual margin mode.
+fn verify_profile(prefs:&Value,profile:&Value,expected:u64)->R<bool>{
+    verify_preferences(prefs,expected)?;
+    let id=profile.get("id").and_then(|v|v.as_u64().or_else(||v.as_str()?.parse().ok()));
+    if id!=Some(expected){return Err("Demo profile and preferences identity mismatch".into())}
+    match profile.get("margin_mode").and_then(Value::as_str){
+        Some("isolated")=>Ok(true),
+        Some("portfolio")|Some("cross")=>Ok(false),
+        _=>Err("Demo profile margin mode missing or unknown".into()),
+    }
+}
 fn verify_flat(v:&Value)->R<()>{
     let rows=v.get("result").and_then(Value::as_array).ok_or("position response invalid")?;
     if rows.iter().any(|p|p.get("size").and_then(number)!=Some(0.0)){return Err("Demo account has open or unknown positions".into());}
@@ -59,6 +71,13 @@ impl Testnet{
         let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(1).tcp_nodelay(true).build()?;
         Ok(Self{client,key,secret})
     }
+    /// Read-only account identity and margin mode from the matched profile.
+    pub(crate) async fn isolated_profile(&self,expected:u64)->R<bool>{
+        let p=self.request(Method::GET,"/v2/users/trading_preferences","","").await?;
+        let profile=self.request(Method::GET,"/v2/profile","","").await?;
+        verify_profile(p.get("result").ok_or("missing preferences result")?,
+            profile.get("result").ok_or("missing profile result")?,expected)
+    }
     /// Local operator invokes this check. No trade orders. The optional setup changes only order leverage.
     /// Local operator read-only account snapshot. No write gate, POST,
     /// cancellation, leverage change, or credential disclosure.
@@ -68,9 +87,7 @@ impl Testnet{
         let expected=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
         if expected==main||expected==other||main==other{return Err("account identity collision".into())}
         let t=Self::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
-        let p=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-        let prefs=p.get("result").ok_or("missing preferences result")?;verify_preferences(prefs,expected)?;
-        let isolated=prefs.get("margin_mode").and_then(Value::as_str)==Some("isolated");
+        let isolated=t.isolated_profile(expected).await?;
         let positions=t.request(Method::GET,"/v2/positions/margined","","").await?;
         let orders=t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=100","").await?;
         let flat=verify_flat(&positions).is_ok();let no_orders=verify_no_orders(&orders).is_ok();
@@ -103,9 +120,7 @@ impl Testnet{
         let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
         if expected==main||expected==other||main==other{return Err("account isolation identity collision".into());}
         let t=Self::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo API key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo API secret")?)?;
-        let prefs=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-        let p=prefs.get("result").ok_or("missing preferences result")?;
-        verify_preferences(p,expected)?;
+        if !t.isolated_profile(expected).await?{return Err("Demo profile is not isolated".into())}
         let positions=t.request(Method::GET,"/v2/positions/margined","","").await?;
         verify_flat(&positions)?;
         let orders=t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=50","").await?;
@@ -132,8 +147,7 @@ impl Testnet{
             if old!=10.0{
                 if !set_leverage{return Err(format!("{symbol} current leverage {old}x; use the local --set-leverage command to configure 10x").into());}
                 // Recheck identity and flat state immediately before each setting change.
-                let prefs=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-                verify_preferences(prefs.get("result").ok_or("missing preferences result")?,expected)?;
+                if !t.isolated_profile(expected).await?{return Err("Demo profile is not isolated".into())}
                 verify_flat(&t.request(Method::GET,"/v2/positions/margined","","").await?)?;
                 verify_no_orders(&t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=50","").await?)?;
                 let body=json!({"leverage":10}).to_string();
@@ -143,7 +157,7 @@ impl Testnet{
             if read_leverage(&l,pid)?!=10.0{return Err(format!("{symbol} 10x leverage not verified").into());}
             products.push(json!({"symbol":symbol,"contract_verified":true,"leverage":10,"changed":old!=10.0}));
         }
-        Ok(json!({"result":if set_leverage{"DEMO_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":false,"operator_must_confirm_isolated":true,"orders_submitted":0}))
+        Ok(json!({"result":if set_leverage{"DEMO_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":true,"operator_must_confirm_isolated":false,"orders_submitted":0}))
     }
     pub(crate) async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
@@ -202,6 +216,17 @@ impl Testnet{
         assert!(verify_no_orders(&json!({"result":[]})).is_ok());
         assert!(verify_no_orders(&json!({"result":[],"meta":{"after":"cursor"}})).is_err());
         assert!(verify_product(&json!({"id":4,"symbol":"ETHUSD","trading_status":"operational","contract_value":"0.01"}),"ETHUSD",10000).is_ok());
+    }
+    #[test]fn profile_is_authoritative_with_matched_identity(){
+        let p=json!({"user_id":2,"default_auto_topup":false});
+        assert!(verify_profile(&p,&json!({"id":"2","margin_mode":"isolated"}),2).unwrap());
+        assert!(!verify_profile(&p,&json!({"id":2,"margin_mode":"portfolio"}),2).unwrap());
+        assert!(!verify_profile(&p,&json!({"id":2,"margin_mode":"cross"}),2).unwrap());
+        assert!(verify_profile(&p,&json!({"id":3,"margin_mode":"isolated"}),2).is_err());
+        assert!(verify_profile(&p,&json!({"id":2}),2).is_err());
+        assert!(verify_profile(&p,&json!({"id":2,"margin_mode":"unknown"}),2).is_err());
+        assert!(verify_profile(&json!({"user_id":2,"default_auto_topup":true}),&json!({"id":2,"margin_mode":"isolated"}),2).is_err());
+        assert!(verify_profile(&json!({"user_id":2,"default_auto_topup":false,"margin_mode":"cross"}),&json!({"id":2,"margin_mode":"isolated"}),2).is_err());
     }
     #[test]fn leverage_evidence_must_match_product(){
         assert_eq!(read_leverage(&json!({"result":{"product_id":12,"leverage":"10"}}),12).unwrap(),10.0);

@@ -1,6 +1,6 @@
 //! Read-only exchange evidence for Step 3. No order submission, cancellation,
 //! margin changes or automatic recovery. Missing evidence never means zero.
-use crate::{demo_order::{Product,terminal_evidence},leadlag::Asset,leadlag_execution::{Intent,OrderEvidence,Direction,LOTS},execution::{Testnet,verify_preferences,read_leverage}};
+use crate::{demo_order::{Product,terminal_evidence},leadlag::Asset,leadlag_execution::{Intent,OrderEvidence,Direction,LOTS},execution::{Testnet,read_leverage}};
 use reqwest::Method;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -128,9 +128,7 @@ pub(crate) async fn reconcile(t:&Testnet,account:u64,product:Product,i:&Intent,s
     if i.product_id!=product.id||i.id.is_empty()||i.id.len()>32||!i.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return Err("invalid reconciliation identity".into())}
     let now=crate::journal::utc_ns()?;
     if start_us==0||start_us>=now/1000||now/1000-start_us>86_400_000_000{return Err("invalid bounded fill time window".into())}
-    let p=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-    verify_preferences(result(&p)?,account)?;
-    if result(&p)?.get("margin_mode").and_then(Value::as_str)!=Some("isolated"){return Err("account margin mode not verified".into())}
+    if !t.isolated_profile(account).await?{return Err("account profile margin mode not verified".into())}
     let l=t.request(Method::GET,&format!("/v2/products/{}/orders/leverage",product.id),"","").await?;
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
     let v=t.reconcile(&i.id).await?;let(e,oid)=order(&v,i,account,product.asset)?;
@@ -150,8 +148,7 @@ pub(crate) async fn reconcile(t:&Testnet,account:u64,product:Product,i:&Intent,s
 }
 pub(crate) async fn funding_window(t:&Testnet,account:u64,pid:u64,start_us:u64,end_us:u64)->R<Vec<FundingReceipt>>{
     if pid==0||start_us==0||start_us>=end_us||end_us-start_us>86_400_000_000||end_us>crate::journal::utc_ns()?/1000{return Err("invalid funding window".into())}
-    let p=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-    verify_preferences(result(&p)?,account)?;
+    if !t.isolated_profile(account).await?{return Err("account profile margin mode not verified".into())}
     let rows=all(t,"/v2/wallet/transactions",&format!("?transaction_types=funding&start_time={start_us}&end_time={end_us}&page_size=100")).await?;
     funding(&rows,pid)
 }
