@@ -1,4 +1,4 @@
-name: Install Demo account setup and preflight
+name: M9 install local Demo readiness and recovery tool
 on:
   push:
     branches: [main]

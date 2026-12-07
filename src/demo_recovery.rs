@@ -1,0 +1,107 @@
+//! M9 local read-only owner for Demo recovery. No POST, no cancel, no
+//! credentials in files or reports. Only an explicit operator invocation
+//! may query the authenticated Demo account. No production account endpoint.
+use crate::{execution::{Testnet,TESTNET,verify_preferences,verify_product,read_leverage},
+    demo_order::Product,demo_reconcile,leadlag::Asset,leadlag_store::DurableRuntime,
+    leadlag_execution::Outcome};
+use reqwest::Method;
+use serde_json::{json,Value};
+use std::path::Path;
+type R<T>=Result<T,Box<dyn std::error::Error>>;
+fn index(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
+fn number(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
+fn result(v:&Value)->R<&Value>{
+    if v.get("success").and_then(Value::as_bool)!=Some(true){return Err("unsuccessful Demo read".into())}
+    v.get("result").ok_or_else(||"missing Demo result".into())
+}
+fn fixed(v:&Value,d:u32)->Option<i64>{
+    let s=v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string());crate::fixed(&s,d)
+}
+fn product(v:&Value,a:Asset)->R<Product>{
+    let (symbol,contract)=if a==Asset::Btc{("BTCUSD",1000)}else{("ETHUSD",10000)};
+    let id=verify_product(v,symbol,contract)?;
+    if v.get("contract_type").and_then(Value::as_str)!=Some("perpetual_futures")||v.get("is_quanto").and_then(Value::as_bool)!=Some(false){return Err("unsupported Demo contract".into())}
+    let tick_micro=v.get("tick_size").and_then(|x|fixed(x,6)).filter(|v|*v>0).ok_or("missing Demo tick")?;
+    let maintenance_ppm=v.get("maintenance_margin").and_then(|x|fixed(x,4)).and_then(|x|u32::try_from(x).ok()).filter(|x|*x>0&&*x<100000).ok_or("invalid maintenance margin")?;
+    let fee=v.get("taker_commission_rate").and_then(|x|fixed(x,6)).filter(|x|*x>=0&&*x<100000).ok_or("invalid commission rate")?;
+    let fee_gst_ppm=u32::try_from((fee*118+99)/100)?;
+    Ok(Product{asset:a,id,tick_micro,maintenance_ppm,fee_gst_ppm})
+}
+pub struct Reader{transport:Testnet,account:u64,products:[Product;2]}
+impl Reader{
+    async fn preferences(&self)->R<bool>{
+        let p=self.transport.request(Method::GET,"/v2/users/trading_preferences","","").await?;
+        let p=result(&p)?;verify_preferences(p,self.account)?;
+        Ok(p.get("margin_mode").and_then(Value::as_str)==Some("isolated"))
+    }
+    pub async fn connect()->R<Self>{
+        if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("explicit Demo endpoint required".into())}
+        let id=|k:&str|->R<u64>{std::env::var(k).ok().and_then(|x|x.parse().ok()).filter(|x|*x>0).ok_or_else(||"invalid expected account identity".into())};
+        let account=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
+        if account==main||account==other||main==other{return Err("account isolation mismatch".into())}
+        let t=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
+        let p=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;verify_preferences(result(&p)?,account)?;
+        let b=t.request(Method::GET,"/v2/products/BTCUSD","","").await?;
+        let e=t.request(Method::GET,"/v2/products/ETHUSD","","").await?;
+        let products=[product(result(&b)?,Asset::Btc)?,product(result(&e)?,Asset::Eth)?];
+        if products[0].id==products[1].id{return Err("product collision".into())}
+        Ok(Self{transport:t,account,products})
+    }
+    async fn position(&self,a:Asset)->R<i32>{
+        let p=self.products[index(a)];
+        demo_reconcile::position(&self.transport.request(Method::GET,"/v2/positions",&format!("?product_id={}",p.id),"").await?)
+    }
+    async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
+        let p=self.products[index(a)];let begin=crate::journal::utc_ns()?;
+        let isolated=self.preferences().await?;
+        let l=self.transport.request(Method::GET,&format!("/v2/products/{}/orders/leverage",p.id),"","").await?;
+        let ten=read_leverage(&l,p.id)?==10.0;
+        let actual=self.position(a).await?;
+        let margined=self.transport.request(Method::GET,"/v2/positions/margined",&format!("?product_ids={}",p.id),"").await?;
+        let orders=self.transport.request(Method::GET,"/v2/orders",&format!("?product_ids={}&state=open,pending&page_size=100",p.id),"").await?;
+        let protection=demo_reconcile::protection(&margined,&orders,p,self.account,actual)?;
+        if self.position(a).await?!=actual{return Err("position changed during snapshot".into())}
+        let end=crate::journal::utc_ns()?;
+        if end<begin||end-begin>crate::leadlag::MAX_AGE_NS{return Err("account snapshot expired".into())}
+        Ok((actual,protection,isolated&&ten,end))
+    }
+    /// Explicit local recovery of an existing journal. No new intents,
+    /// no order submission, and no release on uncertain exchange evidence.
+    pub async fn recover_existing(&self,dir:&Path)->R<Value>{
+        if !dir.join("00000000000000000000.state.json").is_file(){return Err("existing Demo journal required; no account state initialized".into())}
+        let mut d=DurableRuntime::open(dir,self.account,[self.products[0].id,self.products[1].id])?;
+        let mut rows=Vec::new();
+        for a in [Asset::Btc,Asset::Eth]{
+            let i=index(a);let mut outcome="no_pending";
+            if let Some(start)=d.pending_start_us(a)?{
+                let intent=d.runtime().demo[i].pending.clone().ok_or("missing pending intent")?;
+                // Any unresolved response stops this recovery cycle. A
+                // missing order is not proof that it never reached exchange.
+                let e=demo_reconcile::reconcile(&self.transport,self.account,self.products[i],&intent,start).await?;
+                let now=crate::journal::utc_ns()?;
+                outcome=match d.reconcile_verified(a,&e,now)?{
+                    Outcome::Wait=>"unresolved",Outcome::Reconciled=>"reconciled",
+                    Outcome::PartialHalt=>"partial_halt",Outcome::IntegrityHalt=>"integrity_halt"};
+            }
+            let (actual,protected,isolated,observed)=self.snapshot(a).await?;
+            let ready=isolated&&d.observe_recovery(a,actual,protected,observed,crate::journal::utc_ns()?)?;
+            rows.push(json!({"asset":if i==0{"BTC"}else{"ETH"},"owned_lots":d.runtime().demo[i].owned,
+                "actual_lots":actual,"pending":d.runtime().demo[i].pending.is_some(),"halted":d.runtime().demo[i].halted,
+                "protection_verified":if actual==0{None}else{Some(protected)},"isolated_10x_verified":isolated,
+                "reconciliation":outcome,"recovery_verified":ready}));
+        }
+        let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await?;
+        let available=demo_reconcile::wallet(&w,self.account)?;
+        Ok(json!({"mode":"local_read_only_recovery","account_identity_verified":true,"assets":rows,
+            "available_e8":available,"reserved_micro":d.runtime().wallet.reserved(),"recovery_verified":d.recovery_ready()&&rows.iter().all(|r|r["recovery_verified"]==true),
+            "gst_complete":false,"funding_complete":false,"orders_enabled":false,"orders_submitted":0}))
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn contract_metadata_requires_identity_and_tick(){
+        let mut v=json!({"id":12,"symbol":"BTCUSD","trading_status":"operational","contract_value":"0.001","contract_type":"perpetual_futures","is_quanto":false,"tick_size":"0.5","maintenance_margin":"0.5","taker_commission_rate":"0.0005"});
+        let p=product(&v,Asset::Btc).unwrap();assert_eq!(p.tick_micro,500000);assert_eq!(p.fee_gst_ppm,590);
+        assert!(product(&v,Asset::Eth).is_err());v["is_quanto"]=json!(true);assert!(product(&v,Asset::Btc).is_err());
+    }
+}

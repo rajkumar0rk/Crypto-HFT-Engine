@@ -79,17 +79,17 @@ fn funding(rows:&[Value],pid:u64)->R<Vec<FundingReceipt>>{
     // An empty vector is an observation, not proof that funding was zero.
     Ok(out)
 }
-fn position(v:&Value)->R<i32>{
+pub(crate) fn position(v:&Value)->R<i32>{
     result(v)?.get("size").and_then(n).filter(|x|x.unsigned_abs()<=LOTS as u32).ok_or_else(||"invalid real-time position".into())
 }
-fn protection(v:&Value,orders:&Value,product:Product,account:u64,actual:i32)->R<bool>{
+pub(crate) fn protection(v:&Value,orders:&Value,product:Product,account:u64,actual:i32)->R<bool>{
     if !complete(v)?||!complete(orders)?{return Err("incomplete risk evidence".into())}
     let positions=rows(v)?;let active=rows(orders)?;
     for o in active{
         if o.get("user_id").and_then(u)!=Some(account)||o.get("product_id").and_then(u)!=Some(product.id){return Err("foreign active order".into())}
     }
     if actual==0{
-        if !positions.is_empty()||!active.is_empty(){return Err("flat position has delayed or residual order evidence".into())}
+        if positions.iter().any(|p|p.get("size").and_then(n)!=Some(0)||p.get("product_id").and_then(u)!=Some(product.id)||p.get("user_id").and_then(u)!=Some(account))||!active.is_empty(){return Err("flat position has delayed or residual order evidence".into())}
         return Ok(false)
     }
     if positions.len()!=1{return Err("margin position not uniquely identified".into())}
@@ -104,13 +104,13 @@ fn protection(v:&Value,orders:&Value,product:Product,account:u64,actual:i32)->R<
     // A second active order or an unverified bracket is not safe evidence.
     Ok(active.len()==1&&product.verify_stop(&active[0],actual,liq,mark))
 }
-fn wallet(v:&Value,account:u64)->R<i64>{
+pub(crate) fn wallet(v:&Value,account:u64)->R<i64>{
     let a=rows(v)?.iter().filter(|r|r.get("asset_symbol").and_then(Value::as_str)==Some("USD")).collect::<Vec<_>>();
     if a.len()!=1||a[0].get("user_id").and_then(u)!=Some(account){return Err("wallet account identity mismatch".into())}
     a[0].get("available_balance").and_then(signed_decimal).filter(|x|*x>=0).ok_or_else(||"invalid available wallet balance".into())
 }
 // Bounded GET-only pagination. Exceeding the bound leaves evidence incomplete.
-async fn all(t:&Testnet,path:&str,query:&str)->R<Vec<Value>>{
+pub(crate) async fn all(t:&Testnet,path:&str,query:&str)->R<Vec<Value>>{
     let mut out=Vec::new();let mut seen=HashSet::new();let mut q=query.to_owned();
     for _ in 0..16{
         let v=t.request(Method::GET,path,&q,"").await?;

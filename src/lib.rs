@@ -28,6 +28,8 @@ pub mod demo_reconcile;
 #[cfg(feature="testnet-execution")]
 pub mod demo_accounting;
 #[cfg(feature="testnet-execution")]
+pub mod demo_recovery;
+#[cfg(feature="testnet-execution")]
 pub mod execution;
 
 pub const PRICE_SCALE: i64 = 1_000_000;

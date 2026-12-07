@@ -111,6 +111,28 @@ impl DurableRuntime{
         Ok(out)
     }
     pub fn runtime(&self)->&Runtime{&self.runtime}
+    pub fn account_identity(&self)->u64{self.account}
+    pub fn product_ids(&self)->[u64;2]{self.products}
+    pub fn pending_start_us(&self,a:Asset)->io::Result<Option<u64>>{
+        let Some(p)=self.runtime.demo[idx(a)].pending.as_ref()else{return Ok(None)};
+        // A pending intent may be old after a restart. Preserve its actual
+        // admission time rather than treating the restart as a new order.
+        for seq in (0..=self.seq).rev(){
+            let r:Record=read(&self.dir.join(filename(seq)))?;
+            if r.event.get("kind").and_then(Value::as_str)==Some("intent_prepared")&&r.event.get("id").and_then(Value::as_str)==Some(p.id.as_str()){
+                let expiry=r.event.get("valid_until_ns").and_then(Value::as_u64).ok_or_else(||err("missing admission time"))?;
+                return Ok(Some(expiry.saturating_sub(MAX_AGE_NS).saturating_sub(1_000_000_000)/1000));
+            }
+        }
+        Err(err("missing pending intent record"))
+    }
+    /// Check recovered ownership against fresh read-only account evidence.
+    /// No new order or intent is created by this method.
+    pub(crate) fn observe_recovery(&mut self,a:Asset,actual:i32,protected:bool,observed:u64,now:u64)->io::Result<bool>{
+        self.healthy()?;let i=idx(a);let lane=&self.runtime.demo[i];
+        self.recovery[i]=observed<=now&&now-observed<=MAX_AGE_NS&&lane.pending.is_none()&&!lane.halted&&actual==lane.owned&&(actual==0||protected);
+        Ok(self.recovery[i])
+    }
     pub fn recovery_ready(&self)->bool{!self.poisoned&&self.recovery==[true;2]}
     fn healthy(&self)->io::Result<()>{if self.poisoned{Err(err("journal write failed; stop and recover"))}else{Ok(())}}
     fn append(&mut self,seq:u64,event:Value)->io::Result<()>{
