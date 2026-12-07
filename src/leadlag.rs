@@ -145,6 +145,8 @@ pub(crate) fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue
     hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,
 }
 impl Observer{
+    pub fn open_paper(dir:&std::path::Path)->std::io::Result<Self>{let mut s=Self::default();s.shadow=crate::leadlag_native_paper::Shadow::open(dir)?;Ok(s)}
+    pub fn refresh_paper_activation(&mut self){self.shadow.refresh_activation();}
     pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);}
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
@@ -178,8 +180,8 @@ impl Observer{
             serde_json::json!({"asset":if i==0{"BTC"}else{"ETH"},"quote_updates":self.updates[i],"valid_pairs":self.valid_pairs[i],
                 "fresh":fresh.is_some(),"flat_candidate":flat,"long_candidate":rules.map(|r|format!("{:?}",r.long)),"short_candidate":rules.map(|r|format!("{:?}",r.short)),"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000)})
         }).collect::<Vec<_>>();
-        serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":false,
-            "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":false,"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
+        serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":self.shadow.authoritative(),
+            "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
             "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now)})
     }
 }

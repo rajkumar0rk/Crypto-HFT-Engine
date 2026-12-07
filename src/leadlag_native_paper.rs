@@ -3,6 +3,9 @@
 use crate::{leadlag::{Asset,decode_l1},leadlag_runtime::{Runtime,PaperEvidence},
     leadlag_paper::{Lane,Mark,Funding,Terms},Venue};
 use serde_json::{Value,json};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},collections::VecDeque};
+use serde::{Serialize,Deserialize};
+use crate::leadlag_paper::Trade;
 const SEC:u64=1_000_000_000;
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
 fn asset(s:&str)->Option<Asset>{match s{"BTCUSD"|"MARK:BTCUSD"=>Some(Asset::Btc),"ETHUSD"|"MARK:ETHUSD"=>Some(Asset::Eth),_=>None}}
@@ -11,14 +14,75 @@ fn dec(v:&Value,d:u32)->Option<i64>{
     let s=v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string());
     crate::fixed(&s,d)
 }
-fn signed(v:&Value,d:u32)->Option<i64>{
-    let s=v.as_str().map(str::to_owned).unwrap_or_else(||v.to_string());
-    if let Some(s)=s.strip_prefix('-'){crate::fixed(s,d)?.checked_neg()}else{crate::fixed(&s,d)}
+fn funding_ppm(v:&Value)->Option<i32>{
+    // Delta publishes percent as a JSON number with floating point tails
+    // (e.g. 0.010000000000000002). Round to the nearest fractional ppm.
+    let p=v.as_f64().or_else(||v.as_str()?.parse().ok())?;
+    (p.is_finite()&&p.abs()<=10.0).then(||(p*10_000.0).round() as i32)
 }
 #[derive(Clone,Copy,Default)]struct Evidence{mark:Option<Mark>,rate:Option<Funding>,previous_mark:Option<Mark>,previous_rate:Option<Funding>,terms:Option<Terms>}
-pub struct Shadow{runtime:Runtime,e:[Evidence;2],updates:[u64;2],closed:[u64;2]}
-impl Default for Shadow{fn default()->Self{Self{runtime:Runtime::new(1,2).unwrap(),e:[Evidence::default();2],updates:[0;2],closed:[0;2]}}}
+#[derive(Serialize,Deserialize)]
+struct Record{seq:u64,lanes:[Lane;2],asset:Option<usize>,trade:Option<Trade>}
+struct Journal{dir:PathBuf,seq:u64,initial:[Lane;2],recent:[VecDeque<Trade>;2],_lock:File}
+impl Journal{
+    fn open(dir:&Path,seed:[Lane;2])->io::Result<(Self,[Lane;2])>{
+        let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("owner.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        let mut seqs=Vec::new();
+        for x in fs::read_dir(dir)?{
+            let x=x?;let n=x.file_name().into_string().map_err(|_|io::Error::other("invalid journal filename"))?;
+            if n=="owner.lock"||n=="manifest.json"||n=="active"{continue}
+            if let Some(s)=n.strip_suffix(".paper.json"){seqs.push(s.parse::<u64>().map_err(io::Error::other)?);}
+            else{return Err(io::Error::other("unexpected native journal file"))}
+        }
+        seqs.sort_unstable();let mut lanes=seed;let mut recent=[VecDeque::new(),VecDeque::new()];
+        for (i,seq) in seqs.iter().enumerate(){
+            if *seq!=i as u64{return Err(io::Error::other("native journal sequence gap"))}
+            let r:Record=serde_json::from_reader(File::open(dir.join(format!("{seq:020}.paper.json")))?)?;
+            if r.seq!=*seq||r.lanes.iter().any(|l|l.closed>l.entries||l.entries-l.closed!=u64::from(l.position.is_some())){return Err(io::Error::other("invalid native paper record"))}
+            if *seq==0&&(r.lanes!=seed||r.trade.is_some()){return Err(io::Error::other("native seed mismatch"))}
+            if let Some(t)=r.trade{let a=r.asset.filter(|a|*a<2).ok_or_else(||io::Error::other("invalid trade asset"))?;recent[a].push_back(t);if recent[a].len()>100{recent[a].pop_front();}}
+            lanes=r.lanes;
+        }
+        let fresh=seqs.is_empty();
+        let mut j=Self{dir:dir.to_owned(),seq:seqs.last().copied().unwrap_or(0),initial:seed,recent,_lock:lock};
+        if fresh{j.write(0,seed,None,None)?;}
+        Ok((j,lanes))
+    }
+    fn write(&mut self,seq:u64,lanes:[Lane;2],asset:Option<usize>,trade:Option<Trade>)->io::Result<()>{
+        let r=Record{seq,lanes,asset,trade};
+        let mut f=OpenOptions::new().write(true).create_new(true).open(self.dir.join(format!("{seq:020}.paper.json")))?;
+        serde_json::to_writer(&mut f,&r)?;f.flush()?;f.sync_all()?;File::open(&self.dir)?.sync_all()?;
+        self.seq=seq;
+        if let (Some(a),Some(t))=(r.asset,r.trade){self.recent[a].push_back(t);if self.recent[a].len()>100{self.recent[a].pop_front();}}
+        Ok(())
+    }
+}
+impl Drop for Journal{fn drop(&mut self){let _=fs2::FileExt::unlock(&self._lock);}}
+pub struct Shadow{runtime:Runtime,e:[Evidence;2],updates:[u64;2],closed:[u64;2],journal:Option<Journal>,active:bool,failed:bool}
+impl Default for Shadow{fn default()->Self{Self{runtime:Runtime::new(1,2).unwrap(),e:[Evidence::default();2],updates:[0;2],closed:[0;2],journal:None,active:false,failed:false}}}
 impl Shadow{
+    pub fn open(dir:&Path)->io::Result<Self>{
+        let mut buf=Vec::new();File::open(dir.join("manifest.json"))?.take(1_048_577).read_to_end(&mut buf)?;
+        if buf.len()>1_048_576{return Err(io::Error::other("migration manifest too large"))}
+        let m:Value=serde_json::from_slice(&buf)?;
+        let seed=flat_seed(&m).ok_or_else(||io::Error::other("invalid flat migration seed"))?;
+        let (j,lanes)=Journal::open(dir,seed)?;
+        let mut s=Self::default();s.runtime.paper=lanes;s.journal=Some(j);s.refresh_activation();Ok(s)
+    }
+    pub fn refresh_activation(&mut self){
+        if let Some(j)=&self.journal{self.active=j.dir.join("active").is_file()&&!self.failed;}
+    }
+    pub fn authoritative(&self)->bool{self.active&&self.journal.is_some()&&!self.failed}
+    fn persist(&mut self,before:[Lane;2],asset:usize,trade:Option<Trade>){
+        if !self.authoritative(){return}
+        if !self.runtime.paper.iter().zip(before).any(|(a,b)|a.durable_changed(b))&&trade.is_none(){return}
+        let j=self.journal.as_mut().unwrap();
+        let result=j.seq.checked_add(1).ok_or_else(||io::Error::other("native paper sequence overflow"))
+            .and_then(|seq|j.write(seq,self.runtime.paper,Some(asset),trade));
+        if let Err(e)=result{self.failed=true;self.active=false;self.runtime.paper=before;eprintln!("native paper journal halted: {e}");}
+    }
+    fn can_step(&self)->bool{!self.failed&&(self.journal.is_none()||self.active)}
     // Product terms supplied from verified public metadata only. No defaults.
     pub fn set_terms(&mut self,a:Asset,t:Option<Terms>){self.e[idx(a)].terms=t;}
     pub fn load_terms(&mut self,v:&Value,now:u64){
@@ -49,8 +113,12 @@ impl Shadow{
     }
     fn evidence(&self,a:Asset)->PaperEvidence{let e=self.e[idx(a)];PaperEvidence{terms:e.terms,funding:e.rate,mark:e.mark}}
     pub(crate) fn on_quote(&mut self,a:Asset,v:Venue,q:crate::Quote,now:u64){
-        self.advance(a,now);let ev=self.evidence(a);let i=idx(a);self.updates[i]+=1;
-        if self.runtime.market(a,v,Some(q),now,ev).is_some(){self.closed[i]+=1;}
+        let i=idx(a);self.updates[i]+=1;
+        if !self.can_step(){return}
+        let before=self.runtime.paper;self.advance(a,now);let ev=self.evidence(a);
+        let trade=self.runtime.market(a,v,Some(q),now,ev);
+        if trade.is_some(){self.closed[i]+=1;}
+        self.persist(before,i,trade);
     }
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
@@ -58,7 +126,7 @@ impl Shadow{
         if bytes.is_empty(){
             for a in [Asset::Btc,Asset::Eth]{
                 if source==0{let e=&mut self.e[idx(a)];e.mark=None;e.rate=None;e.previous_mark=None;e.previous_rate=None;}
-                self.advance(a,now);let e=self.evidence(a);let _=self.runtime.market(a,venue,None,now,e);
+                if self.can_step(){let before=self.runtime.paper;self.advance(a,now);let e=self.evidence(a);let trade=self.runtime.market(a,venue,None,now,e);self.persist(before,idx(a),trade);}
             }return
         }
         if source==0&&(bytes.windows(12).any(|w|w==b"\"mark_price\"")||bytes.windows(14).any(|w|w==b"\"funding_rate\"")){
@@ -66,7 +134,7 @@ impl Shadow{
             let Some(a)=v.get("sy").and_then(Value::as_str).and_then(asset)else{return};
             let Some(at)=v.get("ts").and_then(u).and_then(|t|t.checked_mul(1000))else{return};
             if at>received||received>now||now-at>5*SEC{return}
-            self.advance(a,now);
+            if self.can_step(){let before=self.runtime.paper;self.advance(a,now);self.persist(before,idx(a),None);}
             let e=&mut self.e[idx(a)];
             match v.get("type").and_then(Value::as_str){
                 Some("mark_price")=>if let Some(p)=v.get("p").and_then(|x|dec(x,8)).map(|p|p/100).filter(|p|*p>0){
@@ -75,7 +143,7 @@ impl Shadow{
                 Some("funding_rate")=>{
                     let Some(due)=v.get("nfr").and_then(u).and_then(|t|t.checked_mul(1000))else{return};
                     let Some(interval)=v.get("fi").and_then(u).and_then(|t|t.checked_mul(SEC))else{return};
-                    let Some(rate)=v.get("fr").and_then(|x|signed(x,8)).and_then(|r|i32::try_from(r/10_000).ok())else{return};
+                    let Some(rate)=v.get("fr").and_then(funding_ppm)else{return};
                     if due<=at||!(3600*SEC..=86400*SEC).contains(&interval)||due-at>interval+10*SEC||rate.unsigned_abs()>100000{return}
                     if e.rate.is_none_or(|r|at>=r.at){if e.rate.is_some_and(|r|r.due!=due){e.previous_rate=e.rate;}e.rate=Some(Funding{at,due,interval,rate_ppm:rate});}
                 }
@@ -87,17 +155,17 @@ impl Shadow{
         if !bytes.windows(marker.len()).any(|w|w==marker){return}
         if let Some((a,v,q))=decode_l1(source,bytes,received){
             self.on_quote(a,v,q,now);
-        }else{for a in [Asset::Btc,Asset::Eth]{let e=self.evidence(a);let _=self.runtime.market(a,venue,None,now,e);}}
+        }else{self.observe(source,received,b"",now);}
     }
     pub fn report(&self,now:u64)->Value{
         let rows=[Asset::Btc,Asset::Eth].into_iter().map(|a|{
             let i=idx(a);let p=&self.runtime.paper[i];let e=self.e[i];
             json!({"asset":if i==0{"BTC"}else{"ETH"},"updates":self.updates[i],"entries":p.entries,"closed":p.closed,
-                "cash_micro":p.cash_micro,"position":p.position,"mark_fresh":e.mark.is_some_and(|m|m.at<=now&&now-m.at<=5*SEC),
+                "cash_micro":p.cash_micro,"position":p.position,"wins":p.wins,"known_net_micro":p.known_net_micro,"unknown_trades":p.unknown_trades,"missing_funding":p.missing_funding,"halted":p.halted,"native_history":self.journal.as_ref().map(|j|&j.recent[i]),"legacy_closed":self.journal.as_ref().map(|j|j.initial[i].closed),"mark_fresh":e.mark.is_some_and(|m|m.at<=now&&now-m.at<=5*SEC),
                 "funding_fresh":e.rate.is_some_and(|f|f.at<=now&&now-f.at<=300*SEC&&f.due>now),
                 "terms_fresh":e.terms.is_some_and(|t|t.at<=now&&now-t.at<=600*SEC)})
         }).collect::<Vec<_>>();
-        json!({"mode":"native_paper_shadow","authoritative":false,"orders_enabled":false,"assets":rows})
+        json!({"mode":if self.authoritative(){"native_paper"}else if self.journal.is_some(){"native_paper_staged"}else{"native_paper_shadow"},"authoritative":self.authoritative(),"journal_failed":self.failed,"orders_enabled":false,"assets":rows})
     }
 }
 /// Validate a flat staged import. Existing paper balances are independent;
@@ -121,6 +189,21 @@ pub fn flat_seed(manifest:&Value)->Option<[Lane;2]>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn funding_float_tail_and_negative_rate(){
+        assert_eq!(funding_ppm(&json!(0.010000000000000002)),Some(100));
+        assert_eq!(funding_ppm(&json!("-0.0023456789")),Some(-23));
+    }
+    #[test]fn authoritative_seed_restart(){
+        let row=|a|json!({"asset":a,"flat":true,"legacy_state":{"position":null},"cash_micro":100250000,"entries":1,"closed":1,"wins":1,"known_net_micro":250000,"unknown_trades":0,"missing_funding":0});
+        let m=json!({"version":1,"authoritative":false,"flat_cutover_eligible":true,"lanes":[row("BTC"),row("ETH")]});
+        let d=std::env::temp_dir().join(format!("native-paper-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));fs::create_dir(&d).unwrap();
+        fs::write(d.join("manifest.json"),m.to_string()).unwrap();
+        let mut s=Shadow::open(&d).unwrap();assert!(!s.authoritative());assert_eq!(s.runtime.paper[0].cash_micro,Some(100250000));
+        fs::write(d.join("active"),b"paper-only").unwrap();s.refresh_activation();assert!(s.authoritative());
+        let before=s.runtime.paper;s.runtime.paper[0].halted=true;s.persist(before,0,None);drop(s);
+        let s=Shadow::open(&d).unwrap();assert!(s.authoritative());assert!(s.runtime.paper[0].halted);assert_eq!(s.runtime.paper[0].closed,1);
+        drop(s);fs::remove_dir_all(d).unwrap();
+    }
     #[test]fn shared_public_marks_and_rates(){
         let mut s=Shadow::default();let t=1_775_000_000_000_000_000;
         s.observe(0,t,br#"{"type":"mark_price","sy":"MARK:ETHUSD","p":"2000","ts":1775000000000000}"#,t);

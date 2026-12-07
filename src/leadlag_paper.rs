@@ -98,7 +98,7 @@ impl Lane{
             let p=self.position.take()?;
             let gross=signed(p.side)*(notional(asset,exit)-notional(asset,p.entry));
             let fees=p.fee+exit_fee;
-            let net=p.funding_complete.then_some(gross-fees+p.funding);
+            let net=p.funding_complete.then_some((gross-exit_fee+p.funding).max(-p.margin)-p.fee);
             self.cash_micro=match (self.cash_micro,net){(Some(c),Some(n))=>Some(c+n),_=>None};
             self.closed+=1;
             if let Some(n)=net{self.known_net_micro+=n;self.wins+=u64::from(n>0);}else{self.unknown_trades+=1;self.halted=true;}
