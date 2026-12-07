@@ -10,14 +10,17 @@ pub const ENDPOINT:&str="wss://socket-ind.testnet.deltaex.org";
 #[derive(Clone,Copy,Default,Debug)]
 pub struct Status{
     pub authenticated:bool,pub order_snapshots:[bool;2],pub position_snapshot:bool,
-    pub notifications:u64,pub gaps:u64,pub reconnects:u64,
+    pub notifications:u64,pub gaps:u64,pub reconnects:u64,pub diagnostic:&'static str,
 }
 impl Status{pub fn ready(&self)->bool{self.authenticated&&self.order_snapshots==[true;2]&&self.position_snapshot}}
 fn auth(key:&str,secret:&str,ts:u64)->Value{
     json!({"type":"key-auth","payload":{"api-key":key,"timestamp":ts,"signature":sign(secret.as_bytes(),"GET",&ts.to_string(),"/live","","")}})
 }
-fn subscription()->Value{
-    json!({"type":"subscribe","payload":{"channels":[{"name":"orders","symbols":["BTCUSD","ETHUSD"]},{"name":"positions","symbols":["BTCUSD","ETHUSD"]},{"name":"margins"},{"name":"v2/user_trades","symbols":["BTCUSD","ETHUSD"]}]}})
+fn subscriptions()->[Value;4]{
+    ["orders","positions","margins","v2/user_trades"].map(|name|{
+        let channel=if name=="margins"{json!({"name":name})}else{json!({"name":name,"symbols":["BTCUSD","ETHUSD"]})};
+        json!({"type":"subscribe","payload":{"channels":[channel]}})
+    })
 }
 fn idx(s:&str)->Option<usize>{match s{"BTCUSD"=>Some(0),"ETHUSD"=>Some(1),_=>None}}
 fn num(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
@@ -28,6 +31,7 @@ impl Tracker{
         let kind=v["type"].as_str().unwrap_or("");
         let snapshot=v["action"]=="snapshot";
         if !self.status.authenticated{return false}
+        if kind=="error"||v["success"]==false{return false}
         if kind=="positions"&&snapshot{
             if v["success"]!=true||!v["result"].as_array().is_some_and(|rows|rows.iter().all(|r|num(&r["user_id"])==Some(account))){return false}
             self.status.position_snapshot=true;
@@ -49,8 +53,25 @@ impl Tracker{
             if self.fills[i].is_some()&&self.fills[i].and_then(|n|n.checked_add(1))!=Some(seq){return false}
             self.fills[i]=Some(seq);
         }else if kind=="margins"{
-            if num(&v["user_id"])!=Some(account){return false}
-        }else if kind!="positions"{return true}
+            // A wallet snapshot may wrap rows instead of providing a top-level
+            // identity. No wallet message is ever used as execution evidence.
+            if let Some(id)=num(&v["user_id"]){
+                if id!=account{return false}
+            }else if let Some(rows)=v["result"].as_array(){
+                if rows.iter().any(|r|num(&r["user_id"]).is_some_and(|id|id!=account)){return false}
+                if !rows.iter().all(|r|num(&r["user_id"])==Some(account)){
+                    self.status.diagnostic="wallet_snapshot_identity_unavailable";
+                    return true
+                }
+            }else{
+                self.status.diagnostic="wallet_notification_shape_unknown";
+                return true
+            }
+        }else if kind=="positions"{
+            if num(&v["user_id"]).is_some_and(|id|id!=account){return false}
+            if v["symbol"].as_str().and_then(idx).is_none(){return true}
+        }else{return true}
+        self.status.diagnostic="none";
         self.status.notifications=self.status.notifications.saturating_add(1);
         true
     }
@@ -66,6 +87,7 @@ pub fn start(account:u64)->watch::Receiver<Status>{
             if tx.is_closed(){return}
             total.authenticated=false;total.order_snapshots=[false;2];total.position_snapshot=false;
             total.reconnects=total.reconnects.saturating_add(1);
+            if total.diagnostic.is_empty(){total.diagnostic="connecting";}
             let _=tx.send(total);
             let cfg=WebSocketConfig::default().max_message_size(Some(512*1024)).max_frame_size(Some(512*1024));
             let opened=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(ENDPOINT,Some(cfg),true)).await;
@@ -73,36 +95,49 @@ pub fn start(account:u64)->watch::Receiver<Status>{
                 let ts=crate::status::unix_ms()/1000;
                 if matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(auth(&key,&secret,ts).to_string().into()))).await,Ok(Ok(()))){
                     let mut tracker=Tracker{status:total,..Default::default()};
-                    let mut tick=tokio::time::interval(Duration::from_secs(5));let mut seen=Instant::now();let mut ping=Instant::now();let connected=Instant::now();
+                    let mut tick=tokio::time::interval(Duration::from_secs(5));let mut heartbeat=Instant::now();let connected=Instant::now();
                     loop{
                         tokio::select!{
                             _=tx.closed()=>return,
                             msg=ws.next()=>match msg{
                                 Some(Ok(Message::Text(raw)))=>{
-                                    seen=Instant::now();
-                                    let Ok(v)=serde_json::from_str::<Value>(&raw)else{break};
+                                    let Ok(v)=serde_json::from_str::<Value>(&raw)else{total.diagnostic="invalid_json";break};
+                                    if v["type"]=="heartbeat"{heartbeat=Instant::now();continue}
                                     if v["type"]=="key-auth"{
-                                        if tracker.status.authenticated||v["success"]!=true||v["status_code"]!=200{break}
-                                        if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(subscription().to_string().into()))).await,Ok(Ok(()))){break}
-                                        tracker.status.authenticated=true;backoff=5;
+                                        if tracker.status.authenticated||v["success"]!=true||v["status_code"]!=200{total.diagnostic="authentication_rejected";break}
+                                        tracker.status.authenticated=true;tracker.status.diagnostic="awaiting_snapshots";
+                                        let mut sent=true;
+                                        for request in subscriptions().into_iter().chain([json!({"type":"enable_heartbeat"})]){
+                                            if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(request.to_string().into()))).await,Ok(Ok(()))){sent=false;break}
+                                        }
+                                        if !sent{total.diagnostic="subscription_send_failed";break}
+                                        heartbeat=Instant::now();
                                     }else if !tracker.ingest(&v,account){
-                                        if tracker.status.authenticated{tracker.status.gaps=tracker.status.gaps.saturating_add(1);total=tracker.status;break}
+                                        if tracker.status.authenticated{
+                                            tracker.status.gaps=tracker.status.gaps.saturating_add(1);
+                                            tracker.status.diagnostic=match v["type"].as_str(){
+                                                Some("orders")=>"orders_shape_or_sequence",
+                                                Some("positions")=>"positions_snapshot_invalid",
+                                                Some("margins")=>"wallet_identity_or_message_error",
+                                                Some("v2/user_trades")=>"fills_shape_or_sequence",
+                                                _=>"subscription_or_protocol_error",
+                                            };
+                                            total=tracker.status;break
+                                        }
                                         continue
                                     }
                                     let next=tracker.status;
-                                    if next.authenticated!=total.authenticated||next.notifications!=total.notifications||next.gaps!=total.gaps{total=next;let _=tx.send(total);}
+                                    if next.ready(){backoff=5;}
+                                    if next.authenticated!=total.authenticated||next.notifications!=total.notifications||next.gaps!=total.gaps||next.diagnostic!=total.diagnostic||next.ready()!=total.ready(){total=next;let _=tx.send(total);}
                                 },
-                                Some(Ok(Message::Ping(p)))=>{seen=Instant::now();if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))){break}},
-                                Some(Ok(Message::Pong(_)))=>{seen=Instant::now();},
-                                Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
+                                Some(Ok(Message::Ping(p)))=>{if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))){break}},
+                                Some(Ok(Message::Pong(_)))=>{},
+                                Some(Ok(Message::Close(_)))|Some(Err(_))|None=>{total.diagnostic="socket_closed";break},
                                 _=>{}
                             },
                             _=tick.tick()=>{
-                                if seen.elapsed()>Duration::from_secs(30)||(!tracker.status.ready()&&connected.elapsed()>Duration::from_secs(20)){break}
-                                if ping.elapsed()>Duration::from_secs(10){
-                                    if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))){break}
-                                    ping=Instant::now();
-                                }
+                                if heartbeat.elapsed()>Duration::from_secs(35){total.diagnostic="heartbeat_timeout";break}
+                                if !tracker.status.ready()&&connected.elapsed()>Duration::from_secs(20){total.diagnostic="initial_snapshot_timeout";break}
                             }
                         }
                     }
@@ -127,5 +162,12 @@ pub fn start(account:u64)->watch::Receiver<Status>{
         assert!(t.ingest(&json!({"type":"orders","action":"update","symbol":"BTCUSD","seq_no":8}),42));
         assert!(!t.ingest(&json!({"type":"orders","action":"update","symbol":"BTCUSD","seq_no":10}),42));
         assert!(!t.ingest(&json!({"type":"margins","user_id":43}),42));
+        assert!(t.ingest(&json!({"type":"margins","action":"snapshot","result":[{"user_id":42}]}),42));
+        assert!(t.ingest(&json!({"type":"margins","action":"snapshot","result":[{"asset_symbol":"USD"}]}),42));
+        assert_eq!(t.status.diagnostic,"wallet_snapshot_identity_unavailable");
+        assert!(!t.ingest(&json!({"type":"margins","action":"snapshot","result":[{"user_id":43}]}),42));
+        assert!(t.ingest(&json!({"type":"margins","user_id":42}),42));
+        assert_eq!(subscriptions().len(),4);
+        assert!(t.status.ready());
     }
 }
