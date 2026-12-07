@@ -1,0 +1,66 @@
+//! Read-only Demo market data. The endpoint is hardcoded and is independent
+//! of the production collector. This module cannot submit exchange orders.
+use crate::{Quote,leadlag::{Asset,MAX_AGE_NS,decode_l1},demo_order::DemoQuote};
+use serde_json::{json,Value};
+pub const DEMO_PUBLIC:&str="wss://socket-ind-pub.testnet.deltaex.org";
+pub const SUBSCRIBE:&str=r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]}]}}"#;
+#[derive(Default)]
+pub struct Feed{quote:[Option<Quote>;2],mark:[Option<(i64,u64)>;2],updates:[u64;2],marks:[u64;2],rejected:u64}
+fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
+impl Feed{
+    pub fn gap(&mut self){self.quote=[None;2];self.mark=[None;2];}
+    pub fn ingest(&mut self,raw:&[u8],now:u64){
+        if raw.len()>65536{self.gap();self.rejected+=1;return}
+        let Ok(v)=serde_json::from_slice::<Value>(raw)else{self.gap();self.rejected+=1;return};
+        match v.get("type").and_then(Value::as_str){
+            Some("ob_l1")=>{
+                let Some((a,_,q))=decode_l1(0,raw,now)else{self.quote=[None;2];self.rejected+=1;return};
+                let i=idx(a);
+                if q.bid<=0||q.ask<q.bid||q.bid_size<=0||q.ask_size<=0||q.exchange_ns>now||now-q.exchange_ns>MAX_AGE_NS||
+                    self.quote[i].is_some_and(|old|q.exchange_ns<old.exchange_ns){
+                    self.quote[i]=None;self.rejected+=1;return
+                }
+                self.quote[i]=Some(q);self.updates[i]+=1;
+            }
+            Some("mark_price")=>{
+                let i=match v.get("sy").and_then(Value::as_str){Some("MARK:BTCUSD")=>0,Some("MARK:ETHUSD")=>1,_=>return};
+                let at=v.get("ts").and_then(|x|x.as_u64().or_else(||x.as_str()?.parse().ok())).and_then(|x|x.checked_mul(1000));
+                let price=v.get("p").and_then(|x|x.as_str()).and_then(|s|crate::fixed(s,8)).map(|x|x/100);
+                match (price,at){
+                    (Some(p),Some(t)) if p>0&&t<=now&&now-t<=MAX_AGE_NS&&!self.mark[i].is_some_and(|(_,old)|t<old)=>{
+                        self.mark[i]=Some((p,t));self.marks[i]+=1;
+                    }
+                    _=>{self.mark[i]=None;self.rejected+=1;}
+                }
+            }
+            _=>{}
+        }
+    }
+    pub fn quote(&self,a:Asset,now:u64)->Option<DemoQuote>{
+        let i=idx(a);let q=self.quote[i]?;let (mark,at)=self.mark[i]?;
+        if q.exchange_ns>now||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||at>now||now-at>MAX_AGE_NS{return None}
+        Some(DemoQuote{quote:q,mark_micro:mark,mark_at:at})
+    }
+    pub fn report(&self,now:u64,connected:bool)->Value{
+        let rows=[Asset::Btc,Asset::Eth].into_iter().map(|a|{
+            let i=idx(a);let q=self.quote(a,now);
+            json!({"asset":if i==0{"BTC"}else{"ETH"},"quote_updates":self.updates[i],"mark_updates":self.marks[i],
+                "fresh":connected&&q.is_some(),"quote":q.map(|d|d.quote),"mark_micro":q.map(|d|d.mark_micro),"mark_at_ns":q.map(|d|d.mark_at)})
+        }).collect::<Vec<_>>();
+        json!({"mode":"demo_public_read_only","endpoint":DEMO_PUBLIC,"updated_ns":now,"connected":connected,
+            "assets":rows,"rejected":self.rejected,"orders_enabled":false,"orders_submitted":0,"authenticated":false})
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn fresh_both_inputs_and_gap(){
+        let t=1775000000000000000;
+        let mut f=Feed::default();
+        f.ingest(br#"{"type":"ob_l1","sy":"BTCUSD","bp":"50000","ap":"50001","bs":"5","as":"5","ts":1775000000000000}"#,t);
+        assert!(f.quote(Asset::Btc,t).is_none());
+        f.ingest(br#"{"type":"mark_price","sy":"MARK:BTCUSD","p":"50000.12345678","ts":1775000000000000}"#,t);
+        assert_eq!(f.quote(Asset::Btc,t).unwrap().mark_micro,50000123456);
+        assert!(f.quote(Asset::Eth,t).is_none());assert!(f.quote(Asset::Btc,t+MAX_AGE_NS+1).is_none());
+        f.gap();assert!(f.quote(Asset::Btc,t).is_none());
+    }
+}

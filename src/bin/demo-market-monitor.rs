@@ -1,0 +1,49 @@
+//! Continuous public-only Demo market monitor, no authentication or writer.
+use crypto_hft_engine::{demo_market::{Feed,DEMO_PUBLIC,SUBSCRIBE},journal,status};
+use futures_util::{SinkExt,StreamExt};
+use std::{path::Path,time::Duration};
+use tokio_tungstenite::{connect_async_with_config,tungstenite::{Message,protocol::WebSocketConfig}};
+type R<T>=Result<T,Box<dyn std::error::Error>>;
+fn publish(f:&Feed,p:&Path,connected:bool)->R<()>{status::atomic_write(p,&f.report(journal::utc_ns()?,connected).to_string())?;Ok(())}
+async fn run(path:&Path)->R<()>{
+    if rustls::crypto::CryptoProvider::get_default().is_none(){rustls::crypto::ring::default_provider().install_default().map_err(|_|"TLS provider")?;}
+    let mut f=Feed::default();let mut backoff=5;
+    loop{
+        f.gap();publish(&f,path,false)?;
+        let cfg=WebSocketConfig::default().max_message_size(Some(65536)).max_frame_size(Some(65536));
+        let opened=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(DEMO_PUBLIC,Some(cfg),true)).await;
+        if let Ok(Ok((mut ws,_)))=opened{
+            if matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(SUBSCRIBE.into()))).await,Ok(Ok(()))){
+                let mut tick=tokio::time::interval(Duration::from_secs(1));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut seen=std::time::Instant::now();let mut ping=seen;
+                loop{
+                    tokio::select!{
+                        m=ws.next()=>match m{
+                            Some(Ok(Message::Text(raw)))=>{seen=std::time::Instant::now();f.ingest(raw.as_bytes(),journal::utc_ns()?);backoff=5;}
+                            Some(Ok(Message::Ping(p)))=>{if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))){break}}
+                            Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
+                            _=>{}
+                        },
+                        _=tick.tick()=>{
+                            if seen.elapsed()>Duration::from_secs(30){break}
+                            if ping.elapsed()>Duration::from_secs(15){
+                                if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))){break}
+                                ping=std::time::Instant::now();
+                            }
+                            publish(&f,path,true)?;
+                        }
+                    }
+                }
+            }
+        }
+        f.gap();publish(&f,path,false)?;
+        // Respect public endpoint rate limits even during a prolonged outage.
+        tokio::time::sleep(Duration::from_secs(backoff)).await;backoff=(backoff*2).min(300);
+    }
+}
+#[tokio::main(flavor="current_thread")]
+async fn main(){
+    let args=std::env::args().collect::<Vec<_>>();
+    if args.len()!=2||args[1]=="--help"{println!("demo-market-monitor STATUS_PATH: public-only testnet quote/mark monitor; never authenticates or sends orders");return}
+    if let Err(e)=run(Path::new(&args[1])).await{eprintln!("DEMO_PUBLIC_MONITOR_FAILED: {e}");std::process::exit(1)}
+}

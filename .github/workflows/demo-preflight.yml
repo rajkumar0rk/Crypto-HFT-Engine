@@ -1,4 +1,4 @@
-name: M9 install local Demo readiness and recovery tool
+name: M9 public Demo feed and local recovery deployment
 on:
   push:
     branches: [main]
@@ -20,9 +20,10 @@ jobs:
         run: |
           cargo test --features testnet-execution
           cargo build --release --features testnet-execution --bin demo-preflight
+          cargo build --release --bin demo-market-monitor
           mkdir package
-          cp target/release/demo-preflight package/
-          (cd package && sha256sum demo-preflight > SHA256SUMS)
+          cp target/release/demo-preflight target/release/demo-market-monitor package/
+          (cd package && sha256sum demo-preflight demo-market-monitor > SHA256SUMS)
           tar -czf preflight.tar.gz -C package .
       - name: Install binary only; never run authenticated requests in CI
         env:
