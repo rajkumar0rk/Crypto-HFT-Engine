@@ -13,6 +13,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
       - run: cargo test
+      - run: python3 -m unittest discover -s leadlag -p test_migration_export.py
       - run: cargo build --release
       - run: /usr/bin/time -v ./target/release/crypto-hft-engine bench 1000000
       - run: ./target/release/leadlag-bench 1000000

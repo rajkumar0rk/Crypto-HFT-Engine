@@ -48,6 +48,10 @@ impl Shadow{
         }
     }
     fn evidence(&self,a:Asset)->PaperEvidence{let e=self.e[idx(a)];PaperEvidence{terms:e.terms,funding:e.rate,mark:e.mark}}
+    pub(crate) fn on_quote(&mut self,a:Asset,v:Venue,q:crate::Quote,now:u64){
+        self.advance(a,now);let ev=self.evidence(a);let i=idx(a);self.updates[i]+=1;
+        if self.runtime.market(a,v,Some(q),now,ev).is_some(){self.closed[i]+=1;}
+    }
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
         let venue=if source==0{Venue::Delta}else{Venue::Binance};
@@ -65,13 +69,13 @@ impl Shadow{
             self.advance(a,now);
             let e=&mut self.e[idx(a)];
             match v.get("type").and_then(Value::as_str){
-                Some("mark_price")=>if let Some(p)=v.get("p").and_then(|x|dec(x,6)).filter(|p|*p>0){
+                Some("mark_price")=>if let Some(p)=v.get("p").and_then(|x|dec(x,8)).map(|p|p/100).filter(|p|*p>0){
                     if e.mark.is_none_or(|m|at>=m.at){e.previous_mark=e.mark;e.mark=Some(Mark{at,price:p});}
                 },
                 Some("funding_rate")=>{
                     let Some(due)=v.get("nfr").and_then(u).and_then(|t|t.checked_mul(1000))else{return};
                     let Some(interval)=v.get("fi").and_then(u).and_then(|t|t.checked_mul(SEC))else{return};
-                    let Some(rate)=v.get("fr").and_then(|x|signed(x,4)).and_then(|r|i32::try_from(r).ok())else{return};
+                    let Some(rate)=v.get("fr").and_then(|x|signed(x,8)).and_then(|r|i32::try_from(r/10_000).ok())else{return};
                     if due<=at||!(3600*SEC..=86400*SEC).contains(&interval)||due-at>interval+10*SEC||rate.unsigned_abs()>100000{return}
                     if e.rate.is_none_or(|r|at>=r.at){if e.rate.is_some_and(|r|r.due!=due){e.previous_rate=e.rate;}e.rate=Some(Funding{at,due,interval,rate_ppm:rate});}
                 }
@@ -82,8 +86,7 @@ impl Shadow{
         let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
         if !bytes.windows(marker.len()).any(|w|w==marker){return}
         if let Some((a,v,q))=decode_l1(source,bytes,received){
-            self.advance(a,now);let ev=self.evidence(a);let i=idx(a);self.updates[i]+=1;
-            if self.runtime.market(a,v,Some(q),now,ev).is_some(){self.closed[i]+=1;}
+            self.on_quote(a,v,q,now);
         }else{for a in [Asset::Btc,Asset::Eth]{let e=self.evidence(a);let _=self.runtime.market(a,venue,None,now,e);}}
     }
     pub fn report(&self,now:u64)->Value{

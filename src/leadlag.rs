@@ -142,13 +142,15 @@ pub(crate) fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue
 }
 #[derive(Default)]pub struct Observer{
     engine:Shared,updates:[u64;2],valid_pairs:[u64;2],last:[Option<Signal>;2],
-    hist:crate::status::Hist,
+    hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,
 }
 impl Observer{
+    pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);}
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
         let venue=if source==0{Venue::Delta}else{Venue::Binance};
         if bytes.is_empty(){
+            self.shadow.observe(source,received,bytes,now);
             for asset in [Asset::Btc,Asset::Eth]{
                 self.engine.update(asset,venue,None,now,None,None);
             }
@@ -156,7 +158,7 @@ impl Observer{
         }
         // Avoid JSON decoding depth and trade frames a second time.
         let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
-        if !bytes.windows(marker.len()).any(|w|w==marker){return}
+        if !bytes.windows(marker.len()).any(|w|w==marker){if source==0{self.shadow.observe(source,received,bytes,now);}return}
         let begin=Instant::now();
         if let Some((asset,v,q))=decode_l1(source,bytes,received){
             let i=if asset==Asset::Btc{0}else{1};
@@ -164,7 +166,8 @@ impl Observer{
             let d=self.engine.update(asset,v,Some(q),now,None,None);
             self.last[i]=d.map(|d|d.signal);
             self.valid_pairs[i]+=u64::from(d.is_some());
-        }
+            self.shadow.on_quote(asset,v,q,now);
+        }else{self.shadow.observe(source,received,b"",now);}
         self.hist.add(begin.elapsed().as_nanos().min(u64::MAX as u128)as u64);
     }
     pub fn report(&self,now:u64)->serde_json::Value{
@@ -177,7 +180,7 @@ impl Observer{
         }).collect::<Vec<_>>();
         serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":false,
             "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":false,"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
-            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows})
+            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now)})
     }
 }
 #[cfg(test)]mod observer_tests{

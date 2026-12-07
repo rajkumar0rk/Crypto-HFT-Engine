@@ -202,6 +202,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     send(&disk_tx,Item::Status(initial.to_string(),serde_json::to_string(&portfolio)?)).await?;
     let (tx,mut rx)=mpsc::channel(QUEUE);let mut tasks=spawn_sources(start.clone(),tx);
     let mut leadlag=crate::leadlag::Observer::default();
+    let mut terms_refresh=0u64;
     let mut tick=tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let signal=tokio::signal::ctrl_c();tokio::pin!(signal);
@@ -217,6 +218,14 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
             _=tick.tick()=>{
                 let now=offset.saturating_add(feed::ns(&start));
                 let mut snapshot=portfolio.snapshot(&run,"running",now);
+                if terms_refresh==0||now.saturating_sub(terms_refresh)>=30_000_000_000{
+                    terms_refresh=now;
+                    if let Ok(f)=File::open(data.join("leadlag-public-terms.json")){
+                        use std::io::Read;
+                        let v=serde_json::from_reader(f.take(65536)).unwrap_or(serde_json::Value::Null);
+                        leadlag.load_paper_terms(&v,anchor.saturating_add(now));
+                    }
+                }
                 snapshot["native_leadlag"]=leadlag.report(anchor.saturating_add(now));
                 if let Err(e)=send(&disk_tx,Item::Status(snapshot.to_string(),serde_json::to_string(&portfolio)?)).await{break Err(e);}
             }

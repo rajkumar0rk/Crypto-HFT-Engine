@@ -20,6 +20,9 @@ tar -xzf "$package" -C "$stage"
 "$stage/leadlag-bench" 1000000
 /usr/bin/time -v "$stage/leadlag-runtime-bench" 1000000
 paperpid=$(systemctl --user show crypto-hft-engine-leadlag-paper.service -p MainPID --value)
+mkdir -p "$root/m8-staging"
+python3 "$stage/migration_export.py" "$root" "$root/m8-staging/$run"
+python3 "$stage/public_terms.py" "$root/data/leadlag-public-terms.json"
 backup="$root/backup-before-native-observer-$run"
 mkdir "$backup"
 cp -a "$root/bin/crypto-hft-engine" "$root/public/index.html" "$root/DEPLOYED_COMMIT" "$backup/"
@@ -62,6 +65,9 @@ assert e["activation"]=="disabled" and e["live_execution_wired"] is False and e[
 assert e["wallet_usd"]==100 and e["lots_per_asset"]==5 and e["leverage"]==10
 assert [x["asset"] for x in n["assets"]]==["BTC","ETH"]
 assert all(x["fresh"] and x["valid_pairs"]>0 and x["long_candidate"] is not None and x["short_candidate"] is not None for x in n["assets"])
+assert n["paper_shadow"]["authoritative"] is False and n["paper_shadow"]["orders_enabled"] is False
+assert all(x["updates"]>0 and x["terms_fresh"] for x in n["paper_shadow"]["assets"])
+print("M8_SHADOW_VERIFIED",json.dumps(n["paper_shadow"]))
 print("NATIVE_OBSERVER_VERIFIED",json.dumps(n))
 PY
     then ok=1;break;fi
@@ -77,4 +83,31 @@ curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c 'import 
 for u in collector worker dashboard leadlag-paper; do systemctl --user is-active "crypto-hft-engine-$u.service"; done
 printf '%s\n' "$commit" >"$root/DEPLOYED_COMMIT"
 trap - ERR
-echo "STEP7_READ_ONLY_DEPLOYED: paper balances preserved, old leadlag paper process unchanged; authenticated Demo runtime not activated; no order writes"
+# Refresh only public contract terms. No new WebSocket, private API or order service.
+install -m 0700 "$stage/public_terms.py" "$root/bin/leadlag-public-terms.py"
+units="$HOME/.config/systemd/user"
+mkdir -p "$units"
+cat >"$units/crypto-hft-engine-leadlag-public-terms.service" <<EOF
+[Unit]
+Description=Refresh public BTC/ETH product terms for native paper shadow
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $root/bin/leadlag-public-terms.py $root/data/leadlag-public-terms.json
+NoNewPrivileges=yes
+UMask=0077
+MemoryMax=48M
+CPUQuota=10%
+EOF
+cat >"$units/crypto-hft-engine-leadlag-public-terms.timer" <<EOF
+[Unit]
+Description=Refresh native paper public terms
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=120s
+Unit=crypto-hft-engine-leadlag-public-terms.service
+[Install]
+WantedBy=timers.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now crypto-hft-engine-leadlag-public-terms.timer
+echo "M8_SHADOW_DEPLOYED: full legacy snapshot archived; Python ledger remains authoritative; no order writes"
