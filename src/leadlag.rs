@@ -101,3 +101,91 @@ pub fn benchmark(n:u64){
         assert!(s.update(a,Venue::Binance,Some(q(200,201,4)),4,None,None).is_none());
     }
 }
+
+// Read-only collector integration. All timestamps in this observer are UTC ns.
+// Never treat collector-relative receipt time as an exchange timestamp.
+#[derive(serde::Deserialize)]
+struct DeltaL1<'a>{
+    #[serde(rename="type")]kind:&'a str,sy:&'a str,bp:&'a str,ap:&'a str,bs:&'a str,
+    #[serde(rename="as")]ask_size:&'a str,ts:u64,
+}
+#[derive(serde::Deserialize)]
+struct BinanceL1<'a>{
+    e:&'a str,s:&'a str,b:&'a str,a:&'a str,
+    #[serde(rename="B")]bid_size:&'a str,#[serde(rename="A")]ask_size:&'a str,
+    #[serde(rename="T",default)]trade_ms:Option<u64>,
+    #[serde(rename="E",default)]event_ms:Option<u64>,u:u64,
+}
+#[derive(serde::Deserialize)]
+struct Combined<'a>{#[serde(borrow)]data:BinanceL1<'a>}
+fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue,Quote)>{
+    let (asset,venue,b,a,bs,asz,exchange_ns,sequence)=match source{
+        0=>{
+            let d:DeltaL1=serde_json::from_slice(bytes).ok()?;
+            if d.kind!="ob_l1"{return None}
+            let asset=match d.sy{"BTCUSD"=>Asset::Btc,"ETHUSD"=>Asset::Eth,_=>return None};
+            (asset,Venue::Delta,d.bp,d.ap,d.bs,d.ask_size,d.ts.checked_mul(1_000)?,0)
+        }
+        1=>{
+            let d:Combined=serde_json::from_slice(bytes).ok()?;let d=d.data;
+            if d.e!="bookTicker"{return None}
+            let asset=match d.s{"BTCUSDT"=>Asset::Btc,"ETHUSDT"=>Asset::Eth,_=>return None};
+            (asset,Venue::Binance,d.b,d.a,d.bid_size,d.ask_size,d.trade_ms.or(d.event_ms)?.checked_mul(1_000_000)?,d.u)
+        }
+        _=>return None,
+    };
+    Some((asset,venue,Quote{bid:crate::fixed(b,6)?,ask:crate::fixed(a,6)?,bid_size:crate::fixed(bs,8)?,ask_size:crate::fixed(asz,8)?,exchange_ns,received_ns:received,sequence}))
+}
+#[derive(Default)]pub struct Observer{
+    engine:Shared,updates:[u64;2],valid_pairs:[u64;2],last:[Option<Signal>;2],
+    hist:crate::status::Hist,
+}
+impl Observer{
+    pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
+        if source>1{return}
+        let venue=if source==0{Venue::Delta}else{Venue::Binance};
+        if bytes.is_empty(){
+            for asset in [Asset::Btc,Asset::Eth]{
+                self.engine.update(asset,venue,None,now,None,None);
+            }
+            self.last=[None;2];return
+        }
+        // Avoid JSON decoding depth and trade frames a second time.
+        let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
+        if !bytes.windows(marker.len()).any(|w|w==marker){return}
+        let begin=Instant::now();
+        if let Some((asset,v,q))=decode_l1(source,bytes,received){
+            let i=if asset==Asset::Btc{0}else{1};
+            self.updates[i]+=1;
+            let d=self.engine.update(asset,v,Some(q),now,None,None);
+            self.last[i]=d.map(|d|d.signal);
+            self.valid_pairs[i]+=u64::from(d.is_some());
+        }
+        self.hist.add(begin.elapsed().as_nanos().min(u64::MAX as u128)as u64);
+    }
+    pub fn report(&self,now:u64)->serde_json::Value{
+        let rows=[Asset::Btc,Asset::Eth].into_iter().enumerate().map(|(i,asset)|{
+            let fresh=self.last[i].and_then(|s|Signal::new(asset,s.binance,s.delta,now));
+            let flat=fresh.map(|s|format!("{:?}",s.evaluate().flat));
+            serde_json::json!({"asset":if i==0{"BTC"}else{"ETH"},"quote_updates":self.updates[i],"valid_pairs":self.valid_pairs[i],
+                "fresh":fresh.is_some(),"flat_candidate":flat,"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000)})
+        }).collect::<Vec<_>>();
+        serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":false,
+            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows})
+    }
+}
+#[cfg(test)]mod observer_tests{
+    use super::*;
+    #[test]fn raw_eth_and_gap_are_independent(){
+        let mut o=Observer::default();let t=1_775_000_000_000_000_000u64;
+        o.observe(0,t,br#"{"type":"ob_l1","sy":"ETHUSD","bp":"2000","ap":"2000","bs":"5","as":"5","ts":1775000000000000}"#,t);
+        o.observe(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2003","a":"2003","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":1}}"#,t);
+        let report=o.report(t);
+        assert_eq!(report["assets"][0]["fresh"],false);
+        assert_eq!(report["assets"][1]["fresh"],true);
+        assert_eq!(report["assets"][1]["flat_candidate"],"OpenLong");
+        assert_eq!(o.report(t+MAX_AGE_NS+1)["assets"][1]["fresh"],false);
+        o.observe(1,t+1,b"",t+1);
+        assert_eq!(o.report(t+1)["assets"][1]["fresh"],false);
+    }
+}

@@ -201,6 +201,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     let initial=portfolio.snapshot(&run,"recovering",offset);
     send(&disk_tx,Item::Status(initial.to_string(),serde_json::to_string(&portfolio)?)).await?;
     let (tx,mut rx)=mpsc::channel(QUEUE);let mut tasks=spawn_sources(start.clone(),tx);
+    let mut leadlag=crate::leadlag::Observer::default();
     let mut tick=tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let signal=tokio::signal::ctrl_c();tokio::pin!(signal);
@@ -214,12 +215,15 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
             _=&mut deadline=>break Ok(()),
             t=tasks.join_next()=>break Err(format!("raw source stopped: {t:?}").into()),
             _=tick.tick()=>{
-                let snapshot=portfolio.snapshot(&run,"running",offset.saturating_add(feed::ns(&start)));
+                let now=offset.saturating_add(feed::ns(&start));
+                let mut snapshot=portfolio.snapshot(&run,"running",now);
+                snapshot["native_leadlag"]=leadlag.report(anchor.saturating_add(now));
                 if let Err(e)=send(&disk_tx,Item::Status(snapshot.to_string(),serde_json::to_string(&portfolio)?)).await{break Err(e);}
             }
             f=rx.recv()=>{
                 let Some(mut f)=f else{break Err("raw source queue closed".into());};
                 f.at=f.at.saturating_add(offset);
+                leadlag.observe(f.source,anchor.saturating_add(f.at),&f.bytes,anchor.saturating_add(offset.saturating_add(feed::ns(&start))));
                 if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){break Err(e);}
                 if let Err(e)=send(&disk_tx,Item::Frame(f)).await{break Err(e);}
             }
