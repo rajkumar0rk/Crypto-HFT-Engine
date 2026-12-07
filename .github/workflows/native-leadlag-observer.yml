@@ -1,4 +1,4 @@
-name: M8 guarded native paper shadow and migration staging
+name: M8 authoritative native paper cutover
 on:
   push:
     branches: [main]
@@ -12,7 +12,7 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-22.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -23,7 +23,7 @@ jobs:
           cargo build --locked --release --bin crypto-hft-engine --bin leadlag-bench --bin leadlag-runtime-bench
           python3 -m unittest discover -s leadlag -p test_migration_export.py
           mkdir package
-          cp target/release/crypto-hft-engine target/release/leadlag-bench target/release/leadlag-runtime-bench deploy/vps/index.html leadlag/migration_export.py leadlag/public_terms.py package/
+          cp target/release/crypto-hft-engine target/release/leadlag-bench target/release/leadlag-runtime-bench deploy/vps/index.html leadlag/migration_export.py leadlag/public_terms.py leadlag/dashboard_export.py package/
           (cd package && sha256sum * > SHA256SUMS)
           tar -czf hft.tar.gz -C package .
       - name: Guarded read-only observer deployment
@@ -43,4 +43,4 @@ jobs:
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
           scp "${opts[@]}" hft.tar.gz "$VPS_USER@$VPS_HOST:.hft-native-observer-$GITHUB_RUN_ID.tar.gz"
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/native-leadlag-observer.sh
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/m8-native-paper-cutover.sh

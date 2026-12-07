@@ -46,11 +46,50 @@ def snapshot(root,asset,port,now):
         order_state="shadow-only",exchange_orders_submitted=0,actual_exchange_fills=False,
         actual_exchange_funding=False,errors=h["errors"])
 
+def native_rows(root,now):
+    # The original SQLite archive remains immutable and authoritative for
+    # pre-cutover history. Native state owns only subsequent transitions.
+    s=json.loads((root/"public/status.json").read_text())
+    n=s["native_leadlag"]["paper_shadow"]
+    if not n["authoritative"] or n["journal_failed"] or now-s["updated_ms"]/1000>10:
+        raise ValueError("native ledger unavailable or stale")
+    out=[]
+    for p in n["assets"]:
+        asset=p["asset"];name=asset+"-LEAD-LAG-L1";qty=.005 if asset=="BTC" else .05
+        db=sqlite3.connect((root/"m8-final"/(asset.lower()+".sqlite3")).resolve().as_uri()+"?mode=ro",uri=True,timeout=.5)
+        try:
+            history=[]
+            for eid,at,payload in db.execute("SELECT id,at,payload FROM events WHERE lane=? AND kind='modeled_trade_closed' ORDER BY id DESC LIMIT 100",(name,)):
+                x=json.loads(payload)
+                history.append(dict(id="legacy-"+str(eid),asset=asset,exit_at=at,lots=5,**{k:x.get(k) for k in ("entry_at","side","entry","exit","quantity","gross_usd","entry_fee_usd","exit_fee_usd","funding_usd","net_usd","reason","exit_delay_s")}))
+            count=db.execute("SELECT count(*) FROM events WHERE lane=? AND kind='modeled_trade_closed'",(name,)).fetchone()[0]
+            if count!=p["legacy_closed"]:raise ValueError("legacy history counter mismatch")
+        finally:db.close()
+        for t in p["native_history"]:
+            history.append(dict(id="native-"+str(t["exit_at"]),asset=asset,side=1 if t["side"]=="Long" else -1,lots=5,quantity=qty,
+                entry_at=t["entry_at"]/1e9,exit_at=t["exit_at"]/1e9,entry=t["entry"]/1e6,exit=t["exit"]/1e6,
+                gross_usd=t["gross_micro"]/1e6,entry_fee_usd=None,exit_fee_usd=None,fees_usd=t["fees_micro"]/1e6,
+                funding_usd=None if t["funding_micro"] is None else t["funding_micro"]/1e6,net_usd=None if t["net_micro"] is None else t["net_micro"]/1e6,
+                reason="risk_exit" if t["risk_exit"] else "spread_exit",exit_delay_s=None))
+        history.sort(key=lambda x:x["exit_at"],reverse=True);history=history[:100]
+        if len(history)!=min(p["closed"],100):raise ValueError("combined history count mismatch")
+        pos=p["position"]
+        if pos:pos=dict(side=1 if pos["side"]=="Long" else -1,entry=pos["entry"]/1e6,margin=pos["margin"]/1e6)
+        out.append(dict(asset=asset,strategy=name,capital=100,lots=5,leverage=10,paper_state="halted" if p["halted"] else "ready" if all(p[k] for k in ("mark_fresh","funding_fresh","terms_fresh")) else "waiting-for-market-evidence",
+            entries=p["entries"],closed=p["closed"],wins=p["wins"],closed_net_usd=p["known_net_micro"]/1e6,unknown_net_trades=p["unknown_trades"],history=history,
+            cash=None if p["cash_micro"] is None else p["cash_micro"]/1e6,position=pos,missing_funding=p["missing_funding"],
+            order_state="disabled",actual_exchange_fills=False,actual_exchange_funding=False,exchange_orders_submitted=0,source="native_rust"))
+    return out
+
 def export(root):
     now=time.time();rows=[]
-    for asset,port in (("btc",18774),("eth",18775)):
-        try:rows.append(snapshot(root,asset,port,now))
-        except Exception as exc:rows.append(dict(asset=asset.upper(),paper_state="unavailable",order_state="disabled",error=type(exc).__name__))
+    if (root/"data/native-paper/active").is_file():
+        try:rows=native_rows(root,now)
+        except Exception as exc:rows=[dict(asset=a,paper_state="unavailable",order_state="disabled",error=type(exc).__name__) for a in ("BTC","ETH")]
+    else:
+        for asset,port in (("btc",18774),("eth",18775)):
+            try:rows.append(snapshot(root,asset,port,now))
+            except Exception as exc:rows.append(dict(asset=asset.upper(),paper_state="unavailable",order_state="disabled",error=type(exc).__name__))
     data=dict(updated_ms=int(now*1000),strategies=rows,execution="paper and shadow only",actual_order_submission_enabled=False)
     target=root/"public"/"leadlag.json";tmp=target.with_suffix(".tmp")
     with tmp.open("w") as f:json.dump(data,f,allow_nan=False);f.flush();os.fsync(f.fileno())
