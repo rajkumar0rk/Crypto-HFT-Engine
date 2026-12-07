@@ -128,20 +128,23 @@ pub(crate) async fn reconcile(t:&Testnet,account:u64,product:Product,i:&Intent,s
     if i.product_id!=product.id||i.id.is_empty()||i.id.len()>32||!i.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return Err("invalid reconciliation identity".into())}
     let now=crate::journal::utc_ns()?;
     if start_us==0||start_us>=now/1000||now/1000-start_us>86_400_000_000{return Err("invalid bounded fill time window".into())}
-    if !t.isolated_profile(account).await?{return Err("account profile margin mode not verified".into())}
-    let l=t.request(Method::GET,&format!("/v2/products/{}/orders/leverage",product.id),"","").await?;
+    let path=format!("/v2/products/{}/orders/leverage",product.id);
+    let (isolated,l,v)=tokio::try_join!(t.isolated_profile(account),t.request(Method::GET,&path,"",""),t.reconcile(&i.id))?;
+    if !isolated{return Err("account profile margin mode not verified".into())}
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
-    let v=t.reconcile(&i.id).await?;let(e,oid)=order(&v,i,account,product.asset)?;
+    let(e,oid)=order(&v,i,account,product.asset)?;
     let f=all(t,"/v2/fills",&format!("?product_ids={}&start_time={}&end_time={}&page_size=100",product.id,start_us,now/1000)).await?;
     let receipts=fills(&f,i,&e,oid,product.asset)?;
     let q=format!("?product_id={}",product.id);
     let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await?)?;
     let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
     if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
-    let margined=t.request(Method::GET,"/v2/positions/margined",&format!("?product_ids={}",product.id),"").await?;
-    let orders=t.request(Method::GET,"/v2/orders",&format!("?product_ids={}&state=open,pending&page_size=100",product.id),"").await?;
+    let margin_query=format!("?product_ids={}",product.id);
+    let order_query=format!("?product_ids={}&state=open,pending&page_size=100",product.id);
+    let (margined,orders,w)=tokio::try_join!(t.request(Method::GET,"/v2/positions/margined",&margin_query,""),
+        t.request(Method::GET,"/v2/orders",&order_query,""),t.request(Method::GET,"/v2/wallet/balances","",""))?;
     let protected=protection(&margined,&orders,product,account,actual)?;
-    let available=wallet(&t.request(Method::GET,"/v2/wallet/balances","","").await?,account)?;
+    let available=wallet(&w,account)?;
     let checked=position(&t.request(Method::GET,"/v2/positions",&q,"").await?)?;
     if checked!=actual{return Err("position changed during reconciliation".into())}
     Ok(Evidence{order:e,exchange_order_id:oid,fills:receipts,actual_lots:actual,protection_verified:protected,isolated_verified:true,available_e8:available,observed_ns:crate::journal::utc_ns()?})

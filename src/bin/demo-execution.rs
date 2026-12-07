@@ -1,6 +1,6 @@
 //! Dedicated, explicitly armed Delta India Demo owner. No production writes.
 use crypto_hft_engine::{demo_owner::{Owner,Market,Cycle},demo_handoff::{read_collector,signal},
-    demo_order::DemoQuote,demo_market::DEMO_PUBLIC,leadlag::{Asset,MAX_AGE_NS},journal,status,execution::TESTNET};
+    demo_order::DemoQuote,demo_market::DEMO_PUBLIC,leadlag::{Asset,Action,MAX_AGE_NS},journal,status,execution::TESTNET};
 use serde_json::{json,Value};
 use std::{path::Path,time::Duration};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
@@ -49,6 +49,7 @@ async fn run(root:&Path)->R<()>{
     let out=root.join("data/demo-execution-status.json");
     status::atomic_write(&out,&json!({"mode":"demo_execution","state":"connecting","orders_enabled":false,"updated_ns":journal::utc_ns()?}).to_string())?;
     let mut owner=Owner::connect(&root.join("data/demo-execution-journal")).await?;
+    let mut private=crypto_hft_engine::demo_private::start(owner.state().account_identity());
     let mut backoff=5;
     loop{
         let id=format!("hft-{:016x}",journal::utc_ns()?);
@@ -66,13 +67,35 @@ async fn run(root:&Path)->R<()>{
             Ok(Cycle::NoIntent)=>("ready_no_intent",true,false),
             Err(_)=>("cycle_error",false,false),
         };
+        let ws=*private.borrow_and_update();
         let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
-        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
-        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms}",diagnostic.unwrap_or("none"));
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_authenticated":ws.authenticated,"private_ws_ready":ws.ready(),"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications);
         if halted{return Ok(())}
         if diagnostic==Some("account_snapshot_expired"){backoff=5}
         else if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
-        tokio::time::sleep(Duration::from_secs(backoff)).await;
+        // Avoid hammering private REST on every quote. Pending intents and
+        // open positions get priority, while a flat lane waits for a candidate
+        // or a bounded safety refresh. WebSocket messages only wake checks.
+        if state=="cycle_error"{
+            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            continue
+        }
+        let pending=owner.state().runtime().demo.iter().any(|l|l.pending.is_some());
+        let owned=owner.state().runtime().demo.iter().any(|l|l.owned!=0);
+        let min_delay=if pending{500}else{1000};
+        tokio::time::sleep(Duration::from_millis(min_delay)).await;
+        if pending||owned{continue}
+        let deadline=std::time::Instant::now()+Duration::from_secs(4);
+        loop{
+            if std::time::Instant::now()>=deadline{break}
+            let candidate=markets(root).iter().flatten().any(|m|m.signal.evaluate().for_position(None)!=Action::Hold);
+            if candidate{break}
+            tokio::select!{
+                changed=private.changed()=>{if changed.is_ok(){break}else{tokio::time::sleep(Duration::from_millis(250)).await;}},
+                _=tokio::time::sleep(Duration::from_millis(250))=>{}
+            }
+        }
     }
 }
 #[tokio::main(flavor="current_thread")]

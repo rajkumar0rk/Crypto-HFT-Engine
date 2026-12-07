@@ -2,7 +2,7 @@ name: M9 Demo execution service install (local arm only)
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/demo-execution.yml', 'deploy/vps/demo-execution.sh', 'src/execution.rs', 'src/demo_owner.rs', 'src/demo_recovery.rs', 'src/bin/demo-execution.rs']
+    paths: ['.github/workflows/demo-execution.yml', 'deploy/vps/demo-execution.sh', 'src/demo_private.rs', 'src/demo_reconcile.rs', 'src/lib.rs', 'src/execution.rs', 'src/demo_owner.rs', 'src/demo_recovery.rs', 'src/bin/demo-execution.rs']
   workflow_dispatch:
 permissions:
   contents: read
