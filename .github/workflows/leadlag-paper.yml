@@ -1,0 +1,43 @@
+name: Deploy BTC and ETH Lead-Lag B paper service
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/leadlag-paper.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test original strategy rules and package dependencies
+        run: |
+          python -m pip install --target leadlag/deps 'aiohttp>=3.11,<4' 'requests>=2.32,<3'
+          PYTHONPATH=leadlag/deps python -m unittest discover -s leadlag -p 'test_*.py'
+          PYTHONPATH=leadlag/deps:leadlag/upstream python -c 'import lead_lag_service,eth_lead_lag_service'
+          tar -czf leadlag.tar.gz -C leadlag .
+      - name: Deploy isolated paper service only
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          scp "${opts[@]}" leadlag.tar.gz "$VPS_USER@$VPS_HOST:.hft-leadlag-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/leadlag-paper.sh
