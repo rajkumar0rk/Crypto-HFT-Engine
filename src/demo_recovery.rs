@@ -9,7 +9,6 @@ use serde_json::{json,Value};
 use std::path::Path;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 fn index(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
-fn number(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
 fn result(v:&Value)->R<&Value>{
     if v.get("success").and_then(Value::as_bool)!=Some(true){return Err("unsuccessful Demo read".into())}
     v.get("result").ok_or_else(||"missing Demo result".into())

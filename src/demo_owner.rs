@@ -1,7 +1,7 @@
 //! M9 bounded single-owner lifecycle. Production signal pairs and separate
 //! Demo executable BBO/mark are inputs. Network calls never run on the shared
 //! collector's hot path. No service or CLI activates this writer.
-use crate::{Quote,leadlag::{Asset,Signal,MAX_AGE_NS},leadlag_store::DurableRuntime,
+use crate::{leadlag::{Asset,Signal,MAX_AGE_NS},leadlag_store::DurableRuntime,
     leadlag_runtime::DemoEvidence,demo_order::DemoQuote,demo_recovery::Reader,
     demo_writer::{DemoWriter,Submission},leadlag_execution::Outcome};
 use std::path::Path;
@@ -28,7 +28,7 @@ trait Backend{
     fn product(&self,a:Asset)->crate::demo_order::Product;
     async fn available(&self)->R<i64>;
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>;
-    async fn pending(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>;
+    async fn pending(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>;
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>;
 }
 struct Exchange{reader:Reader,writer:DemoWriter}
@@ -36,7 +36,7 @@ impl Backend for Exchange{
     fn product(&self,a:Asset)->crate::demo_order::Product{self.reader.product_for(a)}
     async fn available(&self)->R<i64>{self.reader.available_micro().await}
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{self.reader.snapshot(a).await}
-    async fn pending(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence(a,i,start).await}
+    async fn pending(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence(a,i,start).await}
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>{state.submit_persisted(a,p,&mut self.writer).await}
 }
 pub struct Owner{state:DurableRuntime,backend:Exchange}
@@ -104,7 +104,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:[
 }
 #[cfg(test)]mod tests{
     use super::*;
-    use crate::demo_order::Product;
+    use crate::{Quote,demo_order::Product};
     fn q(b:i64,a:i64,t:u64)->Quote{Quote{bid:b,ask:a,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t}}
     fn market(a:Asset,t:u64)->Market{
         let p=if a==Asset::Btc{50_000_000_000}else{2_000_000_000};
@@ -116,7 +116,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:[
         fn product(&self,a:Asset)->Product{Product{asset:a,id:if a==Asset::Btc{12}else{13},tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590}}
         async fn available(&self)->R<i64>{Ok(100_000_000)}
         async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{let owned=self.owned[idx(a)];Ok((owned,owned!=0,true,self.now))}
-        async fn pending(&self,_:Asset,_:&crate::leadlag_execution::Intent,_:u64)->R<crate::demo_reconcile::Evidence>{
+        async fn pending(&mut self,_:Asset,_:&crate::leadlag_execution::Intent,_:u64)->R<crate::demo_reconcile::Evidence>{
             self.terminal.take().ok_or_else(||"mock terminal unavailable".into())
         }
         async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>{
