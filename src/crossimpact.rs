@@ -20,25 +20,59 @@ const SLIP:f64=0.00005; // per side
 const BUFFER_BPS:f64=1.0;
 const VERSION:u32=1;
 const NAME:&str="cross-impact-ols-1s";
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+pub enum Kind{#[default] CrossImpact,OrderFlow,TradeFlow}
+impl Kind{
+    pub const ALL:[Self;3]=[Self::CrossImpact,Self::OrderFlow,Self::TradeFlow];
+    pub fn parse(s:&str)->Option<Self>{match s{"cross-impact"=>Some(Self::CrossImpact),"order-flow"=>Some(Self::OrderFlow),"trade-flow"=>Some(Self::TradeFlow),_=>None}}
+    pub fn name(self)->&'static str{match self{Self::CrossImpact=>NAME,Self::OrderFlow=>"aggregated-ofi-15s",Self::TradeFlow=>"signed-trade-flow-60s"}}
+    pub fn slug(self)->&'static str{match self{Self::CrossImpact=>"cross-impact",Self::OrderFlow=>"order-flow",Self::TradeFlow=>"trade-flow"}}
+    fn hold(self)->u64{match self{Self::CrossImpact=>HOLD,Self::OrderFlow=>15*SEC,Self::TradeFlow=>60*SEC}}
+    fn window(self)->u64{match self{Self::CrossImpact=>LOOKBACK,Self::OrderFlow=>5*SEC,Self::TradeFlow=>60*SEC}}
+    fn sample(self)->u64{match self{Self::CrossImpact=>SAMPLE,Self::OrderFlow=>SEC,Self::TradeFlow=>5*SEC}}
+    fn bucket(self)->u64{match self{Self::CrossImpact=>50*MS,Self::OrderFlow=>100*MS,Self::TradeFlow=>250*MS}}
+    fn source(self)->&'static str{match self{Self::CrossImpact=>"https://doi.org/10.1080/1350486X.2022.2080083",Self::OrderFlow=>"https://academic.oup.com/jfec/article-abstract/12/1/47/816163",Self::TradeFlow=>"https://link.springer.com/article/10.1007/s42521-023-00095-9"}}
+}
+fn default_hold()->u64{HOLD}
 #[derive(Clone,Default,Serialize,Deserialize)]
 struct Features{
     history:[VecDeque<Quote>;3],
     last_sample:Option<u64>,
+    #[serde(default)] kind:Kind,
+    #[serde(default)] ofi:VecDeque<(u64,f64,f64,u64)>,
+    #[serde(default)] trades:VecDeque<(u64,f64,f64)>,
 }
 impl Features{
-    fn clear(&mut self){for h in &mut self.history{h.clear();}self.last_sample=None;}
+    fn clear(&mut self){for h in &mut self.history{h.clear();}self.ofi.clear();self.trades.clear();self.last_sample=None;}
+    fn trade(&mut self,at:u64,t:&crate::maker::Trade){
+        if self.kind!=Kind::TradeFlow||t.size<=0{return;}
+        let bucket=at/SEC*SEC;let volume=t.size as f64;let signed=if t.aggressor==crate::Side::Long{volume}else{-volume};
+        if let Some(b)=self.trades.back_mut().filter(|b|b.0==bucket){b.1+=signed;b.2+=volume;}else{self.trades.push_back((bucket,signed,volume));}
+        while self.trades.front().is_some_and(|b|at.saturating_sub(b.0)>62*SEC){self.trades.pop_front();}
+    }
     fn update(&mut self,v:Venue,q:Quote)->bool{
+        let kind=self.kind;
         let h=&mut self.history[v as usize];
         if h.back().is_some_and(|p|q.received_ns<p.received_ns||q.exchange_ns<p.exchange_ns||(p.sequence!=0&&q.sequence!=0&&q.sequence<p.sequence)){self.clear();return false;}
-        // Keep a bounded causal series. Preserve a representative last observation in each 50ms bucket.
-        if h.back().is_some_and(|p|p.received_ns/(50*MS)==q.received_ns/(50*MS)){h.pop_back();}
+        // Cont-Kukanov-Stoikov event OFI, aggregated over five seconds, normalized by depth.
+        if kind==Kind::OrderFlow&&v==Venue::Delta{
+            if let Some(p)=h.back(){
+                let e=if q.bid>p.bid{q.bid_size as f64}else if q.bid==p.bid{(q.bid_size-p.bid_size) as f64}else{-(p.bid_size as f64)};
+                let a=if q.ask<p.ask{q.ask_size as f64}else if q.ask==p.ask{(q.ask_size-p.ask_size) as f64}else{-(p.ask_size as f64)};
+                let depth=(q.bid_size as f64+q.ask_size as f64)/2.0;
+                let bucket=q.received_ns/(100*MS)*(100*MS);
+                if let Some(b)=self.ofi.back_mut().filter(|b|b.0==bucket){b.1+=e-a;b.2+=depth;b.3+=1;}else{self.ofi.push_back((bucket,e-a,depth,1));}
+            }
+            while self.ofi.front().is_some_and(|b|q.received_ns.saturating_sub(b.0)>6*SEC){self.ofi.pop_front();}
+        }
+        if h.back().is_some_and(|p|p.received_ns/kind.bucket()==q.received_ns/kind.bucket()){h.pop_back();}
         h.push_back(q);
-        while h.front().is_some_and(|p|q.received_ns.saturating_sub(p.received_ns)>2*SEC){h.pop_front();}
+        while h.front().is_some_and(|p|q.received_ns.saturating_sub(p.received_ns)>kind.window()+2*SEC){h.pop_front();}
         true
     }
     fn sample(&mut self,at:u64)->Option<[f64;N]>{
-        if self.last_sample.is_some_and(|p|at.saturating_sub(p)<SAMPLE){return None;}
-        let mut x=[1.0;N];let target=at.checked_sub(LOOKBACK)?;
+        if self.last_sample.is_some_and(|p|at.saturating_sub(p)<self.kind.sample()){return None;}
+        let mut x=[1.0;N];let target=at.checked_sub(self.kind.window())?;
         for (i,h) in self.history.iter().enumerate(){
             let q=h.back()?;
             if at.checked_sub(q.received_ns)?>300*MS{return None;}
@@ -47,21 +81,36 @@ impl Features{
             x[1+i]=(q.mid() as f64/prev.mid() as f64-1.0)*10000.0;
             x[4+i]=10.0*(q.bid_size as f64-q.ask_size as f64)/(q.bid_size as f64+q.ask_size as f64);
         }
+        match self.kind{
+            Kind::CrossImpact=>{},
+            Kind::OrderFlow=>{
+                let (flow,depth,n)=self.ofi.iter().filter(|b|b.0>=target).fold((0.0,0.0,0u64),|(e,d,n),b|(e+b.1,d+b.2,n+b.3));
+                if depth<=0.0||n==0{return None;}
+                x=[1.0,(flow*n as f64/depth).clamp(-100.0,100.0),x[1],x[4],(x[2]+x[3])/2.0,x[5],x[6]];
+            },
+            Kind::TradeFlow=>{
+                let (s,v)=self.trades.iter().filter(|b|b.0>=target).fold((0.0,0.0),|(s,v),b|(s+b.1,v+b.2));
+                let (s5,v5)=self.trades.iter().filter(|b|b.0>=at.saturating_sub(5*SEC)).fold((0.0,0.0),|(s,v),b|(s+b.1,v+b.2));
+                if v<=0.0||v5<=0.0{return None;}
+                x=[1.0,10.0*s/v,10.0*s5/v5,x[1],(x[2]+x[3])/2.0,x[4],(x[5]+x[6])/2.0];
+            }
+        }
         self.last_sample=Some(at);
         x.iter().all(|v|v.is_finite()).then_some(x)
     }
 }
 #[derive(Clone,Serialize,Deserialize)]
-struct Trial{start:u64,x:[f64;N],signal:Quote,entry:Option<Quote>}
+struct Trial{start:u64,x:[f64;N],signal:Quote,entry:Option<Quote>,#[serde(default="default_hold")] hold_ns:u64}
 #[derive(Clone,Serialize,Deserialize)]
 struct Row{trial:Trial,end:u64,exit:Option<Quote>,reason:String}
 impl Trial{
-    fn new(at:u64,x:[f64;N],q:Quote)->Self{Self{start:at,x,signal:q,entry:None}}
+    fn new(at:u64,x:[f64;N],q:Quote)->Self{Self{start:at,x,signal:q,entry:None,hold_ns:HOLD}}
+    fn for_kind(at:u64,x:[f64;N],q:Quote,kind:Kind)->Self{Self{hold_ns:kind.hold(),..Self::new(at,x,q)}}
     fn finish(&self,at:u64,exit:Option<Quote>,reason:&str)->Row{Row{trial:self.clone(),end:at,exit,reason:reason.to_owned()}}
     fn advance(&mut self,q:Quote)->Option<Row>{
         let at=q.received_ns;
         if let Some(e)=self.entry{
-            let ready=e.received_ns.saturating_add(HOLD+LATENCY);
+            let ready=e.received_ns.saturating_add(self.hold_ns+LATENCY);
             if at<ready{return None;}
             if at>ready.saturating_add(TIMEOUT){return Some(self.finish(at,None,"exit_timeout"));}
             // One contract must fit on either side, making the same sample valid for either direction.
@@ -70,7 +119,7 @@ impl Trial{
             return Some(self.finish(at,Some(q),"closed"));
         }
         if at>self.start.saturating_add(TIMEOUT){return Some(self.finish(at,None,"entry_timeout"));}
-        if at>=self.start.saturating_add(LATENCY)&&q.bid_size>=SIZE_SCALE&&q.ask_size>=SIZE_SCALE{self.entry=Some(q);}
+        if at>=self.start.saturating_add(LATENCY)&&q.bid_size>=SIZE_SCALE&&q.ask_size>=SIZE_SCALE&&(q.ask as f64*1.0007)*1e-9<=100.0{self.entry=Some(q);}
         None
     }
 }
@@ -96,6 +145,7 @@ fn side(b:&[f64;N],t:&Trial,promo:bool)->i8{
 struct Metrics{
     signals:u64,trades:u64,wins:u64,rejected:u64,unresolved:u64,net:f64,fees:f64,gross:f64,stress:f64,peak:f64,max_dd:f64,busy_until:u64,
     days:BTreeMap<u64,Day>,
+    #[serde(default)] capital_rejects:u64,
 }
 #[derive(Clone,Default,Serialize,Deserialize)]
 struct Day{samples:u64,first:u64,last:u64,trades:u64,net:f64,stress:f64}
@@ -109,6 +159,7 @@ impl Metrics{
         self.signals+=1;self.busy_until=r.end;
         if let Some((net,fee,gross))=r.pnl(side,promo,SLIP){
             let stress=r.pnl(side,promo,SLIP*2.0).unwrap().0;
+            if r.trial.entry.unwrap().ask as f64*1.0007*1e-9>100.0+self.net{self.capital_rejects+=1;return;}
             self.trades+=1;self.wins+=u64::from(net>0.0);self.net+=net;self.fees+=fee;self.gross+=gross;self.stress+=stress;
             self.peak=self.peak.max(self.net);self.max_dd=self.max_dd.max(self.peak-self.net);
             let d=self.days.entry(r.trial.start/DAY).or_default();d.trades+=1;d.net+=net;d.stress+=stress;
@@ -118,20 +169,22 @@ impl Metrics{
     fn passes(&self)->bool{self.trades>=100&&self.unresolved==0&&self.net>0.0&&self.stress>0.0&&self.max_dd<10.0&&self.valid_days()>=3&&self.days.values().filter(|d|d.trades>0).all(|d|d.net>0.0&&d.stress>0.0)}
 }
 #[derive(Clone,Serialize,Deserialize)]
-pub struct Model{version:u32,coefficients:[f64;N],first:u64,split:u64,last:u64,train_samples:u64,train_days:u64,normal:Metrics,approved:bool}
+pub struct Model{version:u32,coefficients:[f64;N],first:u64,split:u64,last:u64,train_samples:u64,train_days:u64,normal:Metrics,approved:bool,#[serde(default)] kind:Kind,#[serde(default)] test_labels:u64,#[serde(default)] paper_eligible:bool}
 impl Model{
-    fn valid(&self)->bool{self.version==VERSION&&self.approved&&self.coefficients.iter().all(|x|x.is_finite())&&self.first<self.split&&self.split<self.last&&self.last-self.first>=7*DAY&&self.train_samples>=10000&&self.train_days>=3&&self.normal.passes()}
+    fn valid(&self)->bool{self.version==VERSION&&self.paper_eligible&&self.coefficients.iter().all(|x|x.is_finite())&&self.first<self.split&&self.split<self.last&&self.train_samples>=200&&self.test_labels>=100&&self.normal.unresolved==0&&self.normal.net>=0.0&&self.normal.stress>=0.0&&self.normal.max_dd<10.0}
 }
 pub fn load_model(path:&Path)->R<Model>{
     let m:Model=serde_json::from_reader(File::open(path)?)?;
-    if !m.valid(){return Err("cross-impact model has not passed frozen validation gate".into());}
+    if !m.valid(){return Err("model has not passed initial paper eligibility gate".into());}
     Ok(m)
 }
 #[derive(Default,Serialize,Deserialize)]
-pub struct Live{features:Features,model:Option<Model>,trial:Option<(Trial,i8)>,metrics:Metrics,halted:bool}
+pub struct Live{features:Features,model:Option<Model>,trial:Option<(Trial,i8)>,metrics:Metrics,halted:bool,#[serde(default)] kind:Kind,#[serde(default)] evaluations:u64,#[serde(default)] max_abs_forecast_bps:f64}
 impl Live{
+    pub fn new(kind:Kind)->Self{Self{kind,features:Features{kind,..Features::default()},..Self::default()}}
+    pub fn kind(&self)->Kind{self.kind}
     pub fn install(&mut self,m:Model)->R<()>{
-        if !m.valid(){return Err("invalid model".into());}
+        if !m.valid()||m.kind!=self.kind{return Err("invalid model or family".into());}
         if let Some(old)=&self.model{if old.last!=m.last{return Err("model replacement requires explicit migration".into());}return Ok(());}
         self.model=Some(m);Ok(())
     }
@@ -144,6 +197,7 @@ impl Live{
             if let Some((t,s))=self.trial.take(){let r=t.finish(utc,None,"feed_gap");self.metrics.record(&r,s,false);if t.entry.is_some(){self.halted=true;}}
             return Ok(());
         }
+        if let Decoded::DeltaTrade(t)=d{self.features.trade(utc,t);return Ok(());}
         let Decoded::Quote(v,q)=d else{return Ok(());};
         let q=Quote{received_ns:utc,..*q};
         if !self.features.update(*v,q){
@@ -160,12 +214,13 @@ impl Live{
         let Some(x)=self.features.sample(utc)else{return Ok(());};
         let m=self.model.as_ref().unwrap();
         if self.halted||self.trial.is_some()||utc<=self.metrics.busy_until||utc<=m.last{return Ok(());}
-        let t=Trial::new(utc,x,q);let s=side(&m.coefficients,&t,false);
-        if s!=0{self.trial=Some((t,s));}
+        self.evaluations+=1;self.max_abs_forecast_bps=self.max_abs_forecast_bps.max(predict(&m.coefficients,&x).abs());
+        let t=Trial::for_kind(utc,x,q,self.kind);let s=side(&m.coefficients,&t,false);
+        if s!=0&&q.ask as f64*1.0007*1e-9<=100.0+self.metrics.net{self.trial=Some((t,s));}
         Ok(())
     }
     pub fn report(&self)->Value{
-        json!({"strategy":NAME,"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.model.is_some(){"paper-enabled"}else{"awaiting-validation"},"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.is_some()})
+        json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.model.is_some(){"experimental-paper"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.is_some()})
     }
 }
 struct Samples{features:Features,pending:VecDeque<Trial>,out:BufWriter<File>,first:u64,last:u64,rows:u64}
@@ -181,6 +236,7 @@ impl Samples{
     }
     fn apply(&mut self,at:u64,d:Decoded)->R<()>{
         if matches!(d,Decoded::Gap(_)){return self.gap(at);}
+        if let Decoded::DeltaTrade(t)=d{self.features.trade(at,&t);return Ok(());}
         let Decoded::Quote(v,q)=d else{return Ok(());};let q=Quote{received_ns:at,..q};
         if !self.features.update(v,q){return self.gap(at);}
         if v!=Venue::Delta{return Ok(());}
@@ -190,7 +246,7 @@ impl Samples{
         // trial only on missed entries; preserve chronological order during the read stage.
         for (i,_) in done.iter().rev(){self.pending.remove(*i);}
         for (_,r) in done{self.emit(r)?;}
-        if let Some(x)=self.features.sample(at){self.pending.push_back(Trial::new(at,x,q));}
+        if let Some(x)=self.features.sample(at){self.pending.push_back(Trial::for_kind(at,x,q,self.features.kind));}
         Ok(())
     }
 }
@@ -213,9 +269,11 @@ fn relevant(source:u8,bytes:&[u8])->bool{
     let pattern:&[u8]=match source{0=>b"\"ob_l1\"",1=>b"bookTicker",3=>b"orderbook.1.BTCUSDT",_=>return false};
     bytes.windows(pattern.len()).any(|x|x==pattern)
 }
-fn extract(data:&Path,tmp:&Path)->R<(u64,u64,u64,usize,u64)>{
-    let files=segments(data)?;if files.is_empty(){return Err("no verified completed live journals".into());}
-    let mut s=Samples{features:Features::default(),pending:VecDeque::new(),out:BufWriter::new(File::create(tmp)?),first:0,last:0,rows:0};
+fn extract(data:&Path,tmp:&Path,kind:Kind)->R<(u64,u64,u64,usize,u64)>{
+    let mut files=segments(data)?;
+    // Bound initial research to the latest 30 completed segments (~1h); do not claim all-history coverage.
+    if files.len()>30{files.drain(..files.len()-30);}if files.is_empty(){return Err("no verified completed live journals".into());}
+    let mut s=Samples{features:Features{kind,..Features::default()},pending:VecDeque::new(),out:BufWriter::new(File::create(tmp)?),first:0,last:0,rows:0};
     let mut prior:Option<(String,u64)>=None;let mut last=0;let mut frames=0;
     for (run,i,p) in &files{
         if prior.as_ref().is_some_and(|(r,j)|r!=run||j+1!=*i){s.gap(last)?;}
@@ -233,7 +291,7 @@ fn extract(data:&Path,tmp:&Path)->R<(u64,u64,u64,usize,u64)>{
             let len=u32::from_le_bytes(h[9..].try_into()?)as usize;
             if source>3||len>512*1024||at<last{return Err("invalid or unordered raw journal".into());}
             bytes.resize(len,0);r.read_exact(&mut bytes)?;last=at;frames+=1;
-            if relevant(source,&bytes){s.apply(at,rawpaper::decode(source,at,&bytes)?)?;}
+            if relevant(source,&bytes)||(kind==Kind::TradeFlow&&source==0&&bytes.windows(8).any(|b|b==b"\"trades\"")){s.apply(at,rawpaper::decode(source,at,&bytes)?)?;}
         }
         drop(r);if !child.wait()?.success(){return Err("gzip invalid".into());}
     }
@@ -260,14 +318,14 @@ fn rows(path:&Path,mut f:impl FnMut(Row)->R<()>)->R<()>{
     for l in BufReader::new(File::open(path)?).lines(){
         let r:Row=serde_json::from_str(&l?)?;watermark=watermark.max(r.end);pending.push(r);
         pending.sort_by_key(|r|r.trial.start);
-        while pending.first().is_some_and(|r|r.trial.start.saturating_add(4*SEC)<watermark){f(pending.remove(0))?;}
+        while pending.first().is_some_and(|r|r.trial.start.saturating_add(65*SEC)<watermark){f(pending.remove(0))?;}
     }
     pending.sort_by_key(|r|r.trial.start);for r in pending{f(r)?;}Ok(())
 }
-pub fn research(data:&Path,output:&Path)->R<()>{
+pub fn research(data:&Path,output:&Path,kind:Kind)->R<()>{
     let tmp=output.with_extension(format!("samples-{}.tmp",std::process::id()));
     let result=(||->R<()>{
-        let (first,last,n,files,frames)=extract(data,&tmp)?;
+        let (first,last,n,files,frames)=extract(data,&tmp,kind)?;
         if last<=first{return Err("insufficient time span".into());}
         let split=first+(last-first)*3/5;
         let mut a=[[0.0;N];N];let mut b=[0.0;N];let mut train=0;
@@ -289,10 +347,11 @@ pub fn research(data:&Path,output:&Path)->R<()>{
             Ok(())
         })?;
         let train_days=training_days.values().filter(|(a,b)|b-a>=6*3600*SEC).count()as u64;
-        let mut m=Model{version:VERSION,coefficients:coeff,first,split,last,train_samples:train,train_days,normal,approved:false};
+        let mut m=Model{version:VERSION,coefficients:coeff,first,split,last,train_samples:train,train_days,normal,approved:false,kind,test_labels:valid,paper_eligible:false};
         m.approved=last-first>=7*DAY&&train>=10000&&train_days>=3&&m.normal.passes();
+        m.paper_eligible=train>=200&&valid>=100&&m.normal.unresolved==0&&m.normal.net>=0.0&&m.normal.stress>=0.0&&m.normal.max_dd<10.0;
         let denom=if valid>0{sy2-sy*sy/valid as f64}else{0.0};
-        let report=json!({"strategy":NAME,"research_source":"https://doi.org/10.1080/1350486X.2022.2080083","method":"chronological 60/40 train/holdout; one frozen model, no parameter search","coverage_seconds":(last-first)/SEC,"segments":files,"raw_frames":frames,"samples":n,"test_labels":valid,"test_r2":if denom>0.0{Some(1.0-sse/denom)}else{None},"model":m,"scalper_offer_sensitivity":promo,"activation":"manual validated model only","minimum_gate":{"span_days":7,"training_days_with_6h":3,"holdout_profitable_days_with_6h":3,"closed_trades":100,"positive_normal_fee_and_double_slippage":true,"unresolved_trades":0},"limitations":["L1 feature adaptation, not full L2 paper replication","public data only; simulated fills","funding-boundary exposures flagged incomplete","Scalper Offer is conditional and not required for approval"]});
+        let report=json!({"strategy":kind.name(),"research_source":kind.source(),"hold_seconds":kind.hold()/SEC,"lookback_ms":kind.window()/MS,"method":"chronological 60/40 train/holdout; one frozen model, no parameter search","coverage_seconds":(last-first)/SEC,"segments":files,"raw_frames":frames,"samples":n,"test_labels":valid,"test_r2":if denom>0.0{Some(1.0-sse/denom)}else{None},"model":m,"scalper_offer_sensitivity":promo,"activation":"initial paper eligibility, not profitability approval","paper_gate":{"min_training_labels":200,"min_holdout_labels":100,"no_unresolved":true,"nonnegative_normal_and_double_slippage":true,"zero_trades_allowed_for_exploration":true},"reliability_gate":{"span_days":7,"training_days_with_6h":3,"holdout_profitable_days_with_6h":3,"closed_trades":100,"positive_normal_fee_and_double_slippage":true,"unresolved_trades":0},"limitations":["L1 feature adaptation, not full L2 paper replication","public data only; simulated fills","funding-boundary exposures flagged incomplete","Scalper Offer is conditional and not required for approval"]});
         status::durable_write(output,serde_json::to_string_pretty(&report)?.as_bytes())?;
         println!("CROSSIMPACT_RESEARCH {}",serde_json::to_string(&report)?);
         Ok(())
@@ -316,6 +375,10 @@ pub fn research(data:&Path,output:&Path)->R<()>{
         let r=t.advance(q(2*SEC+200*MS,50_100_000_000)).unwrap();
         assert!(r.pnl(1,false,SLIP).unwrap().0>0.0);assert!(r.pnl(-1,false,SLIP).unwrap().0<0.0);
     }
-    #[test]fn no_approval_without_real_holdout(){let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:100000,train_days:4,normal:Metrics::default(),approved:true};assert!(!m.valid());}
+    #[test]fn no_approval_without_real_holdout(){let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:100000,train_days:4,normal:Metrics::default(),approved:true,kind:Kind::CrossImpact,test_labels:0,paper_eligible:false};assert!(!m.valid());}
+    #[test]fn initial_gate_does_not_require_seven_days(){
+        let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:200,train_days:0,normal:Metrics::default(),approved:false,kind:Kind::CrossImpact,test_labels:100,paper_eligible:true};
+        assert!(m.valid());assert!(!m.approved);
+    }
     #[test]fn price_forecast_must_cover_cost(){let t=Trial::new(SEC,[1.0;N],q(SEC,50_000_000_000));let mut b=[0.0;N];b[0]=5.0;assert_eq!(side(&b,&t,false),0);b[0]=20.0;assert_eq!(side(&b,&t,false),1);}
 }

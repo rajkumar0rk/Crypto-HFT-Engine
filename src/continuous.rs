@@ -190,7 +190,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     if portfolio.event_count()>0{portfolio.recover_gap(offset)?;}
     portfolio.enable_funding(offset);
     if std::env::var("HFT_RETIRE_EXPERIMENTS").as_deref()==Ok("1"){portfolio.retire_experiments(offset);}
-    portfolio.load_candidate(&data.join("crossimpact-approved.json"))?;
+    portfolio.load_candidate(data)?;
     let run=format!("live-{boot}");
     let root=data.join("live").join(&run);fs::create_dir_all(&root)?;File::open(root.parent().unwrap())?.sync_all()?;File::open(data)?.sync_all()?;
     eprintln!("Portfolio startup: recovered_events={recovered} cumulative_events={} anchor={anchor}",portfolio.event_count());
