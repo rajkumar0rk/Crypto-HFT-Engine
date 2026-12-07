@@ -83,7 +83,7 @@ https://$ip {
         -Server
     }
     @allowed {
-        path / /index.html /status.json
+        path / /index.html /status.json /leadlag.json
         method GET HEAD
     }
     handle @allowed {
