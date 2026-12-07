@@ -118,7 +118,7 @@ impl DemoWriter{
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo write gate closed".into())}
         let pid=self.products[if asset==Asset::Btc{0}else{1}];
         let mut transport=ExchangeTransport(&self.transport);
-        submit_once(&mut transport,asset,self.account,pid,p,lane,dir,crate::journal::utc_ns).await
+        submit_once(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?)).await
     }
 }
 #[cfg(test)]mod tests{
