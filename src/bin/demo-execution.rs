@@ -49,7 +49,7 @@ async fn run(root:&Path)->R<()>{
     let out=root.join("data/demo-execution-status.json");
     status::atomic_write(&out,&json!({"mode":"demo_execution","state":"connecting","orders_enabled":false,"updated_ns":journal::utc_ns()?}).to_string())?;
     let mut owner=Owner::connect(&root.join("data/demo-execution-journal")).await?;
-    let mut private=crypto_hft_engine::demo_private::start(owner.state().account_identity());
+    let mut private=crypto_hft_engine::demo_private::start(owner.state().account_identity(),owner.state().product_ids());
     let mut backoff=5;
     loop{
         let id=format!("hft-{:016x}",journal::utc_ns()?);
@@ -69,8 +69,8 @@ async fn run(root:&Path)->R<()>{
         };
         let ws=*private.borrow_and_update();
         let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
-        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_authenticated":ws.authenticated,"private_ws_ready":ws.ready(),"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
-        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic);
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_ready":ws.ready(),"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders);
         if halted{return Ok(())}
         if diagnostic==Some("account_snapshot_expired"){backoff=5}
         else if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
