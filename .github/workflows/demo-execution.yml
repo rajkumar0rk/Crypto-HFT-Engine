@@ -2,7 +2,7 @@ name: M9 Demo execution service install (local arm only)
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/demo-execution.yml']
+    paths: ['.github/workflows/demo-execution.yml', 'deploy/vps/demo-execution.sh', 'src/demo_owner.rs', 'src/demo_recovery.rs', 'src/bin/demo-execution.rs']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
           cp target/release/demo-execution package/
           (cd package && sha256sum demo-execution > SHA256SUMS)
           tar -czf demo-execution.tar.gz -C package .
-      - name: Install disabled service; never run authenticated requests in CI
+      - name: Install binary without starting or restarting service; no authenticated CI requests
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}

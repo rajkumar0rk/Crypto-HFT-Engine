@@ -26,6 +26,24 @@ fn markets(root:&Path)->[Option<Market>;2]{
     let Ok(now)=journal::utc_ns()else{return [None;2]};
     [Asset::Btc,Asset::Eth].map(|a|Some(Market{signal:signal(&p,a,now)?,demo:demo_quote(&d,a,now)?}))
 }
+// Only fixed diagnostic codes are emitted, never raw API data or credentials.
+fn reason(e:&dyn std::error::Error)->&'static str{
+    match e.to_string().as_str(){
+        "wallet_request_failed"=>"wallet_request_failed",
+        "wallet_evidence_invalid"=>"wallet_evidence_invalid",
+        "position_initial_failed"=>"position_initial_failed",
+        "isolated_profile_failed"=>"isolated_profile_failed",
+        "leverage_request_failed"=>"leverage_request_failed",
+        "leverage_evidence_invalid"=>"leverage_evidence_invalid",
+        "margined_position_request_failed"=>"margined_position_request_failed",
+        "active_orders_request_failed"=>"active_orders_request_failed",
+        "position_protection_evidence_invalid"=>"position_protection_evidence_invalid",
+        "position_final_failed"=>"position_final_failed",
+        "position_changed_during_snapshot"=>"position_changed_during_snapshot",
+        "account_snapshot_expired"=>"account_snapshot_expired",
+        _=>"other_reconciliation_or_journal_error",
+    }
+}
 async fn run(root:&Path)->R<()>{
     if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET)||std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo-only arm required".into())}
     let out=root.join("data/demo-execution-status.json");
@@ -35,6 +53,7 @@ async fn run(root:&Path)->R<()>{
     loop{
         let id=format!("hft-{:016x}",journal::utc_ns()?);
         let result=owner.cycle_fresh(||markets(root),&id).await;
+        let diagnostic=result.as_ref().err().map(|e|reason(e.as_ref()));
         let (state,enabled,halted)=match result{
             Ok(Cycle::Halted)=>("halted",false,true),
             Ok(Cycle::WaitingForRecovery)=>("waiting_for_recovery",false,false),
@@ -46,8 +65,8 @@ async fn run(root:&Path)->R<()>{
             Err(_)=>("cycle_error",false,false),
         };
         let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
-        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
-        println!("DEMO_EXECUTION state={state} orders_enabled={enabled}");
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={}",diagnostic.unwrap_or("none"));
         if halted{return Ok(())}
         if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
         tokio::time::sleep(Duration::from_secs(backoff)).await;
@@ -63,6 +82,12 @@ async fn main(){
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn error_details_are_allowlisted(){
+        let e:Box<dyn std::error::Error>="account_snapshot_expired".into();
+        assert_eq!(reason(e.as_ref()),"account_snapshot_expired");
+        let e:Box<dyn std::error::Error>="unexpected sensitive response".into();
+        assert_eq!(reason(e.as_ref()),"other_reconciliation_or_journal_error");
+    }
     #[test]fn rejects_missing_stale_or_non_demo_market(){
         let t=10_000_000_000u64;
         let q=crypto_hft_engine::Quote{bid:50000000000,ask:50001000000,bid_size:500000000,ask_size:500000000,exchange_ns:t,received_ns:t,sequence:1};

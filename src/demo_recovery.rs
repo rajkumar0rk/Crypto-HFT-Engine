@@ -31,8 +31,8 @@ impl Reader{
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,[self.products[0].id,self.products[1].id])}
     pub(crate) fn product_for(&self,a:Asset)->Product{self.products[index(a)]}
     pub(crate) async fn available_micro(&self)->R<i64>{
-        let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await?;
-        Ok(demo_reconcile::wallet(&w,self.account)?/100)
+        let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|"wallet_request_failed")?;
+        Ok(demo_reconcile::wallet(&w,self.account).map_err(|_|"wallet_evidence_invalid")?/100)
     }
     pub(crate) async fn pending_evidence(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<demo_reconcile::Evidence>{
         demo_reconcile::reconcile(&self.transport,self.account,self.products[index(a)],i,start).await
@@ -59,16 +59,24 @@ impl Reader{
     }
     pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
         let p=self.products[index(a)];let begin=crate::journal::utc_ns()?;
-        let isolated=self.preferences().await?;
-        let l=self.transport.request(Method::GET,&format!("/v2/products/{}/orders/leverage",p.id),"","").await?;
-        let ten=read_leverage(&l,p.id)?==10.0;
-        let actual=self.position(a).await?;
-        let margined=self.transport.request(Method::GET,"/v2/positions/margined",&format!("?product_ids={}",p.id),"").await?;
-        let orders=self.transport.request(Method::GET,"/v2/orders",&format!("?product_ids={}&state=open,pending&page_size=100",p.id),"").await?;
-        let protection=demo_reconcile::protection(&margined,&orders,p,self.account,actual)?;
-        if self.position(a).await?!=actual{return Err("position changed during snapshot".into())}
+        let leverage_path=format!("/v2/products/{}/orders/leverage",p.id);
+        let margin_query=format!("?product_ids={}",p.id);
+        let order_query=format!("?product_ids={}&state=open,pending&page_size=100",p.id);
+        // Bracket the position evidence; overlap independent GETs only.
+        let (actual,isolated,l)=tokio::try_join!(
+            async{self.position(a).await.map_err(|_|"position_initial_failed".into())},
+            async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
+            async{self.transport.request(Method::GET,&leverage_path,"","").await.map_err(|_|"leverage_request_failed".into())}
+        ).map_err(|e:Box<dyn std::error::Error>|e)?;
+        let ten=read_leverage(&l,p.id).map_err(|_|"leverage_evidence_invalid")?==10.0;
+        let (margined,orders)=tokio::try_join!(
+            async{self.transport.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|"margined_position_request_failed")},
+            async{self.transport.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|"active_orders_request_failed")}
+        )?;
+        let protection=demo_reconcile::protection(&margined,&orders,p,self.account,actual).map_err(|_|"position_protection_evidence_invalid")?;
+        if self.position(a).await.map_err(|_|"position_final_failed")?!=actual{return Err("position_changed_during_snapshot".into())}
         let end=crate::journal::utc_ns()?;
-        if end<begin||end-begin>crate::leadlag::MAX_AGE_NS{return Err("account snapshot expired".into())}
+        if end<begin||end-begin>crate::leadlag::MAX_AGE_NS{return Err("account_snapshot_expired".into())}
         Ok((actual,protection,isolated&&ten,end))
     }
     /// Explicit local recovery of an existing journal. No new intents,

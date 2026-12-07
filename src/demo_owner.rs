@@ -74,11 +74,10 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
                 return Ok(match r{Outcome::Reconciled=>Cycle::Reconciled,Outcome::Wait=>Cycle::UnknownRetained,_=>Cycle::Halted});
             }
         }
-        let available=backend.available().await?;
-        let mut snapshots=[(0,false,false,0);2];
-        for a in ASSETS{
-            let i=idx(a);snapshots[i]=backend.snapshot(a).await?;
-        }
+        // Independent reads overlap; no concurrent writes or intent admission.
+        let (available,btc,eth)=tokio::try_join!(
+            backend.available(),backend.snapshot(Asset::Btc),backend.snapshot(Asset::Eth))?;
+        let snapshots=[btc,eth];
         let now=clock()?;
         for a in ASSETS{
             let (owned,protected,isolated,at)=snapshots[idx(a)];

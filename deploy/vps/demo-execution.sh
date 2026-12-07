@@ -8,8 +8,6 @@ root="$HOME/.local/share/crypto-hft-engine"
 package="$HOME/.hft-demo-execution-$run.tar.gz"
 unit=crypto-hft-engine-demo-execution.service
 [[ -d "$root/bin" && -d "$root/data" ]]
-! systemctl --user is-active --quiet "$unit"
-! systemctl --user is-enabled --quiet "$unit"
 systemctl --user is-active --quiet crypto-hft-engine-collector.service
 systemctl --user is-active --quiet crypto-hft-engine-demo-market-monitor.service
 stage=$(mktemp -d "$HOME/.hft-demo-execution-XXXXXX")
@@ -20,6 +18,14 @@ tar -xzf "$package" -C "$stage"
 install -m 0700 "$stage/demo-execution" "$root/bin/demo-execution.new"
 mv "$root/bin/demo-execution.new" "$root/bin/demo-execution"
 mkdir -p "$HOME/.config/systemd/user"
+# Existing service keeps its old process and settings. No restart or arm in CI.
+if [[ -f "$HOME/.config/systemd/user/$unit" ]]; then
+  printf '%s\n' "$commit" > "$root/DEMO_EXECUTION_COMMIT"
+  echo "M9_DEMO_EXECUTION_UPGRADE_INSTALLED: local restart required; no orders submitted by CI"
+  exit 0
+fi
+! systemctl --user is-active --quiet "$unit"
+! systemctl --user is-enabled --quiet "$unit"
 if [[ ! -e "$root/data/demo-execution-journal" ]]; then
   mkdir -m 0700 "$root/data/demo-execution-journal"
 fi
