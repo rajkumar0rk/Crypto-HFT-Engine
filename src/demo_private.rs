@@ -27,7 +27,8 @@ fn subscriptions()->[Value;7]{
         json!({"type":"subscribe","payload":{"channels":[channel]}})
     })
 }
-// The documented subscriptions response lists the cumulative subscriptions.
+// Demo may acknowledge individual subscriptions rather than the full list.
+// Accumulate positive acknowledgements within this connection only.
 // Reject explicit errors; only known channel/symbol combinations count.
 fn subscription_mask(v:&Value)->Option<u8>{
     let mut mask=0u8;
@@ -90,7 +91,7 @@ impl Tracker{
         }
         if kind=="subscriptions"{
             let Some(mask)=subscription_mask(v)else{self.status.diagnostic="private_subscription_rejected";return false};
-            self.status.subscription_mask=mask;
+            self.status.subscription_mask|=mask;
             return true
         }
         if kind=="positions"&&snapshot{
@@ -286,6 +287,12 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
     #[test]fn subscription_ack_and_transport_are_distinct_from_sequence_readiness(){
         let mut t=Tracker{products:[12,13],..Default::default()};t.status.authenticated=true;
         let ack=json!({"type":"subscriptions","channels":[{"name":"orders","symbols":["BTCUSD","ETHUSD"]},{"name":"positions","symbols":["BTCUSD","ETHUSD"]},{"name":"margins"},{"name":"v2/user_trades","symbols":["BTCUSD","ETHUSD"]}]});
+        for (name,symbol,bit) in [("orders","BTCUSD",1u8),("orders","ETHUSD",2),("positions","BTCUSD",4),("positions","ETHUSD",8),("margins","",16),("v2/user_trades","BTCUSD",32),("v2/user_trades","ETHUSD",64)]{
+            let before=t.status.subscription_mask;
+            let channel=if symbol.is_empty(){json!({"name":name})}else{json!({"name":name,"symbols":[symbol]})};
+            assert!(t.ingest(&json!({"type":"subscriptions","channels":[channel]}),42));
+            assert_eq!(t.status.subscription_mask,before|bit);
+        }
         assert!(t.ingest(&ack,42));assert_eq!(t.status.subscription_mask,127);assert!(!t.status.notification_transport_ready());
         t.status.heartbeats=1;assert!(t.status.notification_transport_ready());assert!(!t.status.ready());
         assert!(!t.ingest(&json!({"type":"subscriptions","channels":[{"name":"orders","error":"forbidden"}]}),42));

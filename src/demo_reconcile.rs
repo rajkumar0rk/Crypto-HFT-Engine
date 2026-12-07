@@ -82,6 +82,34 @@ fn funding(rows:&[Value],pid:u64)->R<Vec<FundingReceipt>>{
 pub(crate) fn position(v:&Value)->R<i32>{
     result(v)?.get("size").and_then(n).filter(|x|x.unsigned_abs()<=LOTS as u32).ok_or_else(||"invalid real-time position".into())
 }
+// Split complete multi-product risk responses without dropping foreign rows
+// or concealing a pagination cursor. The existing per-lane validator still
+// verifies identity, position size, and protective stop.
+pub(crate) fn split_risk(v:&Value,products:[u64;2],account:u64)->R<[Value;2]>{
+    if products[0]==0||products[1]==0||products[0]==products[1]||!complete(v)?{return Err("incomplete batched risk evidence".into())}
+    let mut lanes:[Vec<Value>;2]=[Vec::new(),Vec::new()];
+    for row in rows(v)?{
+        let id=row.get("product_id").and_then(u).ok_or("missing batched risk product")?;
+        let i=products.iter().position(|p|*p==id).ok_or("foreign batched risk product")?;
+        if row.get("user_id").and_then(u)!=Some(account){return Err("foreign batched risk account".into())}
+        lanes[i].push(row.clone());
+    }
+    Ok(lanes.map(|result|serde_json::json!({"success":true,"result":result})))
+}
+#[cfg(test)]
+#[test]
+fn batch_risk_split_rejects_foreign_and_incomplete_rows(){
+    let v=serde_json::json!({"success":true,"result":[{"product_id":12,"user_id":42},{"product_id":13,"user_id":42}]});
+    let a=split_risk(&v,[12,13],42).unwrap();
+    assert_eq!(a[0]["result"][0]["product_id"],12);
+    assert_eq!(a[1]["result"][0]["product_id"],13);
+    let mut bad=v.clone();bad["meta"]=serde_json::json!({"after":"next"});
+    assert!(split_risk(&bad,[12,13],42).is_err());
+    bad=v.clone();bad["result"][0]["user_id"]=serde_json::json!(43);
+    assert!(split_risk(&bad,[12,13],42).is_err());
+    bad=v.clone();bad["result"][0]["product_id"]=serde_json::json!(99);
+    assert!(split_risk(&bad,[12,13],42).is_err());
+}
 pub(crate) fn protection(v:&Value,orders:&Value,product:Product,account:u64,actual:i32)->R<bool>{
     if !complete(v)?||!complete(orders)?{return Err("incomplete risk evidence".into())}
     let positions=rows(v)?;let active=rows(orders)?;

@@ -92,16 +92,36 @@ impl Reader{
     }
     pub(crate) async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{
         let begin=crate::journal::utc_ns()?;
-        let (available,isolated,b,e)=tokio::time::timeout(
+        let ids=[self.products[0].id,self.products[1].id];
+        let lp=[format!("/v2/products/{}/orders/leverage",ids[0]),format!("/v2/products/{}/orders/leverage",ids[1])];
+        let mq=format!("?product_ids={},{}",ids[0],ids[1]);
+        let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
+        let (available,isolated,l0,l1,(actual,protected))=tokio::time::timeout(
             std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),async{
                 tokio::try_join!(
                     self.available_micro(),
                     async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
-                    self.position_snapshot(Asset::Btc),self.position_snapshot(Asset::Eth))
+                    async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed".into())},
+                    async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed".into())},
+                    async{
+                        let (b,e)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth)).map_err(|_|"position_initial_failed")?;
+                        let (m,o)=tokio::try_join!(
+                            async{self.transport.request(Method::GET,"/v2/positions/margined",&mq,"").await.map_err(|_|"margined_position_request_failed")},
+                            async{self.transport.request(Method::GET,"/v2/orders",&oq,"").await.map_err(|_|"active_orders_request_failed")})?;
+                        let m=demo_reconcile::split_risk(&m,ids,self.account).map_err(|_|"position_protection_evidence_invalid")?;
+                        let o=demo_reconcile::split_risk(&o,ids,self.account).map_err(|_|"position_protection_evidence_invalid")?;
+                        let p0=demo_reconcile::protection(&m[0],&o[0],self.products[0],self.account,b).map_err(|_|"position_protection_evidence_invalid")?;
+                        let p1=demo_reconcile::protection(&m[1],&o[1],self.products[1],self.account,e).map_err(|_|"position_protection_evidence_invalid")?;
+                        let (b2,e2)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth)).map_err(|_|"position_final_failed")?;
+                        if (b,e)!=(b2,e2){return Err("position_changed_during_snapshot".into())}
+                        Ok::<_,Box<dyn std::error::Error>>(([b,e],[p0,p1]))
+                    })
             }).await.map_err(|_|"account_snapshot_expired")??;
+        let ten0=read_leverage(&l0,ids[0]).map_err(|_|"leverage_evidence_invalid")?==10.0;
+        let ten1=read_leverage(&l1,ids[1]).map_err(|_|"leverage_evidence_invalid")?==10.0;
         let end=crate::journal::utc_ns()?;
         check_snapshot_age(begin,end)?;
-        Ok((available,[(b.0,b.1,isolated&&b.2,end),(e.0,e.1,isolated&&e.2,end)]))
+        Ok((available,[(actual[0],protected[0],isolated&&ten0,begin),(actual[1],protected[1],isolated&&ten1,begin)]))
     }
     /// Explicit local recovery of an existing journal. No new intents,
     /// no order submission, and no release on uncertain exchange evidence.
