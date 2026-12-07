@@ -81,6 +81,33 @@ def native_rows(root,now):
             order_state="disabled",actual_exchange_fills=False,actual_exchange_funding=False,exchange_orders_submitted=0,source="native_rust"))
     return out
 
+def demo_execution(root,now):
+    # Export only whitelisted aggregate status; never copy private journals,
+    # exchange order IDs, account identifiers, or environment values.
+    empty=dict(available=False,state="unavailable",write_armed=None,orders_enabled=None,lanes={},ws_ready=False)
+    try:
+        s=json.loads((root/"data/demo-execution-status.json").read_text())
+        age=now-s["updated_ns"]/1e9
+        if s["mode"]!="demo_execution" or not 0<=age<=20:
+            return dict(empty,state="stale")
+        states={"connecting","ready_no_intent","waiting_for_market","waiting_for_recovery","unknown_reconcile","submitted_not_fill","reconciled","cycle_error","halted"}
+        if s["state"] not in states or not isinstance(s["orders_enabled"],bool):
+            return empty
+        lanes=s["lanes"]
+        if len(lanes)!=2: return empty
+        accounting={a["asset"]:a for a in s.get("accounting",{}).get("assets",[])}
+        out={}
+        for asset,lane in zip(("BTC","ETH"),lanes):
+            owned=lane["owned_lots"]
+            if type(owned) is not int or abs(owned)>5 or type(lane["pending"]) is not bool or type(lane["halted"]) is not bool:return empty
+            a=accounting.get(asset,{})
+            count=a.get("closed_receipt_pairs")
+            net=a.get("net_e8") if a.get("gst_complete") is True and a.get("funding_complete") is True else None
+            out[asset]=dict(owned_lots=owned,pending=lane["pending"],halted=lane["halted"],closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
+        return dict(available=True,state=s["state"],write_armed=s.get("write_armed") is True,orders_enabled=s["orders_enabled"],lanes=out,ws_ready=s.get("private_ws_notification_transport_ready") is True,hybrid_verified=s.get("hybrid_order_baseline_verified") is True,updated_ms=int(s["updated_ns"]/1e6))
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return empty
+
 def export(root):
     now=time.time();rows=[]
     if (root/"data/native-paper/active").is_file():
@@ -90,7 +117,12 @@ def export(root):
         for asset,port in (("btc",18774),("eth",18775)):
             try:rows.append(snapshot(root,asset,port,now))
             except Exception as exc:rows.append(dict(asset=asset.upper(),paper_state="unavailable",order_state="disabled",error=type(exc).__name__))
-    data=dict(updated_ms=int(now*1000),strategies=rows,execution="paper and shadow only",actual_order_submission_enabled=False)
+    demo=demo_execution(root,now)
+    for row in rows:
+        lane=demo["lanes"].get(row["asset"],{})
+        row["demo_execution"]=lane
+        row["order_state"]="halted" if lane.get("halted") else "reconciling" if lane.get("pending") else demo["state"]
+    data=dict(updated_ms=int(now*1000),strategies=rows,execution="separate Delta Demo execution",demo=demo,actual_order_submission_enabled=demo["orders_enabled"])
     target=root/"public"/"leadlag.json";tmp=target.with_suffix(".tmp")
     with tmp.open("w") as f:json.dump(data,f,allow_nan=False);f.flush();os.fsync(f.fileno())
     os.replace(tmp,target)
