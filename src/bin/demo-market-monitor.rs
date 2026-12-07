@@ -4,12 +4,17 @@ use futures_util::{SinkExt,StreamExt};
 use std::{path::Path,time::Duration};
 use tokio_tungstenite::{connect_async_with_config,tungstenite::{Message,protocol::WebSocketConfig}};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
-fn publish(f:&Feed,p:&Path,connected:bool)->R<()>{status::atomic_write(p,&f.report(journal::utc_ns()?,connected).to_string())?;Ok(())}
-async fn run(path:&Path)->R<()>{
+fn publish(f:&Feed,p:&Path,production:Option<&Path>,connected:bool)->R<()>{
+    let now=journal::utc_ns()?;let mut v=f.report(now,connected);
+    let prod=production.and_then(crypto_hft_engine::demo_handoff::read_collector);
+    v["handoff"]=crypto_hft_engine::demo_handoff::report(prod.as_ref(),f,now,connected);
+    status::atomic_write(p,&v.to_string())?;Ok(())
+}
+async fn run(path:&Path,production:Option<&Path>)->R<()>{
     if rustls::crypto::CryptoProvider::get_default().is_none(){rustls::crypto::ring::default_provider().install_default().map_err(|_|"TLS provider")?;}
     let mut f=Feed::default();let mut backoff=5;
     loop{
-        f.gap();publish(&f,path,false)?;
+        f.gap();publish(&f,path,production,false)?;
         let cfg=WebSocketConfig::default().max_message_size(Some(65536)).max_frame_size(Some(65536));
         let opened=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(DEMO_PUBLIC,Some(cfg),true)).await;
         if let Ok(Ok((mut ws,_)))=opened{
@@ -30,13 +35,13 @@ async fn run(path:&Path)->R<()>{
                                 if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))){break}
                                 ping=std::time::Instant::now();
                             }
-                            publish(&f,path,true)?;
+                            publish(&f,path,production,true)?;
                         }
                     }
                 }
             }
         }
-        f.gap();publish(&f,path,false)?;
+        f.gap();publish(&f,path,production,false)?;
         // Respect public endpoint rate limits even during a prolonged outage.
         tokio::time::sleep(Duration::from_secs(backoff)).await;backoff=(backoff*2).min(300);
     }
@@ -44,6 +49,6 @@ async fn run(path:&Path)->R<()>{
 #[tokio::main(flavor="current_thread")]
 async fn main(){
     let args=std::env::args().collect::<Vec<_>>();
-    if args.len()!=2||args[1]=="--help"{println!("demo-market-monitor STATUS_PATH: public-only testnet quote/mark monitor; never authenticates or sends orders");return}
-    if let Err(e)=run(Path::new(&args[1])).await{eprintln!("DEMO_PUBLIC_MONITOR_FAILED: {e}");std::process::exit(1)}
+    if !(2..=3).contains(&args.len())||args[1]=="--help"{println!("demo-market-monitor STATUS_PATH [PRODUCTION_STATUS]: public-only testnet quote/mark monitor; never authenticates or sends orders");return}
+    if let Err(e)=run(Path::new(&args[1]),args.get(2).map(Path::new)).await{eprintln!("DEMO_PUBLIC_MONITOR_FAILED: {e}");std::process::exit(1)}
 }
