@@ -18,6 +18,11 @@ name = "demo-preflight"
 path = "src/bin/demo-preflight.rs"
 required-features = ["testnet-execution"]
 
+[[bin]]
+name = "demo-account-monitor"
+path = "src/bin/demo-account-monitor.rs"
+required-features = ["testnet-execution"]
+
 [dependencies]
 fs2 = "0.4.3"
 tokio = { version = "1.43", features = ["rt", "macros", "net", "time", "sync", "signal"] }
