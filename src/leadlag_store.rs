@@ -134,6 +134,15 @@ impl DurableRuntime{
         Ok(self.recovery[i])
     }
     pub fn recovery_ready(&self)->bool{!self.poisoned&&self.recovery==[true;2]}
+    pub(crate) fn invalidate_recovery(&mut self){self.recovery=[false;2];}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) async fn submit_persisted(&mut self,a:Asset,p:&Prepared,writer:&mut crate::demo_writer::DemoWriter)->Result<crate::demo_writer::Submission,Box<dyn std::error::Error>>{
+        self.healthy()?;
+        if !self.recovery_ready()||writer.identity()!=(self.account,self.products){return Err("Demo owner identity or recovery not verified".into())}
+        // The intent and reservation already exist in the durable journal.
+        // Never make a new POST on behalf of a recovered pending intent.
+        self.runtime.submit_prepared(a,p,writer,&self.dir).await
+    }
     fn healthy(&self)->io::Result<()>{if self.poisoned{Err(err("journal write failed; stop and recover"))}else{Ok(())}}
     fn append(&mut self,seq:u64,event:Value)->io::Result<()>{
         self.healthy()?;

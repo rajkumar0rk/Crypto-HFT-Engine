@@ -29,6 +29,15 @@ fn product(v:&Value,a:Asset)->R<Product>{
 }
 pub struct Reader{transport:Testnet,account:u64,products:[Product;2]}
 impl Reader{
+    pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,[self.products[0].id,self.products[1].id])}
+    pub(crate) fn product_for(&self,a:Asset)->Product{self.products[index(a)]}
+    pub(crate) async fn available_micro(&self)->R<i64>{
+        let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await?;
+        Ok(demo_reconcile::wallet(&w,self.account)?/100)
+    }
+    pub(crate) async fn pending_evidence(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<demo_reconcile::Evidence>{
+        demo_reconcile::reconcile(&self.transport,self.account,self.products[index(a)],i,start).await
+    }
     async fn preferences(&self)->R<bool>{
         let p=self.transport.request(Method::GET,"/v2/users/trading_preferences","","").await?;
         let p=result(&p)?;verify_preferences(p,self.account)?;
@@ -51,7 +60,7 @@ impl Reader{
         let p=self.products[index(a)];
         demo_reconcile::position(&self.transport.request(Method::GET,"/v2/positions",&format!("?product_id={}",p.id),"").await?)
     }
-    async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
+    pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
         let p=self.products[index(a)];let begin=crate::journal::utc_ns()?;
         let isolated=self.preferences().await?;
         let l=self.transport.request(Method::GET,&format!("/v2/products/{}/orders/leverage",p.id),"","").await?;

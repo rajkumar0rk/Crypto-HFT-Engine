@@ -86,6 +86,7 @@ pub(crate) async fn submit_once<T:Transport>(transport:&mut T,asset:Asset,accoun
 }
 pub struct DemoWriter{transport:Testnet,account:u64,products:[u64;2]}
 impl DemoWriter{
+    pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,self.products)}
     /// Local runtime only. This method does not submit orders.
     pub async fn connect()->R<Self>{
         if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo-only endpoint required".into())}
