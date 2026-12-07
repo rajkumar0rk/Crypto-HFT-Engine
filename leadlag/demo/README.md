@@ -1,2 +1,2 @@
-# Superseded integration prototype
-Do not use the earlier external-repository preparation scripts for deployment. Native shared Rust kernel development is in src/leadlag.rs. Existing paper services remain unchanged; native order writers and feed integration are not yet enabled.
+# Retired external-repository prototype
+Do not run prepare.py. The native implementation is src/leadlag.rs and src/leadlag_execution.rs. The reconciliation core is offline only; it is not an exchange order writer. Existing observer deployment remains read-only. No credentials or live order activation in CI.
