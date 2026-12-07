@@ -1,4 +1,4 @@
-name: Integrate Lead-Lag dashboard and verify live market readiness
+name: Display Lead-Lag individual paper trade history
 on:
   push:
     branches: [main]

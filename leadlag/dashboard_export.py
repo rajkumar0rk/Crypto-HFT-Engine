@@ -26,6 +26,11 @@ def snapshot(root,asset,port,now):
           sum(json_extract(payload,'$.net_usd')),coalesce(sum(CASE WHEN json_extract(payload,'$.net_usd') IS NULL THEN 1 ELSE 0 END),0)
           FROM events WHERE lane=? AND kind='modeled_trade_closed'""",(name,)).fetchone()
         entries=db.execute("SELECT count(*) FROM events WHERE lane=? AND kind='modeled_entry'",(name,)).fetchone()[0]
+        history=[]
+        for eid,closed_at,payload in db.execute("SELECT id,at,payload FROM events WHERE lane=? AND kind='modeled_trade_closed' ORDER BY id DESC LIMIT 100",(name,)):
+            p=json.loads(payload)
+            history.append(dict(id=eid,asset=asset.upper(),exit_at=closed_at,lots=h["config"]["contracts"],
+                **{k:p.get(k) for k in ("entry_at","side","entry","exit","quantity","gross_usd","entry_fee_usd","exit_fee_usd","funding_usd","net_usd","reason","exit_delay_s")}))
     finally:db.close()
     sd=sqlite3.connect((root/"leadlag-state"/(asset+"-execution-shadow.sqlite3")).resolve().as_uri()+"?mode=ro",uri=True,timeout=.5)
     try:
@@ -36,7 +41,7 @@ def snapshot(root,asset,port,now):
         leverage=h["config"]["leverage"],entry_threshold=h["entry_spread"],exit_threshold=h["exit_spread"],
         paper_state="ready" if ready else "waiting-for-market-evidence",market=market,connected=connected,
         entries=entries,closed=stats[0],wins=stats[1],closed_net_usd=stats[2] if stats[0] else 0,
-        unknown_net_trades=stats[3],cash=row["cash"],position=row["position"],unfilled=row["unfilled"],
+        history=history,history_limit=100,unknown_net_trades=stats[3],cash=row["cash"],position=row["position"],unfilled=row["unfilled"],
         missing_funding=row["missing_funding"],latest_live=h["latest_live"],shadow_intents=counts,
         order_state="shadow-only",exchange_orders_submitted=0,actual_exchange_fills=False,
         actual_exchange_funding=False,errors=h["errors"])

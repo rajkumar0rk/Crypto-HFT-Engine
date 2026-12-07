@@ -11,7 +11,8 @@ trap 'rm -rf "$stage";rm -f "$package"' EXIT
 tar -xzf "$package" -C "$stage"
 install -m 0700 "$stage/leadlag/dashboard_export.py" "$root/bin/leadlag-dashboard-export.py"
 python3 "$root/bin/leadlag-dashboard-export.py" "$root"
-cp "$root/public/index.html" "$root/public/index.before-leadlag-$run.html"
+mkdir -p "$root/dashboard-backups"
+cp "$root/public/index.html" "$root/dashboard-backups/index.before-leadlag-$run.html"
 install -m 0644 "$stage/deploy/vps/index.html" "$root/public/index.html.tmp"
 mv "$root/public/index.html.tmp" "$root/public/index.html"
 units="$HOME/.config/systemd/user"
@@ -46,6 +47,8 @@ with urllib.request.urlopen("http://127.0.0.1:18765/leadlag.json",timeout=2) as 
 assert time.time()-s["updated_ms"]/1000<20
 assert len(s["strategies"])==2 and all(x["paper_state"]!="unavailable" for x in s["strategies"])
 assert not s["actual_order_submission_enabled"]
+assert all(isinstance(x.get("history"),list) and len(x["history"])==min(x["closed"],100) for x in s["strategies"])
+with urllib.request.urlopen("http://127.0.0.1:18765/",timeout=2) as f:assert b'id="tradehistory"' in f.read()
 print("LEADLAG_DASHBOARD_VERIFIED",json.dumps(s))
 PY
   then break;fi
