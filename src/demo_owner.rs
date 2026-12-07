@@ -148,7 +148,8 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:[
         assert_eq!(s.runtime().demo[0].owned,5);
         assert_eq!(run_cycle(&mut s,&mut b,[None,None],"no-retry",||Ok(t)).await.unwrap(),Cycle::Reconciled);
         assert_eq!(b.calls,2);assert_eq!(s.runtime().demo[0].owned,0);assert_eq!(s.runtime().wallet.reserved(),0);
-        drop(s);std::fs::remove_dir_all(d).unwrap();
+        let report=s.accounting_report();assert_eq!(report["assets"][0]["closed_receipt_pairs"],1);assert!(report["assets"][0]["net_e8"].is_null());
+        drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert_eq!(s.accounting_report(),report);drop(s);std::fs::remove_dir_all(d).unwrap();
     }
     #[test]fn stale_demo_quote_blocks_even_fresh_production_signal(){
         let a=Asset::Btc;let t=10_000_000_000;let mut m=market(a,t);

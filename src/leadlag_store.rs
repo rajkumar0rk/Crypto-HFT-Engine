@@ -54,6 +54,7 @@ fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
 pub struct DurableRuntime{
     runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
     _owner:File,dir_handle:File,recovery:[bool;2],poisoned:bool,known_ids:HashSet<String>,
+    #[cfg(feature="testnet-execution")] accounting:crate::demo_accounting::Ledger,
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
@@ -92,6 +93,7 @@ impl DurableRuntime{
             }else{return Err(err("unexpected journal file; do not reset state"))}
         }
         seqs.sort_unstable();let mut last=None;let mut known_ids=HashSet::new();
+        #[cfg(feature="testnet-execution")] let mut accounting=crate::demo_accounting::Ledger::default();
         for (index,s) in seqs.iter().enumerate(){
             if *s!=index as u64{return Err(err("journal sequence gap"))}
             let r:Record=read(&dir.join(filename(*s)))?;
@@ -101,16 +103,18 @@ impl DurableRuntime{
                 if !intents.contains(&i.id)||read::<Intent>(&dir.join(format!("{}.intent.json",i.id)))?!=*i{return Err(err("pending journal missing or inconsistent"))}
                 known_ids.insert(i.id.clone());
             }}
+            #[cfg(feature="testnet-execution")] accounting.replay(&r.event)?;
             last=Some(r);
         }
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],poisoned:false,known_ids};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
     pub fn runtime(&self)->&Runtime{&self.runtime}
+    #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{self.accounting.report()}
     pub fn account_identity(&self)->u64{self.account}
     pub fn product_ids(&self)->[u64;2]{self.products}
     pub fn pending_start_us(&self,a:Asset)->io::Result<Option<u64>>{
@@ -216,9 +220,21 @@ impl DurableRuntime{
             Some(l)
         };
         let old=self.runtime.demo[i].clone();
-        let r=self.runtime.demo[i].reconcile(Some(&e.order),e.actual_lots,e.protection_verified);
+        // A terminal receipt may be queried repeatedly; it must never count
+        // twice, nor be used for a different pending order.
+        let mut next=old.clone();
+        let r=next.reconcile(Some(&e.order),e.actual_lots,e.protection_verified);
+        let accepted=matches!(r,Outcome::Reconciled|Outcome::PartialHalt)&&old.pending.is_some()&&next.pending.is_none();
+        let mut ledger=self.accounting.clone();
+        let mut closed=None;
+        if accepted{
+            if let Some(l)=&leg{
+                closed=match ledger.apply(a,e.order.reduce_only,l){Ok(c)=>c,Err(_)=>return Ok(Outcome::Wait)};
+            }
+        }
+        self.runtime.demo[i]=next;
         if r==Outcome::Reconciled&&self.runtime.demo[i].owned==0&&self.runtime.demo[i].pending.is_none(){self.runtime.wallet.release_reconciled_flat(a,0,false);}
-        if self.runtime.demo[i]!=old{self.record(json!({"kind":"exchange_reconcile","asset":i,"outcome":format!("{r:?}"),"evidence":e,"accounting_leg":leg,"gst_verified":false,"funding_complete":false}))?;}
+        if self.runtime.demo[i]!=old{self.record(json!({"kind":"exchange_reconcile","asset":i,"outcome":format!("{r:?}"),"evidence":e,"accounting_leg":leg,"accounting_accepted":accepted,"closed_accounting":closed,"gst_verified":false,"funding_complete":false}))?;self.accounting=ledger;}
         if matches!(r,Outcome::PartialHalt|Outcome::IntegrityHalt){self.recovery[i]=false;}
         Ok(r)
     }
