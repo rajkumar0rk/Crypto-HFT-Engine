@@ -1,0 +1,67 @@
+name: Read-only HFT VPS resource snapshot
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/vps-resource-snapshot.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Inspect VPS without changing services
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'SH'
+          set -eu
+          test "$(hostname -s)" = delta-demo-trading
+          export LC_ALL=C
+          date -u '+SNAPSHOT_UTC %FT%TZ'
+          echo CPU_CORES; nproc
+          echo LOAD; cat /proc/loadavg
+          echo MEMORY; free -m
+          echo DISK; df -hP /
+          echo CPU_SAMPLE
+          python3 - <<'PY'
+          import time
+          def read():
+              return list(map(int,open('/proc/stat').readline().split()[1:9]))
+          a=read();time.sleep(2);b=read();d=[y-x for x,y in zip(a,b)];total=sum(d)
+          print('CPU_BUSY_PCT',round(100*(total-d[3]-d[4])/total,2))
+          print('CPU_IOWAIT_PCT',round(100*d[4]/total,2))
+          PY
+          echo TOP_PROCESSES
+          ps -eo comm,pcpu,pmem,rss --sort=-pcpu | head -16
+          echo HFT_SERVICES
+          for unit in collector worker dashboard; do
+              systemctl --user show "crypto-hft-engine-$unit.service" -p Id -p ActiveState -p SubState -p MainPID -p MemoryCurrent -p CPUUsageNSec -p CPUQuotaPerSecUSec -p MemoryMax -p NRestarts
+          done
+          root="$HOME/.local/share/crypto-hft-engine"
+          echo HFT_DISK_USAGE; du -sh "$root" "$root/data" "$root/data/live" "$root/research" 2>/dev/null || true
+          echo HFT_STATUS
+          python3 - "$root" <<'PY'
+          import json,sys,pathlib,time
+          p=pathlib.Path(sys.argv[1])
+          s=json.loads((p/'public/status.json').read_text())
+          keys=['state','updated_ms','events','quotes','quote_age_ms','all_venues_fresh','active_paper_configurations','retired_configurations','evaluation_p95_ns_upper','evaluation_p99_ns_upper','ingress_p95_ns_upper','disconnects']
+          r={k:s.get(k) for k in keys}
+          r['status_age_seconds']=round(time.time()-s['updated_ms']/1000,1)
+          r['strategies']=[{k:x.get(k) for k in ['strategy','state','entries','closed','net_micro']} for x in s.get('strategies',[])]
+          r['archive_count']=sum(1 for x in (p/'data/live').glob('live-*/*.done') if (x/'raw.ticks.gz').is_file())
+          print('HFT_SNAPSHOT',json.dumps(r))
+          PY
+          SH
