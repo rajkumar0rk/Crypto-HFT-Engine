@@ -20,6 +20,7 @@ pub mod leadlag_paper;
 pub mod demo_order;
 pub mod leadlag_runtime;
 pub mod leadlag_store;
+pub mod leadlag_native_paper;
 #[cfg(feature="testnet-execution")]
 pub mod demo_writer;
 #[cfg(feature="testnet-execution")]
