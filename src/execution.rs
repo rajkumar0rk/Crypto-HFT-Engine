@@ -68,13 +68,14 @@ impl Testnet{
     }
     pub(crate) fn new(key:String,secret:String)->R<Self>{
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
-        let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(1).tcp_nodelay(true).build()?;
+        let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(8).tcp_nodelay(true).build()?;
         Ok(Self{client,key,secret})
     }
     /// Read-only account identity and margin mode from the matched profile.
     pub(crate) async fn isolated_profile(&self,expected:u64)->R<bool>{
-        let p=self.request(Method::GET,"/v2/users/trading_preferences","","").await?;
-        let profile=self.request(Method::GET,"/v2/profile","","").await?;
+        let (p,profile)=tokio::try_join!(
+            self.request(Method::GET,"/v2/users/trading_preferences","",""),
+            self.request(Method::GET,"/v2/profile","",""))?;
         verify_profile(p.get("result").ok_or("missing preferences result")?,
             profile.get("result").ok_or("missing profile result")?,expected)
     }

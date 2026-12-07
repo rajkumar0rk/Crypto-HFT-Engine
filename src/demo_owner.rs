@@ -28,6 +28,10 @@ trait Backend{
     fn product(&self,a:Asset)->crate::demo_order::Product;
     async fn available(&self)->R<i64>;
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>;
+    async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{
+        let (available,btc,eth)=tokio::try_join!(self.available(),self.snapshot(Asset::Btc),self.snapshot(Asset::Eth))?;
+        Ok((available,[btc,eth]))
+    }
     async fn pending(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>;
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>;
 }
@@ -36,6 +40,7 @@ impl Backend for Exchange{
     fn product(&self,a:Asset)->crate::demo_order::Product{self.reader.product_for(a)}
     async fn available(&self)->R<i64>{self.reader.available_micro().await}
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{self.reader.snapshot(a).await}
+    async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{self.reader.snapshot_pair().await}
     async fn pending(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence(a,i,start).await}
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>{state.submit_persisted(a,p,&mut self.writer).await}
 }
@@ -75,9 +80,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
             }
         }
         // Independent reads overlap; no concurrent writes or intent admission.
-        let (available,btc,eth)=tokio::try_join!(
-            backend.available(),backend.snapshot(Asset::Btc),backend.snapshot(Asset::Eth))?;
-        let snapshots=[btc,eth];
+        let (available,snapshots)=backend.snapshot_pair().await?;
         let now=clock()?;
         for a in ASSETS{
             let (owned,protected,isolated,at)=snapshots[idx(a)];

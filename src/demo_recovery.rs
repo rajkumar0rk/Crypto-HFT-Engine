@@ -57,17 +57,17 @@ impl Reader{
         let p=self.products[index(a)];
         demo_reconcile::position(&self.transport.request(Method::GET,"/v2/positions",&format!("?product_id={}",p.id),"").await?)
     }
-    pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
-        let p=self.products[index(a)];let begin=crate::journal::utc_ns()?;
+    // Both assets share the same account-level profile and wallet reads.
+    // The position checks still bracket each asset's risk evidence.
+    async fn position_snapshot(&self,a:Asset)->R<(i32,bool,bool)>{
+        let p=self.products[index(a)];
         let leverage_path=format!("/v2/products/{}/orders/leverage",p.id);
         let margin_query=format!("?product_ids={}",p.id);
         let order_query=format!("?product_ids={}&state=open,pending&page_size=100",p.id);
-        // Bracket the position evidence; overlap independent GETs only.
-        let (actual,isolated,l)=tokio::try_join!(
-            async{self.position(a).await.map_err(|_|"position_initial_failed".into())},
-            async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
-            async{self.transport.request(Method::GET,&leverage_path,"","").await.map_err(|_|"leverage_request_failed".into())}
-        ).map_err(|e:Box<dyn std::error::Error>|e)?;
+        let (actual,l)=tokio::try_join!(
+            async{self.position(a).await.map_err(|_|"position_initial_failed")},
+            async{self.transport.request(Method::GET,&leverage_path,"","").await.map_err(|_|"leverage_request_failed")}
+        )?;
         let ten=read_leverage(&l,p.id).map_err(|_|"leverage_evidence_invalid")?==10.0;
         let (margined,orders)=tokio::try_join!(
             async{self.transport.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|"margined_position_request_failed")},
@@ -75,9 +75,26 @@ impl Reader{
         )?;
         let protection=demo_reconcile::protection(&margined,&orders,p,self.account,actual).map_err(|_|"position_protection_evidence_invalid")?;
         if self.position(a).await.map_err(|_|"position_final_failed")?!=actual{return Err("position_changed_during_snapshot".into())}
+        Ok((actual,protection,ten))
+    }
+    pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
+        let begin=crate::journal::utc_ns()?;
+        let (isolated,(actual,protected,ten))=tokio::try_join!(
+            async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
+            self.position_snapshot(a))?;
         let end=crate::journal::utc_ns()?;
-        if end<begin||end-begin>crate::leadlag::MAX_AGE_NS{return Err("account_snapshot_expired".into())}
-        Ok((actual,protection,isolated&&ten,end))
+        check_snapshot_age(begin,end)?;
+        Ok((actual,protected,isolated&&ten,end))
+    }
+    pub(crate) async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{
+        let begin=crate::journal::utc_ns()?;
+        let (available,isolated,b,e)=tokio::try_join!(
+            self.available_micro(),
+            async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
+            self.position_snapshot(Asset::Btc),self.position_snapshot(Asset::Eth))?;
+        let end=crate::journal::utc_ns()?;
+        check_snapshot_age(begin,end)?;
+        Ok((available,[(b.0,b.1,isolated&&b.2,end),(e.0,e.1,isolated&&e.2,end)]))
     }
     /// Explicit local recovery of an existing journal. No new intents,
     /// no order submission, and no release on uncertain exchange evidence.
@@ -117,5 +134,19 @@ impl Reader{
         let mut v=json!({"id":12,"symbol":"BTCUSD","trading_status":"operational","contract_value":"0.001","contract_type":"perpetual_futures","is_quanto":false,"tick_size":"0.5","maintenance_margin":"0.5","taker_commission_rate":"0.0005"});
         let p=product(&v,Asset::Btc).unwrap();assert_eq!(p.tick_micro,500000);assert_eq!(p.fee_gst_ppm,590);
         assert!(product(&v,Asset::Eth).is_err());v["is_quanto"]=json!(true);assert!(product(&v,Asset::Btc).is_err());
+    }
+}
+
+fn check_snapshot_age(begin:u64,end:u64)->R<()>{
+    if end<begin||end-begin>crate::leadlag::MAX_AGE_NS{return Err("account_snapshot_expired".into())}
+    Ok(())
+}
+#[cfg(test)]mod snapshot_tests{
+    use super::*;
+    #[test]fn strict_shared_snapshot_deadline(){
+        let t=10_000_000_000;
+        assert!(check_snapshot_age(t,t+crate::leadlag::MAX_AGE_NS).is_ok());
+        assert!(check_snapshot_age(t,t+crate::leadlag::MAX_AGE_NS+1).is_err());
+        assert!(check_snapshot_age(t,t-1).is_err());
     }
 }

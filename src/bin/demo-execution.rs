@@ -52,7 +52,9 @@ async fn run(root:&Path)->R<()>{
     let mut backoff=5;
     loop{
         let id=format!("hft-{:016x}",journal::utc_ns()?);
+        let started=std::time::Instant::now();
         let result=owner.cycle_fresh(||markets(root),&id).await;
+        let cycle_ms=started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let diagnostic=result.as_ref().err().map(|e|reason(e.as_ref()));
         let (state,enabled,halted)=match result{
             Ok(Cycle::Halted)=>("halted",false,true),
@@ -65,10 +67,11 @@ async fn run(root:&Path)->R<()>{
             Err(_)=>("cycle_error",false,false),
         };
         let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
-        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
-        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={}",diagnostic.unwrap_or("none"));
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms}",diagnostic.unwrap_or("none"));
         if halted{return Ok(())}
-        if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
+        if diagnostic==Some("account_snapshot_expired"){backoff=5}
+        else if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
         tokio::time::sleep(Duration::from_secs(backoff)).await;
     }
 }
