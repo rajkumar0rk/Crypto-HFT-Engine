@@ -29,11 +29,11 @@ fn complete(v:&Value)->R<bool>{
         _=>Err("invalid pagination cursor".into())
     }
 }
-#[derive(Debug)]
+#[derive(Debug,serde::Serialize,serde::Deserialize)]
 pub struct FillReceipt{pub id:String,pub lots:i32,pub price_e8:i64,pub commission_e8:i64,pub created_at:String}
-#[derive(Debug)]
+#[derive(Debug,serde::Serialize,serde::Deserialize)]
 pub struct FundingReceipt{pub id:u64,pub product_id:u64,pub amount_e8:i64,pub created_at:String}
-#[derive(Debug)]
+#[derive(Debug,serde::Serialize,serde::Deserialize)]
 pub struct Evidence{
     pub order:OrderEvidence,pub exchange_order_id:u64,pub fills:Vec<FillReceipt>,
     pub actual_lots:i32,pub protection_verified:bool,pub isolated_verified:bool,

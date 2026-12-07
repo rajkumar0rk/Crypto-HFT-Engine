@@ -11,9 +11,9 @@ pub const CAPITAL_MICRO:i64=100_000_000;
 pub enum Direction{Buy,Sell}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Intent{pub id:String,pub product_id:u64,pub side:Direction,pub size:i32,pub reduce_only:bool,pub before:i32}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub enum Terminal{Filled,Cancelled}
-#[derive(Clone,Debug)]
+#[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct OrderEvidence{pub id:String,pub product_id:u64,pub side:Direction,pub size:i32,pub filled:i32,pub reduce_only:bool,pub terminal:Terminal}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Lane{pub product_id:u64,pub owned:i32,pub pending:Option<Intent>,pub halted:bool}

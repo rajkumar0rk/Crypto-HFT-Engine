@@ -1,0 +1,203 @@
+//! Step 4: exclusive-owner, append-only durable state for native Lead-Lag.
+//! Separate from the existing Python ledgers and collector checkpoints.
+//! Recovery never posts orders; pending intents remain pending and all new
+//! admissions require fresh account verification. No service is installed here.
+use crate::{Venue,Quote,leadlag::{Asset,MAX_AGE_NS},leadlag_runtime::{Runtime,DemoEvidence,PaperEvidence},
+    leadlag_execution::{Intent,Lane,Outcome,OrderEvidence,LOTS},leadlag_paper::{Lane as Paper,Trade},
+    demo_order::{SharedWallet,Prepared,SHARED_CAPITAL_MICRO}};
+use serde::{Serialize,Deserialize};
+use serde_json::{Value,json};
+use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf},collections::HashSet};
+#[cfg(unix)]use std::os::unix::fs::{OpenOptionsExt,PermissionsExt};
+const MAX_RECORD:u64=1024*1024;
+const VERSION:u32=1;
+fn err(s:&str)->io::Error{io::Error::other(s)}
+fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
+fn valid_id(s:&str)->bool{!s.is_empty()&&s.len()<=32&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
+#[derive(Clone,Serialize,Deserialize)]
+struct State{paper:[Paper;2],demo:[Lane;2],wallet:SharedWallet}
+impl State{
+    fn capture(r:&Runtime)->Self{Self{paper:r.paper.clone(),demo:r.demo.clone(),wallet:r.wallet.clone()}}
+    fn restore(self)->io::Result<Runtime>{
+        let mut r=Runtime::new(self.demo[0].product_id,self.demo[1].product_id).ok_or_else(||err("invalid product identity"))?;
+        r.paper=self.paper;r.demo=self.demo;r.wallet=self.wallet;Ok(r)
+    }
+    fn check(&self,products:[u64;2])->io::Result<()>{
+        let mut total=0i64;
+        for (i,a) in [Asset::Btc,Asset::Eth].into_iter().enumerate(){
+            let l=&self.demo[i];let reserve=self.wallet.reserved_for(a);let p=&self.paper[i];
+            if l.product_id!=products[i]||l.owned.unsigned_abs()>LOTS as u32||reserve<0||reserve>SHARED_CAPITAL_MICRO||
+                (l.owned!=0&&reserve==0)||(l.owned==0&&l.pending.is_none()&&reserve!=0&&!l.halted)||
+                p.closed>p.entries||p.wins>p.closed||p.unknown_trades>p.closed||
+                p.entries-p.closed!=u64::from(p.position.is_some()){return Err(err("state invariant failed"))}
+            if let Some(p)=&p.position{if p.entry<=0||p.margin<=0||p.interval==0||p.due==0{return Err(err("invalid paper position"))}}
+            if let Some(x)=&l.pending{
+                if !valid_id(&x.id)||x.product_id!=l.product_id||x.before!=l.owned||x.size<=0||x.size>LOTS||reserve==0||
+                   (!x.reduce_only&&(x.before!=0||x.size!=LOTS))||
+                   (x.reduce_only&&(x.before==0||x.before.unsigned_abs()!=x.size as u32||
+                    (x.before>0)!=(x.side==crate::leadlag_execution::Direction::Sell))){return Err(err("pending intent invariant failed"))}
+            }
+            total=total.checked_add(reserve).ok_or_else(||err("reserve overflow"))?;
+        }
+        if total>SHARED_CAPITAL_MICRO{return Err(err("shared wallet overreserved"))}
+        Ok(())
+    }
+}
+#[derive(Serialize,Deserialize)]
+struct Record{version:u32,seq:u64,account:u64,products:[u64;2],state:State,event:Value}
+fn read<T:serde::de::DeserializeOwned>(p:&Path)->io::Result<T>{
+    let mut b=Vec::new();File::open(p)?.take(MAX_RECORD+1).read_to_end(&mut b)?;
+    if b.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
+    serde_json::from_slice(&b).map_err(io::Error::other)
+}
+fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
+pub struct DurableRuntime{
+    runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
+    _owner:File,recovery:[bool;2],poisoned:bool,known_ids:HashSet<String>,
+}
+impl DurableRuntime{
+    // The caller supplies the expected account identity, never credentials.
+    // Use a dedicated private directory; do not point at an old paper ledger.
+    pub fn open(dir:&Path,account:u64,products:[u64;2])->io::Result<Self>{
+        if account==0||products[0]==0||products[1]==0||products[0]==products[1]{return Err(err("invalid state identity"))}
+        if !dir.is_dir(){return Err(err("private state directory must exist"))}
+        #[cfg(unix)]if fs::metadata(dir)?.permissions().mode()&0o077!=0{return Err(err("state directory must be private"))}
+        let mut opt=OpenOptions::new();opt.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]opt.mode(0o600);
+        let owner=opt.open(dir.join("owner.lock"))?;fs2::FileExt::try_lock_exclusive(&owner)?;
+        let mut seqs=Vec::new();let mut intents=HashSet::new();let mut submissions=HashSet::new();
+        for entry in fs::read_dir(dir)?{
+            let entry=entry?;let name=entry.file_name().into_string().map_err(|_|err("invalid journal filename"))?;
+            if !entry.file_type()?.is_file(){return Err(err("non-file in private journal"))}
+            if name=="owner.lock"{continue}
+            if let Some(s)=name.strip_suffix(".state.json"){
+                let n=s.parse::<u64>().map_err(|_|err("invalid sequence"))?;
+                if name!=filename(n){return Err(err("noncanonical sequence"))}seqs.push(n);
+            }else if let Some(id)=name.strip_suffix(".intent.json"){
+                if !valid_id(id){return Err(err("invalid intent filename"))}intents.insert(id.to_owned());
+            }else if let Some(id)=name.strip_suffix(".submission.jsonl"){
+                if !valid_id(id){return Err(err("invalid submission filename"))}submissions.insert(id.to_owned());
+            }else{return Err(err("unexpected journal file; do not reset state"))}
+        }
+        seqs.sort_unstable();let mut last=None;let mut known_ids=HashSet::new();
+        for (index,s) in seqs.iter().enumerate(){
+            if *s!=index as u64{return Err(err("journal sequence gap"))}
+            let r:Record=read(&dir.join(filename(*s)))?;
+            if r.version!=VERSION||r.seq!=*s||r.account!=account||r.products!=products{return Err(err("journal identity/version mismatch"))}
+            r.state.check(products)?;
+            for l in &r.state.demo{if let Some(i)=&l.pending{
+                if !intents.contains(&i.id)||read::<Intent>(&dir.join(format!("{}.intent.json",i.id)))?!=*i{return Err(err("pending journal missing or inconsistent"))}
+                known_ids.insert(i.id.clone());
+            }}
+            last=Some(r);
+        }
+        if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
+        let fresh=last.is_none();
+        let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,recovery:[false;2],poisoned:false,known_ids};
+        if fresh{out.append(0,json!({"kind":"initialized"}))?;}
+        Ok(out)
+    }
+    pub fn runtime(&self)->&Runtime{&self.runtime}
+    pub fn recovery_ready(&self)->bool{!self.poisoned&&self.recovery==[true;2]}
+    fn healthy(&self)->io::Result<()>{if self.poisoned{Err(err("journal write failed; stop and recover"))}else{Ok(())}}
+    fn append(&mut self,seq:u64,event:Value)->io::Result<()>{
+        self.healthy()?;
+        let result=(||{
+            let state=State::capture(&self.runtime);state.check(self.products)?;
+            let r=Record{version:VERSION,seq,account:self.account,products:self.products,state,event};
+            let bytes=serde_json::to_vec(&r).map_err(io::Error::other)?;
+            if bytes.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
+            let mut opt=OpenOptions::new();opt.write(true).create_new(true);
+            #[cfg(unix)]opt.mode(0o600);
+            let mut f=opt.open(self.dir.join(filename(seq)))?;
+            f.write_all(&bytes)?;f.sync_all()?;File::open(&self.dir)?.sync_all()?;Ok(())
+        })();
+        match result{Ok(())=>{self.seq=seq;Ok(())},Err(e)=>{self.poisoned=true;self.recovery=[false;2];Err(e)}}
+    }
+    fn record(&mut self,event:Value)->io::Result<()>{self.append(self.seq.checked_add(1).ok_or_else(||err("journal sequence overflow"))?,event)}
+    // Persist only actual paper state changes, not every quote timestamp.
+    pub fn market(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence)->io::Result<Option<Trade>>{
+        self.healthy()?;let i=idx(a);let mut before=self.runtime.paper[i].clone();
+        let trade=self.runtime.market(a,v,q,now,p);
+        before.last_ns=self.runtime.paper[i].last_ns;
+        if serde_json::to_vec(&before).map_err(io::Error::other)?!=serde_json::to_vec(&self.runtime.paper[i]).map_err(io::Error::other)?{
+            self.record(json!({"kind":"paper_transition","asset":i,"trade":trade}))?;
+        }
+        Ok(trade)
+    }
+    // The supplied snapshot must come from a verified account reader.
+    // No recovered position is silently treated as flat.
+    pub fn verify_recovered_mock(&mut self,a:Asset,e:DemoEvidence,now:u64)->io::Result<bool>{
+        self.healthy()?;let i=idx(a);let l=&self.runtime.demo[i];
+        self.recovery[i]=e.account_verified&&e.isolated_10x&&e.product.asset==a&&e.product.id==l.product_id&&
+            e.snapshot_ns<=now&&now-e.snapshot_ns<=MAX_AGE_NS&&l.pending.is_none()&&!l.halted&&
+            e.position_lots==l.owned&&(l.owned==0||e.protection_verified);
+        Ok(self.recovery[i])
+    }
+    // Mock-only admission while Step 5/7 are incomplete. Recovered pending
+    // intents never enter this path, and cannot be resubmitted by this wrapper.
+    pub fn prepare_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,id:&str)->io::Result<Option<Prepared>>{
+        self.healthy()?;
+        if !self.recovery_ready()||!valid_id(id)||self.known_ids.contains(id){return Ok(None)}
+        let p=match self.runtime.prepare_mock(a,e,now,id,&self.dir){Ok(p)=>p,Err(e)=>{self.poisoned=true;self.recovery=[false;2];return Err(e)}};
+        if let Some(p)=&p{self.known_ids.insert(id.to_owned());self.record(json!({"kind":"intent_prepared","asset":idx(a),"id":id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro}))?;}
+        Ok(p)
+    }
+    pub fn reconcile_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,o:Option<&OrderEvidence>)->io::Result<Outcome>{
+        self.healthy()?;let i=idx(a);let old=self.runtime.demo[i].clone();let r=self.runtime.reconcile_mock(a,e,now,o);
+        if self.runtime.demo[i]!=old{self.record(json!({"kind":"mock_reconcile","asset":i,"outcome":format!("{r:?}"),"order":o}))?;}
+        if matches!(r,Outcome::PartialHalt|Outcome::IntegrityHalt){self.recovery[i]=false;}
+        Ok(r)
+    }
+    // Persist read-only exchange evidence before reporting resolution.
+    // Funding completeness is not inferred from an empty receipt list.
+    #[cfg(feature="testnet-execution")]
+    pub fn reconcile_verified(&mut self,a:Asset,e:&crate::demo_reconcile::Evidence,now:u64)->io::Result<Outcome>{
+        self.healthy()?;let i=idx(a);
+        if !e.isolated_verified||e.observed_ns>now||now-e.observed_ns>MAX_AGE_NS||e.order.product_id!=self.products[i]{return Ok(Outcome::Wait)}
+        let old=self.runtime.demo[i].clone();
+        let r=self.runtime.demo[i].reconcile(Some(&e.order),e.actual_lots,e.protection_verified);
+        if r==Outcome::Reconciled&&self.runtime.demo[i].owned==0&&self.runtime.demo[i].pending.is_none(){self.runtime.wallet.release_reconciled_flat(a,0,false);}
+        if self.runtime.demo[i]!=old{self.record(json!({"kind":"exchange_reconcile","asset":i,"outcome":format!("{r:?}"),"evidence":e}))?;}
+        if matches!(r,Outcome::PartialHalt|Outcome::IntegrityHalt){self.recovery[i]=false;}
+        Ok(r)
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;use crate::{demo_order::{Product,DemoQuote},leadlag_execution::{Direction,Terminal},leadlag_paper::{Terms,Funding,Mark}};
+    const T:u64=1_000_000_000;
+    fn dir()->PathBuf{let p=std::env::temp_dir().join(format!("hft-store-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));fs::create_dir(&p).unwrap();#[cfg(unix)]fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();p}
+    fn q(b:i64,a:i64,t:u64)->Quote{Quote{bid:b,ask:a,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t}}
+    fn paper(t:u64)->PaperEvidence{PaperEvidence{terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),funding:Some(Funding{at:t,due:3600*T,interval:3600*T,rate_ppm:100}),mark:Some(Mark{at:t,price:50_000_000_000})}}
+    fn ev(a:Asset,t:u64,owned:i32)->DemoEvidence{let (pid,p)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};DemoEvidence{product:Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:DemoQuote{quote:q(p,p+100_000,t),mark_micro:p,mark_at:t},account_verified:true,isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
+    fn open_signal(s:&mut DurableRuntime,t:u64){s.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,t)),t,paper(t)).unwrap();s.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,t)),t,paper(t)).unwrap();}
+    #[test]fn restart_keeps_pending_reserve_and_paper(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+        for a in [Asset::Btc,Asset::Eth]{assert!(s.verify_recovered_mock(a,ev(a,T,0),T).unwrap());}
+        open_signal(&mut s,T);assert!(s.prepare_mock(Asset::Btc,ev(Asset::Btc,T,0),T,"entry").unwrap().is_some());
+        let reserve=s.runtime().wallet.reserved();drop(s);
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert_eq!(s.runtime().wallet.reserved(),reserve);
+        assert_eq!(s.runtime().paper[0].entries,1);assert!(s.runtime().paper[0].position.is_some());
+        assert!(s.runtime().demo[0].pending.is_some());assert!(!s.recovery_ready());
+        assert!(s.prepare_mock(Asset::Btc,ev(Asset::Btc,T,0),T,"new").unwrap().is_none());
+        let o=OrderEvidence{id:"entry".into(),product_id:12,side:Direction::Buy,size:5,filled:5,reduce_only:false,terminal:Terminal::Filled};
+        assert_eq!(s.reconcile_mock(Asset::Btc,ev(Asset::Btc,T,5),T,Some(&o)).unwrap(),Outcome::Reconciled);
+        drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert_eq!(s.runtime().demo[0].owned,5);assert_eq!(s.runtime().wallet.reserved(),reserve);drop(s);
+        assert!(DurableRuntime::open(&d,43,[12,13]).is_err());fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn orphan_and_torn_record_fail_closed(){
+        let d=dir();drop(DurableRuntime::open(&d,42,[12,13]).unwrap());
+        fs::write(d.join("orphan.intent.json"),b"{}").unwrap();
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_err());fs::remove_file(d.join("orphan.intent.json")).unwrap();
+        fs::write(d.join(filename(1)),b"{").unwrap();assert!(DurableRuntime::open(&d,42,[12,13]).is_err());fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn no_snapshot_no_admission_and_no_old_signals(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();open_signal(&mut s,T);
+        assert!(s.prepare_mock(Asset::Btc,ev(Asset::Btc,T,0),T,"entry").unwrap().is_none());drop(s);
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        for a in [Asset::Btc,Asset::Eth]{s.verify_recovered_mock(a,ev(a,T,0),T).unwrap();}
+        assert!(s.prepare_mock(Asset::Btc,ev(Asset::Btc,T,0),T,"entry").unwrap().is_none());drop(s);fs::remove_dir_all(d).unwrap();
+    }
+}

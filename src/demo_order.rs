@@ -7,7 +7,7 @@ pub const SHARED_CAPITAL_MICRO:i64=100_000_000;
 // Single-owner admission budget. Reserve before issuing either asset's intent.
 // An unresolved intent retains its reservation until confirmed terminal and
 // reconciled. Never infer a release from a timeout or a failed HTTP response.
-#[derive(Default,Debug)]
+#[derive(Default,Debug,Clone,serde::Serialize,serde::Deserialize)]
 pub struct SharedWallet{reserved:[i64;2]}
 impl SharedWallet{
     pub fn reserve(&mut self,asset:Asset,amount:i64,available:i64)->bool{
