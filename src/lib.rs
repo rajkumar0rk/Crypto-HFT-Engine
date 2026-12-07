@@ -16,6 +16,7 @@ pub mod crossimpact;
 pub mod toxicity;
 pub mod leadlag;
 pub mod leadlag_execution;
+pub mod leadlag_paper;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
 
