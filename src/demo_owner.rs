@@ -55,10 +55,14 @@ impl Owner{
     // Every cycle starts from read-only reconciliation. Pending intents are
     // never resubmitted, even after a timeout, a restart or an expired quote.
     pub async fn cycle(&mut self,markets:[Option<Market>;2],id:&str)->R<Cycle>{
+        run_cycle(&mut self.state,&mut self.backend,|| markets,id,crate::journal::utc_ns).await
+    }
+    /// Reload public market evidence after private network checks, never extend freshness.
+    pub async fn cycle_fresh(&mut self, markets:impl FnOnce()->[Option<Market>;2],id:&str)->R<Cycle>{
         run_cycle(&mut self.state,&mut self.backend,markets,id,crate::journal::utc_ns).await
     }
 }
-async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:[Option<Market>;2],id:&str,clock:impl Fn()->std::io::Result<u64>)->R<Cycle>{
+async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:impl FnOnce()->[Option<Market>;2],id:&str,clock:impl Fn()->std::io::Result<u64>)->R<Cycle>{
         state.invalidate_recovery();
         for a in ASSETS{
             let i=idx(a);
@@ -80,6 +84,8 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:[
             let (owned,protected,isolated,at)=snapshots[idx(a)];
             if !isolated||!state.observe_recovery(a,owned,protected,at,now)?{return Ok(Cycle::WaitingForRecovery)}
         }
+        let markets=markets();
+        let now=clock()?;
         let mut fresh=false;
         for a in ASSETS{
             let i=idx(a);let Some(m)=markets[i].filter(|m|usable(*m,a,now))else{
@@ -137,16 +143,16 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:[
         #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();}
         let t=10_000_000_000;let a=Asset::Btc;let mut b=Mock{now:t,owned:[0;2],calls:0,terminal:None,unknown:true};
         let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
-        assert_eq!(run_cycle(&mut s,&mut b,[Some(market(a,t)),None],"entry",||Ok(t)).await.unwrap(),Cycle::UnknownRetained);
+        assert_eq!(run_cycle(&mut s,&mut b,|| [Some(market(a,t)),None],"entry",||Ok(t)).await.unwrap(),Cycle::UnknownRetained);
         assert_eq!(b.calls,1);assert!(s.runtime().demo[0].pending.is_some());assert_eq!(s.runtime().demo[0].owned,0);
         drop(s);
         let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
-        assert_eq!(run_cycle(&mut s,&mut b,[None,None],"never-retry",||Ok(t)).await.unwrap(),Cycle::Reconciled);
+        assert_eq!(run_cycle(&mut s,&mut b,|| [None,None],"never-retry",||Ok(t)).await.unwrap(),Cycle::Reconciled);
         assert_eq!(b.calls,1);assert_eq!(s.runtime().demo[0].owned,5);
         let mut m=market(a,t);m.signal=Signal::new(a,m.signal.delta,m.signal.delta,t).unwrap();b.unknown=false;
-        assert_eq!(run_cycle(&mut s,&mut b,[Some(m),None],"exit",||Ok(t)).await.unwrap(),Cycle::SubmittedNotFill);
+        assert_eq!(run_cycle(&mut s,&mut b,|| [Some(m),None],"exit",||Ok(t)).await.unwrap(),Cycle::SubmittedNotFill);
         assert_eq!(s.runtime().demo[0].owned,5);
-        assert_eq!(run_cycle(&mut s,&mut b,[None,None],"no-retry",||Ok(t)).await.unwrap(),Cycle::Reconciled);
+        assert_eq!(run_cycle(&mut s,&mut b,|| [None,None],"no-retry",||Ok(t)).await.unwrap(),Cycle::Reconciled);
         assert_eq!(b.calls,2);assert_eq!(s.runtime().demo[0].owned,0);assert_eq!(s.runtime().wallet.reserved(),0);
         let report=s.accounting_report();assert_eq!(report["assets"][0]["closed_receipt_pairs"],1);assert!(report["assets"][0]["net_e8"].is_null());
         drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert_eq!(s.accounting_report(),report);drop(s);std::fs::remove_dir_all(d).unwrap();

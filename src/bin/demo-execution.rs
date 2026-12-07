@@ -1,0 +1,77 @@
+//! Dedicated, explicitly armed Delta India Demo owner. No production writes.
+use crypto_hft_engine::{demo_owner::{Owner,Market,Cycle},demo_handoff::{read_collector,signal},
+    demo_order::DemoQuote,demo_market::DEMO_PUBLIC,leadlag::{Asset,MAX_AGE_NS},journal,status,execution::TESTNET};
+use serde_json::{json,Value};
+use std::{path::Path,time::Duration};
+type R<T>=Result<T,Box<dyn std::error::Error>>;
+
+fn demo_quote(v:&Value,a:Asset,now:u64)->Option<DemoQuote>{
+    if v["mode"]!="demo_public_read_only"||v["endpoint"]!=DEMO_PUBLIC||v["connected"]!=true||v["orders_enabled"]!=false{return None}
+    let t=v["updated_ns"].as_u64()?;
+    if t>now||now-t>MAX_AGE_NS{return None}
+    let name=if a==Asset::Btc{"BTC"}else{"ETH"};
+    let mut rows=v["assets"].as_array()?.iter().filter(|x|x["asset"]==name);
+    let row=rows.next()?;
+    if rows.next().is_some()||row["fresh"]!=true{return None}
+    let q:crypto_hft_engine::Quote=serde_json::from_value(row["quote"].clone()).ok()?;
+    let mark_micro=row["mark_micro"].as_i64()?;
+    let mark_at=row["mark_at_ns"].as_u64()?;
+    if q.bid<=0||q.ask<q.bid||q.bid_size<=0||q.ask_size<=0||q.exchange_ns>q.received_ns||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||
+       mark_micro<=0||mark_at>now||now-mark_at>MAX_AGE_NS{return None}
+    Some(DemoQuote{quote:q,mark_micro,mark_at})
+}
+fn markets(root:&Path)->[Option<Market>;2]{
+    let Some(p)=read_collector(&root.join("public/status.json"))else{return [None;2]};
+    let Some(d)=read_collector(&root.join("data/demo-public-market.json"))else{return [None;2]};
+    let Ok(now)=journal::utc_ns()else{return [None;2]};
+    [Asset::Btc,Asset::Eth].map(|a|Some(Market{signal:signal(&p,a,now)?,demo:demo_quote(&d,a,now)?}))
+}
+async fn run(root:&Path)->R<()>{
+    if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET)||std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo-only arm required".into())}
+    let out=root.join("data/demo-execution-status.json");
+    status::atomic_write(&out,&json!({"mode":"demo_execution","state":"connecting","orders_enabled":false,"updated_ns":journal::utc_ns()?}).to_string())?;
+    let mut owner=Owner::connect(&root.join("data/demo-execution-journal")).await?;
+    let mut backoff=5;
+    loop{
+        let id=format!("hft-{:016x}",journal::utc_ns()?);
+        let result=owner.cycle_fresh(||markets(root),&id).await;
+        let (state,enabled,halted)=match result{
+            Ok(Cycle::Halted)=>("halted",false,true),
+            Ok(Cycle::WaitingForRecovery)=>("waiting_for_recovery",false,false),
+            Ok(Cycle::WaitingForMarket)=>("waiting_for_market",false,false),
+            Ok(Cycle::UnknownRetained)=>("unknown_reconcile",false,false),
+            Ok(Cycle::SubmittedNotFill)=>("submitted_not_fill",false,false),
+            Ok(Cycle::Reconciled)=>("reconciled",false,false),
+            Ok(Cycle::NoIntent)=>("ready_no_intent",true,false),
+            Err(_)=>("cycle_error",false,false),
+        };
+        let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled}");
+        if halted{return Ok(())}
+        if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
+        tokio::time::sleep(Duration::from_secs(backoff)).await;
+    }
+}
+#[tokio::main(flavor="current_thread")]
+async fn main(){
+    let a=std::env::args().collect::<Vec<_>>();
+    if a.len()==2&&a[1]=="--help"{println!("demo-execution ROOT: explicitly armed Delta India Demo only");return}
+    if a.len()!=2{std::process::exit(2)}
+    if rustls::crypto::CryptoProvider::get_default().is_none()&&rustls::crypto::ring::default_provider().install_default().is_err(){std::process::exit(1)}
+    if run(Path::new(&a[1])).await.is_err(){eprintln!("DEMO_EXECUTION_FAILED; inspect readiness and journal locally");std::process::exit(1)}
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn rejects_missing_stale_or_non_demo_market(){
+        let t=10_000_000_000u64;
+        let q=crypto_hft_engine::Quote{bid:50000000000,ask:50001000000,bid_size:500000000,ask_size:500000000,exchange_ns:t,received_ns:t,sequence:1};
+        let mut v=json!({"mode":"demo_public_read_only","endpoint":DEMO_PUBLIC,"connected":true,"orders_enabled":false,"updated_ns":t,
+            "assets":[{"asset":"BTC","fresh":true,"quote":q,"mark_micro":50000000000i64,"mark_at_ns":t}]});
+        assert!(demo_quote(&v,Asset::Btc,t).is_some());
+        assert!(demo_quote(&v,Asset::Eth,t).is_none());
+        assert!(demo_quote(&v,Asset::Btc,t+MAX_AGE_NS+1).is_none());
+        v["connected"]=json!(false);assert!(demo_quote(&v,Asset::Btc,t).is_none());
+        v["connected"]=json!(true);v["endpoint"]=json!("production");assert!(demo_quote(&v,Asset::Btc,t).is_none());
+    }
+}
