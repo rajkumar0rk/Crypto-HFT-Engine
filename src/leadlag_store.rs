@@ -55,6 +55,17 @@ pub struct DurableRuntime{
     runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
     _owner:File,recovery:[bool;2],poisoned:bool,known_ids:HashSet<String>,
 }
+impl Drop for DurableRuntime{
+    fn drop(&mut self){
+        // Explicit unlock before closing. A concurrent fork can briefly
+        // retain the open file description despite close-on-exec. Unlocking
+        // the owner's description permits an immediate clean restart without
+        // weakening the exclusive lock while the runtime is alive.
+        if let Err(e)=fs2::FileExt::unlock(&self._owner){
+            eprintln!("Lead-Lag owner lock release failed: {}",e.kind());
+        }
+    }
+}
 impl DurableRuntime{
     // The caller supplies the expected account identity, never credentials.
     // Use a dedicated private directory; do not point at an old paper ledger.
@@ -172,6 +183,22 @@ impl DurableRuntime{
     fn paper(t:u64)->PaperEvidence{PaperEvidence{terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),funding:Some(Funding{at:t,due:3600*T,interval:3600*T,rate_ppm:100}),mark:Some(Mark{at:t,price:50_000_000_000})}}
     fn ev(a:Asset,t:u64,owned:i32)->DemoEvidence{let (pid,p)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};DemoEvidence{product:Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:DemoQuote{quote:q(p,p+100_000,t),mark_micro:p,mark_at:t},account_verified:true,isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
     fn open_signal(s:&mut DurableRuntime,t:u64){s.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,t)),t,paper(t)).unwrap();s.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,t)),t,paper(t)).unwrap();}
+    #[test]fn clean_shutdown_explicitly_releases_owner_lock(){
+        let d=dir();
+        for _ in 0..32{
+            let s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+            assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+            // A duplicate file descriptor models a temporarily inherited
+            // open description. Closing the owner alone is insufficient.
+            let inherited=s._owner.try_clone().unwrap();
+            drop(s);
+            let next=DurableRuntime::open(&d,42,[12,13]).unwrap();
+            drop(inherited);
+            assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+            drop(next);
+        }
+        fs::remove_dir_all(d).unwrap();
+    }
     #[test]fn restart_keeps_pending_reserve_and_paper(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
