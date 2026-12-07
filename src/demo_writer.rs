@@ -1,0 +1,171 @@
+//! Native testnet order transport. No automatic strategy wiring or CLI.
+//! Only called by an explicitly activated, single-owner runtime after
+//! recovery, account checks and margin reservations. CI uses mock transport.
+use crate::{demo_order::Prepared,leadlag::Asset,leadlag_execution::{Direction,Intent,Lane,LOTS},
+    execution::{Testnet,TESTNET,verify_preferences,verify_product,read_leverage}};
+use reqwest::Method;
+use serde_json::{json,Value};
+use std::{fs::{File,OpenOptions},io::{Read,Write},path::Path};
+#[cfg(unix)]use std::os::unix::fs::{OpenOptionsExt,PermissionsExt};
+type R<T>=Result<T,Box<dyn std::error::Error>>;
+#[derive(Debug,PartialEq,Eq)]
+pub enum Submission{Acknowledged{exchange_order_id:u64},Unknown}
+fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=32&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
+fn decimal(p:i64)->String{format!("{}.{:06}",p/1_000_000,p%1_000_000)}
+fn number(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
+fn symbol(asset:Asset)->&'static str{if asset==Asset::Btc{"BTCUSD"}else{"ETHUSD"}}
+fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
+    let i=&p.intent;
+    if pid==0||i.product_id!=pid||lane.product_id!=pid||lane.halted||lane.pending.as_ref()!=Some(i)||
+       i.before!=lane.owned||i.before.unsigned_abs()>LOTS as u32||!valid_id(&i.id)||
+       i.size<=0||i.size>LOTS||p.limit_micro<=0||p.valid_until_ns<now||
+       p.valid_until_ns-now>crate::leadlag::MAX_AGE_NS{return Err("unverified or expired Demo intent".into());}
+    let mut expected=json!({"product_id":pid,"size":i.size,"side":if i.side==Direction::Buy{"buy"}else{"sell"},
+        "order_type":"limit_order","limit_price":decimal(p.limit_micro),"time_in_force":"ioc","reduce_only":i.reduce_only,"client_order_id":i.id});
+    if i.reduce_only{
+        if p.stop_micro.is_some()||p.reserve_micro!=0||!((i.before>0&&i.side==Direction::Sell&&i.size==i.before)||(i.before<0&&i.side==Direction::Buy&&i.size==-i.before)){
+            return Err("invalid reduce-only intent".into())
+        }
+    }else{
+        let stop=p.stop_micro.filter(|s|*s>0).ok_or("missing native stop")?;
+        if i.before!=0||i.size!=LOTS||p.reserve_micro<=0||p.reserve_micro>100_000_000||
+           (i.side==Direction::Buy&&stop>=p.limit_micro)||(i.side==Direction::Sell&&stop<=p.limit_micro){return Err("invalid protected entry".into());}
+        expected["bracket_stop_loss_price"]=json!(decimal(stop));
+        expected["bracket_stop_trigger_method"]=json!("mark_price");
+    }
+    if p.body!=expected{return Err("Demo order payload differs from validated intent".into())}
+    Ok(())
+}
+fn verify_ack(v:&Value,i:&Intent,account:u64,asset:Asset)->Option<u64>{
+    let o=v.get("result")?;
+    if v.get("success")?.as_bool()!=Some(true)||number(o.get("user_id")?)!=Some(account)||
+       number(o.get("product_id")?)!=Some(i.product_id)||o.get("product_symbol")?.as_str()!=Some(symbol(asset))||
+       o.get("client_order_id")?.as_str()!=Some(i.id.as_str())||number(o.get("size")?)!=Some(i.size as u64)||
+       o.get("side")?.as_str()!=Some(if i.side==Direction::Buy{"buy"}else{"sell"})||
+       o.get("reduce_only")?.as_bool()!=Some(i.reduce_only){return None}
+    number(o.get("id")?).filter(|n|*n>0)
+}
+trait Transport{
+    async fn post(&mut self,body:&str)->R<Value>;
+}
+struct ExchangeTransport<'a>(&'a Testnet);
+impl Transport for ExchangeTransport<'_>{
+    async fn post(&mut self,body:&str)->R<Value>{self.0.request(Method::POST,"/v2/orders","",body).await}
+}
+// A distinct write-ahead submission record prevents duplicate POSTs even
+// if a previous response was lost. Never infer a fill from this record.
+async fn submit_once<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>)->R<Submission>{
+    validate(p,lane,pid,clock()?)?;
+    let path=dir.join(format!("{}.intent.json",p.intent.id));
+    let mut buf=Vec::new();File::open(path)?.take(4097).read_to_end(&mut buf)?;
+    if buf.len()>4096||serde_json::from_slice::<Intent>(&buf)?!=p.intent{return Err("durable intent mismatch".into())}
+    #[cfg(unix)]if std::fs::metadata(dir)?.permissions().mode()&0o077!=0{return Err("audit directory must be private".into())}
+    let path=dir.join(format!("{}.submission.jsonl",p.intent.id));
+    let mut opts=OpenOptions::new();opts.write(true).create_new(true);
+    #[cfg(unix)]opts.mode(0o600);
+    let mut audit=opts.open(path)?;
+    let body=p.body.to_string();
+    writeln!(audit,"{}",json!({"event":"prepared","client_order_id":p.intent.id,"endpoint":"delta-india-testnet","asset":symbol(asset),"body":p.body,"reserve_micro":p.reserve_micro,"valid_until_ns":p.valid_until_ns}))?;
+    audit.sync_all()?;File::open(dir)?.sync_all()?;
+    // After the durable write, check freshness again. A skipped request is
+    // still never reused: the owner reconciles or creates a new intent.
+    if clock()?>p.valid_until_ns{
+        writeln!(audit,"{}",json!({"event":"expired_before_post"}))?;audit.sync_all()?;
+        return Err("Demo quote expired before POST".into())
+    }
+    let outcome=match transport.post(&body).await{
+        Ok(v)=>verify_ack(&v,&p.intent,account,asset).map(|id|Submission::Acknowledged{exchange_order_id:id}).unwrap_or(Submission::Unknown),
+        Err(_)=>Submission::Unknown,
+    };
+    match outcome{
+        Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id}))?,
+        Submission::Unknown=>writeln!(audit,"{}",json!({"event":"unknown_reconcile_before_any_retry"}))?,
+    }
+    audit.sync_all()?;
+    Ok(outcome)
+}
+pub struct DemoWriter{transport:Testnet,account:u64,products:[u64;2]}
+impl DemoWriter{
+    /// Local runtime only. This method does not submit orders.
+    pub async fn connect()->R<Self>{
+        if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo-only endpoint required".into())}
+        if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo write gate closed".into())}
+        let id=|key:&str|->R<u64>{std::env::var(key).ok().and_then(|x|x.parse::<u64>().ok()).filter(|n|*n>0).ok_or_else(||"invalid expected account identity".into())};
+        let account=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
+        if account==main||account==other||main==other{return Err("account identity collision".into())}
+        let transport=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
+        let p=transport.request(Method::GET,"/v2/users/trading_preferences","","").await?;
+        let prefs=p.get("result").ok_or("missing account preferences")?;
+        verify_preferences(prefs,account)?;
+        // An absent margin-mode field is not evidence of isolated margin.
+        // Do not enable writes until Step 3 provides verified account evidence.
+        if prefs.get("margin_mode").and_then(Value::as_str)!=Some("isolated"){return Err("isolated margin not verified by Demo API".into())}
+        let mut products=[0;2];
+        for (index,(s,contract)) in [("BTCUSD",1000),("ETHUSD",10000)].into_iter().enumerate(){
+            let p=transport.request(Method::GET,&format!("/v2/products/{s}"),"","").await?;
+            let pid=verify_product(p.get("result").ok_or("missing product")?,s,contract)?;
+            let l=transport.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await?;
+            if read_leverage(&l,pid)?!=10.0{return Err("10x Demo leverage not verified".into())}
+            products[index]=pid;
+        }
+        if products[0]==products[1]{return Err("product identity collision".into())}
+        Ok(Self{transport,account,products})
+    }
+    /// Step 2 must provide the recovered, single-owner lane and verified
+    /// current market/position/protection/wallet evidence. This only transports
+    /// the already validated, persisted order. It never retries a submission.
+    pub async fn submit(&mut self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path)->R<Submission>{
+        if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo write gate closed".into())}
+        let pid=self.products[if asset==Asset::Btc{0}else{1}];
+        let mut transport=ExchangeTransport(&self.transport);
+        submit_once(&mut transport,asset,self.account,pid,p,lane,dir,crate::journal::utc_ns).await
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    use crate::{Quote,demo_order::{Product,DemoQuote}};
+    struct Mock{calls:u32,response:Option<Value>}
+    impl Transport for Mock{async fn post(&mut self,_:&str)->R<Value>{self.calls+=1;self.response.take().ok_or_else(||"mock timeout".into())}}
+    fn fixture(asset:Asset)->(Prepared,Lane){
+        let pid=if asset==Asset::Btc{12}else{13};let price=if asset==Asset::Btc{50_000_000_000}else{2_000_000_000};
+        let i=Intent{id:"test-1".into(),product_id:pid,side:Direction::Buy,size:5,reduce_only:false,before:0};
+        let q=Quote{bid:price,ask:price+100_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:1,received_ns:1,sequence:1};
+        let p=Product{asset,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590}.prepare(&i,DemoQuote{quote:q,mark_micro:price,mark_at:1},1,100_000_000).unwrap();
+        (p,Lane::new(pid).unwrap())
+    }
+    fn dir()->std::path::PathBuf{
+        let d=std::env::temp_dir().join(format!("hft-writer-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        std::fs::create_dir(&d).unwrap();
+        #[cfg(unix)]std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();
+        d
+    }
+    fn ack(asset:Asset,pid:u64)->Value{json!({"success":true,"result":{"id":77,"user_id":42,"product_id":pid,"product_symbol":symbol(asset),"client_order_id":"test-1","size":5,"side":"buy","reduce_only":false}})}
+    #[tokio::test]async fn btc_eth_ack_not_fill_and_no_duplicate(){
+        for a in [Asset::Btc,Asset::Eth]{
+            let (p,mut l)=fixture(a);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
+            let mut m=Mock{calls:0,response:Some(ack(a,l.product_id))};
+            assert_eq!(submit_once(&mut m,a,42,l.product_id,&p,&l,&d,||Ok(1)).await.unwrap(),Submission::Acknowledged{exchange_order_id:77});
+            assert!(l.pending.is_some());assert_eq!(l.owned,0);
+            assert!(submit_once(&mut m,a,42,l.product_id,&p,&l,&d,||Ok(1)).await.is_err());assert_eq!(m.calls,1);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+    #[tokio::test]async fn timeout_and_foreign_ack_remain_unknown(){
+        for response in [None,Some(ack(Asset::Btc,13))]{
+            let (p,mut l)=fixture(Asset::Btc);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
+            let mut m=Mock{calls:0,response};
+            assert_eq!(submit_once(&mut m,Asset::Btc,42,12,&p,&l,&d,||Ok(1)).await.unwrap(),Submission::Unknown);
+            assert!(l.pending.is_some());assert!(submit_once(&mut m,Asset::Btc,42,12,&p,&l,&d,||Ok(1)).await.is_err());assert_eq!(m.calls,1);
+            std::fs::remove_dir_all(d).unwrap();
+        }
+    }
+    #[tokio::test]async fn stale_tampered_or_unpersisted_never_post(){
+        let (mut p,mut l)=fixture(Asset::Eth);let d=dir();let mut m=Mock{calls:0,response:None};
+        assert!(submit_once(&mut m,Asset::Eth,42,13,&p,&l,&d,||Ok(1)).await.is_err());
+        l.persist_intent(p.intent.clone(),&d).unwrap();
+        assert!(submit_once(&mut m,Asset::Eth,42,13,&p,&l,&d,||Ok(p.valid_until_ns+1)).await.is_err());
+        p.body["cancel_orders_accepted"]=json!(true);
+        assert!(submit_once(&mut m,Asset::Eth,42,13,&p,&l,&d,||Ok(1)).await.is_err());
+        assert_eq!(m.calls,0);std::fs::remove_dir_all(d).unwrap();
+    }
+}

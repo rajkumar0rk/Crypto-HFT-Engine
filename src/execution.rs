@@ -13,7 +13,7 @@ pub fn sign(secret:&[u8],method:&str,ts:&str,path:&str,query:&str,body:&str)->St
     for b in tag.as_ref(){use std::fmt::Write;let _=write!(out,"{b:02x}");}out
 }
 fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
-fn verify_preferences(v:&Value,expected:u64)->R<()>{
+pub(crate) fn verify_preferences(v:&Value,expected:u64)->R<()>{
     let id=v.get("user_id").and_then(|x|x.as_u64().or_else(||x.as_str()?.parse().ok()));
     if id!=Some(expected){return Err("Demo account identity mismatch".into());}
     if v.get("default_auto_topup").and_then(Value::as_bool)!=Some(false){return Err("disable Demo auto margin topup first".into());}
@@ -31,12 +31,12 @@ fn verify_no_orders(v:&Value)->R<()>{
     if v.get("meta").and_then(|m|m.get("after")).is_some_and(|a|!a.is_null()&&a.as_str()!=Some("")){return Err("order pagination not verified".into());}
     Ok(())
 }
-fn verify_product(v:&Value,symbol:&str,contract:i64)->R<u64>{
+pub(crate) fn verify_product(v:&Value,symbol:&str,contract:i64)->R<u64>{
     if v.get("symbol").and_then(Value::as_str)!=Some(symbol)||v.get("trading_status").and_then(Value::as_str)!=Some("operational")
        ||v.get("contract_value").and_then(number)!=Some(contract as f64/1_000_000.0){return Err("Demo product contract mismatch".into());}
     v.get("id").and_then(Value::as_u64).filter(|x|*x>0).ok_or_else(||"invalid product id".into())
 }
-fn read_leverage(v:&Value,pid:u64)->R<f64>{
+pub(crate) fn read_leverage(v:&Value,pid:u64)->R<f64>{
     let p=v.get("result").ok_or("missing leverage result")?;
     if p.get("product_id").and_then(Value::as_u64)!=Some(pid){return Err("leverage product identity mismatch".into());}
     p.get("leverage").and_then(number).filter(|x|*x>0.0).ok_or_else(||"invalid leverage response".into())
@@ -54,9 +54,9 @@ impl Testnet{
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
         Self::new(key,secret)
     }
-    fn new(key:String,secret:String)->R<Self>{
+    pub(crate) fn new(key:String,secret:String)->R<Self>{
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
-        let client=Client::builder().https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(1).tcp_nodelay(true).build()?;
+        let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(1).tcp_nodelay(true).build()?;
         Ok(Self{client,key,secret})
     }
     /// Local operator invokes this check. No trade orders. The optional setup changes only order leverage.
@@ -112,7 +112,7 @@ impl Testnet{
         }
         Ok(json!({"result":if set_leverage{"DEMO_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":false,"operator_must_confirm_isolated":true,"orders_submitted":0}))
     }
-    async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
+    pub(crate) async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
         let sig=sign(self.secret.as_bytes(),method.as_str(),&ts,path,query,body);
         let mut response=self.client.request(method,format!("{TESTNET}{path}{query}")).header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("User-Agent","crypto-hft-testnet").header("Content-Type","application/json").header("Accept","application/json").body(body.to_owned()).send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
