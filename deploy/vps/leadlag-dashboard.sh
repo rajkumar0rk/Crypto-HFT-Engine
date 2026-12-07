@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+run="$1"
+[[ "$run" =~ ^[0-9]+$ && "$(hostname -s)" == delta-demo-trading ]]
+root="$HOME/.local/share/crypto-hft-engine"
+systemctl --user is-active crypto-hft-engine-leadlag-paper.service
+package="$HOME/.hft-dashboard-$run.tar.gz"
+stage=$(mktemp -d)
+trap 'rm -rf "$stage";rm -f "$package"' EXIT
+tar -xzf "$package" -C "$stage"
+install -m 0700 "$stage/leadlag/dashboard_export.py" "$root/bin/leadlag-dashboard-export.py"
+python3 "$root/bin/leadlag-dashboard-export.py" "$root"
+cp "$root/public/index.html" "$root/public/index.before-leadlag-$run.html"
+install -m 0644 "$stage/deploy/vps/index.html" "$root/public/index.html.tmp"
+mv "$root/public/index.html.tmp" "$root/public/index.html"
+units="$HOME/.config/systemd/user"
+cat >"$units/crypto-hft-engine-leadlag-dashboard.service" <<EOF
+[Unit]
+Description=Read-only Lead-Lag dashboard status
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 $root/bin/leadlag-dashboard-export.py $root
+Nice=15
+CPUQuota=10%
+MemoryMax=48M
+NoNewPrivileges=yes
+UMask=0077
+EOF
+cat >"$units/crypto-hft-engine-leadlag-dashboard.timer" <<EOF
+[Unit]
+Description=Refresh Lead-Lag status
+[Timer]
+OnBootSec=3s
+OnUnitActiveSec=5s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+EOF
+systemctl --user daemon-reload
+systemctl --user enable --now crypto-hft-engine-leadlag-dashboard.timer
+for n in $(seq 1 12); do
+  if python3 - <<'PY'
+import json,urllib.request,time
+with urllib.request.urlopen("http://127.0.0.1:18765/leadlag.json",timeout=2) as f:s=json.load(f)
+assert time.time()-s["updated_ms"]/1000<20
+assert len(s["strategies"])==2 and all(x["paper_state"]!="unavailable" for x in s["strategies"])
+assert not s["actual_order_submission_enabled"]
+print("LEADLAG_DASHBOARD_VERIFIED",json.dumps(s))
+PY
+  then break;fi
+  if [[ "$n" == 12 ]];then exit 4;fi
+  sleep 2
+done
+for u in collector worker dashboard leadlag-paper; do systemctl --user is-active "crypto-hft-engine-$u.service";done
