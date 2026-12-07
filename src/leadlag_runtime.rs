@@ -43,6 +43,13 @@ impl Runtime{
         else{for asset in [Asset::Btc,Asset::Eth]{let i=idx(asset);out[i]=self.market(asset,venue,None,now,evidence[i]);}}
         out
     }
+    /// Consume already decoded production quotes without executing paper
+    /// accounting twice. A missing quote explicitly invalidates the signal.
+    pub(crate) fn update_signal_only(&mut self,a:Asset,b:Option<Quote>,d:Option<Quote>,now:u64){
+        let i=idx(a);
+        self.signal[i]=Signal::new(a,match b{Some(q)=>q,None=>{self.signal[i]=None;return}},
+            match d{Some(q)=>q,None=>{self.signal[i]=None;return}},now).map(|s|(s,s.evaluate()));
+    }
     pub fn candidate(&self,a:Asset,now:u64)->Option<(Action,Action)>{
         let i=idx(a);let(s,r)=self.signal[i]?;Signal::new(a,s.binance,s.delta,now)?;
         Some((r.for_position(self.paper[i].position.as_ref().map(|p|p.side)),r.for_position(self.demo[i].position())))

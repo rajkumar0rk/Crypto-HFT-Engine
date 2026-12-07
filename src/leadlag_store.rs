@@ -161,16 +161,33 @@ impl DurableRuntime{
         if matches!(r,Outcome::PartialHalt|Outcome::IntegrityHalt){self.recovery[i]=false;}
         Ok(r)
     }
+    /// Shared signal handoff, not a second production socket. This updates
+    /// only the signal cache, never the independent paper account.
+    pub fn shared_signal(&mut self,a:Asset,b:Option<Quote>,d:Option<Quote>,now:u64)->io::Result<()>{
+        self.healthy()?;
+        self.runtime.update_signal_only(a,b,d,now);
+        Ok(())
+    }
     // Persist read-only exchange evidence before reporting resolution.
     // Funding completeness is not inferred from an empty receipt list.
     #[cfg(feature="testnet-execution")]
     pub fn reconcile_verified(&mut self,a:Asset,e:&crate::demo_reconcile::Evidence,now:u64)->io::Result<Outcome>{
         self.healthy()?;let i=idx(a);
         if !e.isolated_verified||e.observed_ns>now||now-e.observed_ns>MAX_AGE_NS||e.order.product_id!=self.products[i]{return Ok(Outcome::Wait)}
+        // Do not advance owned quantity if the receipts cannot account for
+        // every reported filled lot. Persist raw verified evidence alongside
+        // the normalized leg; GST and complete funding remain unknown here.
+        let leg=if e.order.filled==0{
+            if !e.fills.is_empty(){return Ok(Outcome::Wait)}
+            None
+        }else{
+            let Some(l)=crate::demo_accounting::Leg::from_evidence(e)else{return Ok(Outcome::Wait)};
+            Some(l)
+        };
         let old=self.runtime.demo[i].clone();
         let r=self.runtime.demo[i].reconcile(Some(&e.order),e.actual_lots,e.protection_verified);
         if r==Outcome::Reconciled&&self.runtime.demo[i].owned==0&&self.runtime.demo[i].pending.is_none(){self.runtime.wallet.release_reconciled_flat(a,0,false);}
-        if self.runtime.demo[i]!=old{self.record(json!({"kind":"exchange_reconcile","asset":i,"outcome":format!("{r:?}"),"evidence":e}))?;}
+        if self.runtime.demo[i]!=old{self.record(json!({"kind":"exchange_reconcile","asset":i,"outcome":format!("{r:?}"),"evidence":e,"accounting_leg":leg,"gst_verified":false,"funding_complete":false}))?;}
         if matches!(r,Outcome::PartialHalt|Outcome::IntegrityHalt){self.recovery[i]=false;}
         Ok(r)
     }

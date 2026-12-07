@@ -60,6 +60,39 @@ impl Testnet{
         Ok(Self{client,key,secret})
     }
     /// Local operator invokes this check. No trade orders. The optional setup changes only order leverage.
+    /// Local operator read-only account snapshot. No write gate, POST,
+    /// cancellation, leverage change, or credential disclosure.
+    pub async fn demo_readiness()->R<Value>{
+        if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("explicit Demo endpoint required".into())}
+        let id=|key:&str|->R<u64>{std::env::var(key).ok().and_then(|s|s.parse::<u64>().ok()).filter(|n|*n>0).ok_or_else(||"invalid expected account identity".into())};
+        let expected=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
+        if expected==main||expected==other||main==other{return Err("account identity collision".into())}
+        let t=Self::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
+        let p=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
+        let prefs=p.get("result").ok_or("missing preferences result")?;verify_preferences(prefs,expected)?;
+        let isolated=prefs.get("margin_mode").and_then(Value::as_str)==Some("isolated");
+        let positions=t.request(Method::GET,"/v2/positions/margined","","").await?;
+        let orders=t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=100","").await?;
+        let flat=verify_flat(&positions).is_ok();let no_orders=verify_no_orders(&orders).is_ok();
+        let wallet=t.request(Method::GET,"/v2/wallet/balances","","").await?;
+        let usd=wallet.get("result").and_then(Value::as_array).ok_or("wallet response invalid")?.iter().filter(|v|v.get("asset_symbol").and_then(Value::as_str)==Some("USD")).collect::<Vec<_>>();
+        if usd.len()!=1{return Err("USD wallet identity unavailable".into())}
+        let available=usd[0].get("available_balance").and_then(number).filter(|x|x.is_finite()&&*x>=0.0).ok_or("USD balance unavailable")?;
+        let mut products=Vec::new();let mut all_ten=true;let mut ids=Vec::new();
+        for (symbol,contract) in [("BTCUSD",1000),("ETHUSD",10000)]{
+            let p=t.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await?;
+            let pid=verify_product(p.get("result").ok_or("missing product result")?,symbol,contract)?;
+            ids.push(pid);
+            let l=t.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await?;
+            let leverage=read_leverage(&l,pid)?;all_ten&=leverage==10.0;
+            products.push(json!({"symbol":symbol,"product_id":pid,"leverage":leverage}));
+        }
+        if ids[0]==ids[1]{return Err("product identity collision".into())}
+        Ok(json!({"mode":"demo_read_only","account_identity_verified":true,"isolated_verified":isolated,
+            "flat_verified":flat,"no_active_orders_verified":no_orders,"available_usd":available,"products":products,
+            "flat_start_checks_passed":isolated&&flat&&no_orders&&all_ten&&available>=100.0,
+            "orders_enabled":false,"orders_submitted":0}))
+    }
     pub async fn demo_preflight()->R<Value>{Self::demo_check(false).await}
     pub async fn demo_setup_leverage()->R<Value>{Self::demo_check(true).await}
     async fn demo_check(set_leverage:bool)->R<Value>{

@@ -178,7 +178,7 @@ impl Observer{
             let rules=fresh.map(|s|s.evaluate());
             let flat=rules.map(|r|format!("{:?}",r.flat));
             serde_json::json!({"asset":if i==0{"BTC"}else{"ETH"},"quote_updates":self.updates[i],"valid_pairs":self.valid_pairs[i],
-                "fresh":fresh.is_some(),"flat_candidate":flat,"long_candidate":rules.map(|r|format!("{:?}",r.long)),"short_candidate":rules.map(|r|format!("{:?}",r.short)),"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000)})
+                "fresh":fresh.is_some(),"flat_candidate":flat,"long_candidate":rules.map(|r|format!("{:?}",r.long)),"short_candidate":rules.map(|r|format!("{:?}",r.short)),"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000),"shared_quote_pair":fresh.map(|s|serde_json::json!({"binance":s.binance,"delta":s.delta,"observed_ns":s.observed_ns}))})
         }).collect::<Vec<_>>();
         serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":self.shadow.authoritative(),
             "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
