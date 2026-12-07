@@ -170,11 +170,13 @@ impl Observer{
     pub fn report(&self,now:u64)->serde_json::Value{
         let rows=[Asset::Btc,Asset::Eth].into_iter().enumerate().map(|(i,asset)|{
             let fresh=self.last[i].and_then(|s|Signal::new(asset,s.binance,s.delta,now));
-            let flat=fresh.map(|s|format!("{:?}",s.evaluate().flat));
+            let rules=fresh.map(|s|s.evaluate());
+            let flat=rules.map(|r|format!("{:?}",r.flat));
             serde_json::json!({"asset":if i==0{"BTC"}else{"ETH"},"quote_updates":self.updates[i],"valid_pairs":self.valid_pairs[i],
-                "fresh":fresh.is_some(),"flat_candidate":flat,"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000)})
+                "fresh":fresh.is_some(),"flat_candidate":flat,"long_candidate":rules.map(|r|format!("{:?}",r.long)),"short_candidate":rules.map(|r|format!("{:?}",r.short)),"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000)})
         }).collect::<Vec<_>>();
         serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":false,
+            "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":false,"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
             "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows})
     }
 }
@@ -188,6 +190,10 @@ impl Observer{
         assert_eq!(report["assets"][0]["fresh"],false);
         assert_eq!(report["assets"][1]["fresh"],true);
         assert_eq!(report["assets"][1]["flat_candidate"],"OpenLong");
+        assert_eq!(report["assets"][1]["long_candidate"],"Hold");
+        assert_eq!(report["assets"][1]["short_candidate"],"CloseShort");
+        assert_eq!(report["execution_readiness"]["live_execution_wired"],false);
+        assert_eq!(report["execution_readiness"]["authenticated_demo_verified"],false);
         assert_eq!(o.report(t+MAX_AGE_NS+1)["assets"][1]["fresh"],false);
         o.observe(1,t+1,b"",t+1);
         assert_eq!(o.report(t+1)["assets"][1]["fresh"],false);

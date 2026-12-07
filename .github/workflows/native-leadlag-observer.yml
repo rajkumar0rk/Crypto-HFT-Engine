@@ -1,4 +1,4 @@
-name: Deploy read-only native shared Lead-Lag observer
+name: Step 7 guarded native Lead-Lag dashboard and observer deployment
 on:
   push:
     branches: [main]
@@ -20,9 +20,9 @@ jobs:
         run: |
           cargo generate-lockfile
           cargo test --locked
-          cargo build --locked --release --bin crypto-hft-engine --bin leadlag-bench
+          cargo build --locked --release --bin crypto-hft-engine --bin leadlag-bench --bin leadlag-runtime-bench
           mkdir package
-          cp target/release/crypto-hft-engine target/release/leadlag-bench deploy/vps/index.html package/
+          cp target/release/crypto-hft-engine target/release/leadlag-bench target/release/leadlag-runtime-bench deploy/vps/index.html package/
           (cd package && sha256sum * > SHA256SUMS)
           tar -czf hft.tar.gz -C package .
       - name: Guarded read-only observer deployment

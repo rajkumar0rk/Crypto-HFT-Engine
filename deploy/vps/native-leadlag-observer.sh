@@ -18,6 +18,7 @@ trap 'rm -rf "$stage"; rm -f "$package"' EXIT
 tar -xzf "$package" -C "$stage"
 (cd "$stage" && sha256sum -c SHA256SUMS)
 "$stage/leadlag-bench" 1000000
+/usr/bin/time -v "$stage/leadlag-runtime-bench" 1000000
 paperpid=$(systemctl --user show crypto-hft-engine-leadlag-paper.service -p MainPID --value)
 backup="$root/backup-before-native-observer-$run"
 mkdir "$backup"
@@ -56,8 +57,11 @@ assert len(s["strategies"])==len(b["strategies"])==10 and s["retired_configurati
 assert all(any(x["strategy"]==y["strategy"] and x["entries"]>=y["entries"] and x["closed"]>=y["closed"] for x in s["strategies"]) for y in b["strategies"])
 n=s["native_leadlag"]
 assert n["mode"]=="read_only_native_observer" and not n["orders_enabled"]
+e=n["execution_readiness"]
+assert e["activation"]=="disabled" and e["live_execution_wired"] is False and e["authenticated_demo_verified"] is False
+assert e["wallet_usd"]==100 and e["lots_per_asset"]==5 and e["leverage"]==10
 assert [x["asset"] for x in n["assets"]]==["BTC","ETH"]
-assert all(x["fresh"] and x["valid_pairs"]>0 for x in n["assets"])
+assert all(x["fresh"] and x["valid_pairs"]>0 and x["long_candidate"] is not None and x["short_candidate"] is not None for x in n["assets"])
 print("NATIVE_OBSERVER_VERIFIED",json.dumps(n))
 PY
     then ok=1;break;fi
@@ -65,10 +69,12 @@ done
 [[ "$ok" == 1 ]]
 install -m 0644 "$stage/index.html" "$root/public/index.html.new"
 mv "$root/public/index.html.new" "$root/public/index.html"
-curl -fsS --max-time 5 http://127.0.0.1:18765/ | grep -q 'nativerows'
+curl -fsS --max-time 5 http://127.0.0.1:18765/ > "$stage/dashboard-check.html"
+grep -q 'nativerows' "$stage/dashboard-check.html"
+grep -q 'executionreadiness' "$stage/dashboard-check.html"
 curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c 'import sys,json;assert len(json.load(sys.stdin)["strategies"])==2'
 [[ "$paperpid" == "$(systemctl --user show crypto-hft-engine-leadlag-paper.service -p MainPID --value)" ]]
 for u in collector worker dashboard leadlag-paper; do systemctl --user is-active "crypto-hft-engine-$u.service"; done
 printf '%s\n' "$commit" >"$root/DEPLOYED_COMMIT"
 trap - ERR
-echo "NATIVE_OBSERVER_DEPLOYED: paper balances preserved, old leadlag paper process unchanged; no order writes"
+echo "STEP7_READ_ONLY_DEPLOYED: paper balances preserved, old leadlag paper process unchanged; authenticated Demo runtime not activated; no order writes"
