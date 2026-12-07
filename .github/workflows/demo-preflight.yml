@@ -1,4 +1,4 @@
-name: Install native read-only Demo preflight
+name: Install Demo account setup and preflight
 on:
   push:
     branches: [main]
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
-      - name: Build and test read-only tool
+      - name: Build and test local setup tool
         run: |
           cargo test --features testnet-execution
           cargo build --release --features testnet-execution --bin demo-preflight

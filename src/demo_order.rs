@@ -3,6 +3,26 @@
 use crate::{Quote,leadlag::{Asset,MAX_AGE_NS},leadlag_execution::{Intent,Direction,LOTS,OrderEvidence,Terminal}};
 use serde_json::{Value,json};
 const SCALE:i128=1_000_000;
+pub const SHARED_CAPITAL_MICRO:i64=100_000_000;
+// Single-owner admission budget. Reserve before issuing either asset's intent.
+// An unresolved intent retains its reservation until confirmed terminal and
+// reconciled. Never infer a release from a timeout or a failed HTTP response.
+#[derive(Default,Debug)]
+pub struct SharedWallet{reserved:[i64;2]}
+impl SharedWallet{
+    pub fn reserve(&mut self,asset:Asset,amount:i64,available:i64)->bool{
+        let i=if asset==Asset::Btc{0}else{1};
+        if amount<=0||self.reserved[i]!=0{return false}
+        let Some(total)=self.reserved[0].checked_add(self.reserved[1]).and_then(|n|n.checked_add(amount))else{return false};
+        if total>SHARED_CAPITAL_MICRO||total>available{return false}
+        self.reserved[i]=amount;true
+    }
+    pub fn release_reconciled_flat(&mut self,asset:Asset,owned:i32,pending:bool)->bool{
+        if owned!=0||pending{return false}
+        self.reserved[if asset==Asset::Btc{0}else{1}]=0;true
+    }
+    pub fn reserved(&self)->i64{self.reserved[0]+self.reserved[1]}
+}
 fn id_ok(s:&str)->bool{!s.is_empty()&&s.len()<=32&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn down(p:i128,t:i128)->i128{p/t*t}
 fn up(p:i128,t:i128)->i128{(p+t-1)/t*t}
@@ -86,6 +106,17 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
     fn prod(asset:Asset)->Product{Product{asset,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590}}
     fn quote(p:i64)->DemoQuote{DemoQuote{quote:Quote{bid:p,ask:p+100_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:1,received_ns:1,sequence:1},mark_micro:p,mark_at:1}}
     fn i(side:Direction,before:i32,reduce_only:bool)->Intent{Intent{id:"test-1".into(),product_id:12,side,size:5,reduce_only,before}}
+    #[test]fn shared_wallet_cannot_double_spend(){
+        let mut w=SharedWallet::default();
+        assert!(w.reserve(Asset::Btc,60_000_000,100_000_000));
+        assert!(!w.reserve(Asset::Eth,50_000_000,100_000_000));
+        assert!(w.reserve(Asset::Eth,40_000_000,100_000_000));
+        assert_eq!(w.reserved(),100_000_000);
+        assert!(!w.release_reconciled_flat(Asset::Btc,0,true));
+        assert!(!w.release_reconciled_flat(Asset::Btc,5,false));
+        assert!(w.release_reconciled_flat(Asset::Btc,0,false));
+        assert_eq!(w.reserved(),40_000_000);
+    }
     #[test]fn both_assets_protected_bounded_entry(){
         for (a,p) in [(Asset::Btc,50_000_000_000),(Asset::Eth,2_000_000_000)]{
             for side in [Direction::Buy,Direction::Sell]{

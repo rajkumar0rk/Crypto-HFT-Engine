@@ -36,6 +36,11 @@ fn verify_product(v:&Value,symbol:&str,contract:i64)->R<u64>{
        ||v.get("contract_value").and_then(number)!=Some(contract as f64/1_000_000.0){return Err("Demo product contract mismatch".into());}
     v.get("id").and_then(Value::as_u64).filter(|x|*x>0).ok_or_else(||"invalid product id".into())
 }
+fn read_leverage(v:&Value,pid:u64)->R<f64>{
+    let p=v.get("result").ok_or("missing leverage result")?;
+    if p.get("product_id").and_then(Value::as_u64)!=Some(pid){return Err("leverage product identity mismatch".into());}
+    p.get("leverage").and_then(number).filter(|x|*x>0.0).ok_or_else(||"invalid leverage response".into())
+}
 fn id_valid(id:&str)->bool{!id.is_empty()&&id.len()<=32&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<String>{
     if !id_valid(id)||fixed(price,6).filter(|p|*p>0).is_none(){return Err("invalid id or limit price".into());}
@@ -54,8 +59,10 @@ impl Testnet{
         let client=Client::builder().https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(1).tcp_nodelay(true).build()?;
         Ok(Self{client,key,secret})
     }
-    /// Local operator invokes this read-only check. Never log account IDs or credentials.
-    pub async fn demo_preflight()->R<Value>{
+    /// Local operator invokes this check. No trade orders. The optional setup changes only order leverage.
+    pub async fn demo_preflight()->R<Value>{Self::demo_check(false).await}
+    pub async fn demo_setup_leverage()->R<Value>{Self::demo_check(true).await}
+    async fn demo_check(set_leverage:bool)->R<Value>{
         if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("explicit Demo endpoint required".into());}
         let id=|name:&str|->R<u64>{let v=std::env::var(name).map_err(|_|"missing expected account identity")?.parse::<u64>().map_err(|_|"invalid expected account identity")?;if v==0{return Err("invalid expected account identity".into())}Ok(v)};
         let expected=id("EXPECTED_DELTA_ACCOUNT_ID")?;
@@ -70,22 +77,40 @@ impl Testnet{
         verify_flat(&positions)?;
         let orders=t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=50","").await?;
         verify_no_orders(&orders)?;
-        let mut products=Vec::new();
-        for (symbol,contract) in [("BTCUSD",1000),("ETHUSD",10000)]{
-            let p=t.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await?;
-            let p=p.get("result").ok_or("missing product result")?;
-            let pid=verify_product(p,symbol,contract)?;
-            let l=t.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await?;
-            if l.get("result").and_then(|x|x.get("leverage")).and_then(number)!=Some(10.0){return Err("set both Demo products to 10x first".into());}
-            products.push(json!({"symbol":symbol,"contract_verified":true,"leverage":10}));
-        }
         let wallet=t.request(Method::GET,"/v2/wallet/balances","","").await?;
         let rows=wallet.get("result").and_then(Value::as_array).ok_or("wallet response invalid")?;
         let usd=rows.iter().filter(|x|x.get("asset_symbol").and_then(Value::as_str)==Some("USD")).collect::<Vec<_>>();
         if usd.len()!=1{return Err("USD wallet not verified".into());}
         let available=usd[0].get("available_balance").and_then(number).ok_or("USD available balance not verified")?;
-        if available<200.0{return Err("Demo USD available balance below configured combined allocation of 200".into());}
-        Ok(json!({"result":"DEMO_READ_ONLY_CHECK_PASSED","account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"margin_mode_verified":false,"operator_must_confirm_isolated":true,"orders_submitted":0}))
+        if available<100.0{return Err("Demo USD available balance below configured shared allocation of 100".into());}
+        // Validate both products before making either change.
+        let mut verified=Vec::new();
+        for (symbol,contract) in [("BTCUSD",1000),("ETHUSD",10000)]{
+            let p=t.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await?;
+            let pid=verify_product(p.get("result").ok_or("missing product result")?,symbol,contract)?;
+            let path=format!("/v2/products/{pid}/orders/leverage");
+            let l=t.request(Method::GET,&path,"","").await?;
+            let leverage=read_leverage(&l,pid)?;
+            verified.push((symbol,pid,path,leverage));
+        }
+        if verified[0].1==verified[1].1{return Err("Demo product identity collision".into());}
+        let mut products=Vec::new();
+        for (symbol,pid,path,old) in verified{
+            if old!=10.0{
+                if !set_leverage{return Err(format!("{symbol} current leverage {old}x; use the local --set-leverage command to configure 10x").into());}
+                // Recheck identity and flat state immediately before each setting change.
+                let prefs=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
+                verify_preferences(prefs.get("result").ok_or("missing preferences result")?,expected)?;
+                verify_flat(&t.request(Method::GET,"/v2/positions/margined","","").await?)?;
+                verify_no_orders(&t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=50","").await?)?;
+                let body=json!({"leverage":10}).to_string();
+                t.request(Method::POST,&path,"",&body).await.map_err(|_|format!("{symbol} leverage change failed or uncertain; run --check to inspect current settings before retrying"))?;
+            }
+            let l=t.request(Method::GET,&path,"","").await?;
+            if read_leverage(&l,pid)?!=10.0{return Err(format!("{symbol} 10x leverage not verified").into());}
+            products.push(json!({"symbol":symbol,"contract_verified":true,"leverage":10,"changed":old!=10.0}));
+        }
+        Ok(json!({"result":if set_leverage{"DEMO_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":false,"operator_must_confirm_isolated":true,"orders_submitted":0}))
     }
     async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
@@ -144,6 +169,11 @@ impl Testnet{
         assert!(verify_no_orders(&json!({"result":[]})).is_ok());
         assert!(verify_no_orders(&json!({"result":[],"meta":{"after":"cursor"}})).is_err());
         assert!(verify_product(&json!({"id":4,"symbol":"ETHUSD","trading_status":"operational","contract_value":"0.01"}),"ETHUSD",10000).is_ok());
+    }
+    #[test]fn leverage_evidence_must_match_product(){
+        assert_eq!(read_leverage(&json!({"result":{"product_id":12,"leverage":"10"}}),12).unwrap(),10.0);
+        assert!(read_leverage(&json!({"result":{"product_id":13,"leverage":10}}),12).is_err());
+        assert!(read_leverage(&json!({"result":{"product_id":12,"leverage":0}}),12).is_err());
     }
     #[test]fn hmac_vector(){assert_eq!(sign(b"key","The quick brown fox jumps over the lazy dog","","","",""),"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");}
     #[test]fn order_is_btc_one_lot_and_bounded(){let v:Value=serde_json::from_str(&intent("test-1",Side::Long,"50000",false,true).unwrap()).unwrap();assert_eq!(v["product_symbol"],"BTCUSD");assert_eq!(v["size"],1);assert_eq!(v["post_only"],true);assert!(intent("../bad",Side::Long,"1",false,true).is_err());assert!(intent("ok",Side::Long,"0",false,true).is_err());}
