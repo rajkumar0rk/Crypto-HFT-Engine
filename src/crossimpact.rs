@@ -113,7 +113,7 @@ impl Features{
             let q=h.back()?;
             if at.checked_sub(q.received_ns)?>300*MS{return None;}
             let prev=h.iter().rev().find(|p|p.received_ns<=target)?;
-            if target-prev.received_ns>300*MS+self.kind.bucket(){return None;}
+            if target-prev.received_ns>300*MS+if matches!(self.kind,Kind::CrossImpact|Kind::OrderFlow|Kind::TradeFlow){0}else{self.kind.bucket()}{return None;}
             x[1+i]=(q.mid() as f64/prev.mid() as f64-1.0)*10000.0;
             x[4+i]=10.0*(q.bid_size as f64-q.ask_size as f64)/(q.bid_size as f64+q.ask_size as f64);
         }

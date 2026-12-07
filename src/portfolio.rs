@@ -15,6 +15,7 @@ pub struct Portfolio{
     #[serde(default)] candidate:Option<crate::crossimpact::Live>,
     #[serde(default)] additional:Vec<crate::crossimpact::Live>,
     #[serde(default)] depth:crate::depth::Book,
+    #[serde(default)] toxicity:crate::toxicity::Toxicity,
     lanes:Vec<Lane>,anchor:u64,quotes:[u64;3],last_quote:[Option<u64>;3],frames:[u64;4],gaps:[u64;4],events:u64,at:u64,eval:Hist,ingress:Hist
 }
 impl Portfolio{
@@ -28,7 +29,7 @@ impl Portfolio{
         }
         let p=PaperConfig{capital_micro:p.capital_micro.checked_mul(2).ok_or("capital overflow")?,maker_fee_ppm:Some(236),..p};
         lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,missing_funding:0,estimated_funding:0,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
-        Ok(Self{funding:FundingClock::default(),retired:false,candidate:None,additional:vec![],depth:crate::depth::Book::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
+        Ok(Self{funding:FundingClock::default(),retired:false,candidate:None,additional:vec![],depth:crate::depth::Book::default(),toxicity:crate::toxicity::Toxicity::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8],now:u64)->R<()>{
         if at<self.at{return Err("non-monotonic portfolio input".into());}
@@ -54,6 +55,7 @@ impl Portfolio{
         for lane in &mut self.lanes{if !self.retired||lane.session.needs_retirement_exit(){lane.session.apply_decoded(at,&decoded)?;}}
         if let Some(c)=&mut self.candidate{c.apply(self.anchor,at,&decoded)?;}
         for c in &mut self.additional{c.apply(self.anchor,at,&decoded)?;}
+        if self.retired{self.toxicity.apply(at,&decoded);}
         self.eval.add(start.elapsed().as_nanos().min(u64::MAX as u128)as u64);
         self.ingress.add(now.saturating_sub(at));
         Ok(())
@@ -140,7 +142,7 @@ impl Portfolio{
         let retired_rows=if self.retired{rows.clone()}else{vec![]};
         let rows=if self.retired{self.candidate.iter().chain(self.additional.iter()).map(|c|c.report()).collect()}else{rows};
         let age=self.last_quote.map(|v|v.map(|t|now.saturating_sub(t)/1_000_000));
-        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows,"retired_configurations":retired_count,"retired_strategies":retired_rows,"active_paper_configurations":if self.retired{self.candidate.iter().chain(self.additional.iter()).filter(|c|c.enabled()).count()}else{21},"research_validation_required":self.retired})
+        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows,"retired_configurations":retired_count,"retired_strategies":retired_rows,"active_paper_configurations":if self.retired{self.candidate.iter().chain(self.additional.iter()).filter(|c|c.enabled()).count()}else{21},"research_validation_required":self.retired,"toxicity_monitor":self.toxicity.report(now),"pending_research":[{"strategy":"inventory-aware-market-making","reason":"inventory skew, multi-order maker queue/cancel and adverse-selection validation required"},{"strategy":"cross-asset-lead-lag","reason":"synchronized ETH feeds and validation required"},{"strategy":"spot-futures-basis-arbitrage","reason":"executable spot quote, cash/borrow and two-leg fills required"},{"strategy":"funding-rate-arbitrage","reason":"verified funding settlements and simultaneous two-leg execution required"}]})
     }
 }
 #[cfg(test)]mod tests{

@@ -13,6 +13,7 @@ pub mod marketmaker;
 pub mod portfolio;
 pub mod continuous;
 pub mod crossimpact;
+pub mod toxicity;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
 

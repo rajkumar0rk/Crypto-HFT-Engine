@@ -84,6 +84,11 @@ impl Book {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn multi_level_ofi_sign(){
+        let prev=Levels{bids:std::array::from_fn(|i|(100-i as i64,10)),asks:std::array::from_fn(|i|(101+i as i64,10))};
+        let mut next=prev;next.bids[2].1=20;next.asks[3].1=5;
+        let f=next.ofi(&prev);assert_eq!(f[0],0.0);assert!(f[2]>0.0&&f[3]>0.0);
+    }
     #[test] fn crc_reference() { assert_eq!(crc32(b"123456789"),0xcbf43926); }
     #[test] fn snapshot_gap_checksum() {
         let mut b=Book::default();
