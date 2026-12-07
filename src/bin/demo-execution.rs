@@ -69,10 +69,10 @@ async fn run(root:&Path)->R<()>{
         };
         let ws=*private.borrow_and_update();
         let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
-        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_ready":ws.ready(),"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
-        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders);
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask);
         if halted{return Ok(())}
-        if diagnostic==Some("account_snapshot_expired"){backoff=5}
+        if diagnostic==Some("account_snapshot_expired"){backoff=1}
         else if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
         // Avoid hammering private REST on every quote. Pending intents and
         // open positions get priority, while a flat lane waits for a candidate
@@ -83,9 +83,9 @@ async fn run(root:&Path)->R<()>{
         }
         let pending=owner.state().runtime().demo.iter().any(|l|l.pending.is_some());
         let owned=owner.state().runtime().demo.iter().any(|l|l.owned!=0);
-        let min_delay=if pending{500}else{1000};
+        let min_delay=if pending{500}else{250};
         tokio::time::sleep(Duration::from_millis(min_delay)).await;
-        if pending||owned{continue}
+        if pending||owned{tokio::time::sleep(Duration::from_millis(500)).await;continue}
         let deadline=std::time::Instant::now()+Duration::from_secs(4);
         loop{
             if std::time::Instant::now()>=deadline{break}

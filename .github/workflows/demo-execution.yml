@@ -2,7 +2,7 @@ name: M9 Demo execution service install (local arm only)
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/demo-execution.yml', 'deploy/vps/demo-execution.sh', 'src/demo_private.rs', 'src/demo_reconcile.rs', 'src/lib.rs', 'src/execution.rs', 'src/demo_owner.rs', 'src/demo_recovery.rs', 'src/bin/demo-execution.rs']
+    paths: ['.github/workflows/demo-execution.yml', 'deploy/vps/demo-execution.sh', 'src/demo_private.rs', 'src/demo_reconcile.rs', 'src/lib.rs', 'src/execution.rs', 'src/demo_owner.rs', 'src/demo_recovery.rs', 'src/bin/demo-execution.rs', 'src/bin/demo-market-monitor.rs']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,9 +20,10 @@ jobs:
         run: |
           cargo test --features testnet-execution
           cargo build --release --features testnet-execution --bin demo-execution
+          cargo build --release --bin demo-market-monitor
           mkdir package
-          cp target/release/demo-execution package/
-          (cd package && sha256sum demo-execution > SHA256SUMS)
+          cp target/release/demo-execution target/release/demo-market-monitor package/
+          (cd package && sha256sum demo-execution demo-market-monitor > SHA256SUMS)
           tar -czf demo-execution.tar.gz -C package .
       - name: Install binary without starting or restarting service; no authenticated CI requests
         env:

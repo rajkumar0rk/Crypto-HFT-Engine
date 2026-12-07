@@ -19,7 +19,7 @@ async fn run(path:&Path,production:Option<&Path>)->R<()>{
         let opened=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(DEMO_PUBLIC,Some(cfg),true)).await;
         if let Ok(Ok((mut ws,_)))=opened{
             if matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(SUBSCRIBE.into()))).await,Ok(Ok(()))){
-                let mut tick=tokio::time::interval(Duration::from_secs(1));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut tick=tokio::time::interval(Duration::from_millis(500));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut seen=std::time::Instant::now();let mut ping=seen;
                 loop{
                     tokio::select!{

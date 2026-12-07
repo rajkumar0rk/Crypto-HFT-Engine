@@ -15,6 +15,9 @@ trap 'rm -rf "$stage";rm -f "$package"' EXIT
 tar -xzf "$package" -C "$stage"
 (cd "$stage" && sha256sum -c SHA256SUMS)
 "$stage/demo-execution" --help
+"$stage/demo-market-monitor" --help
+install -m 0700 "$stage/demo-market-monitor" "$root/bin/demo-market-monitor.new"
+mv "$root/bin/demo-market-monitor.new" "$root/bin/demo-market-monitor"
 install -m 0700 "$stage/demo-execution" "$root/bin/demo-execution.new"
 mv "$root/bin/demo-execution.new" "$root/bin/demo-execution"
 mkdir -p "$HOME/.config/systemd/user"

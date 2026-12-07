@@ -64,17 +64,21 @@ impl Reader{
         let leverage_path=format!("/v2/products/{}/orders/leverage",p.id);
         let margin_query=format!("?product_ids={}",p.id);
         let order_query=format!("?product_ids={}&state=open,pending&page_size=100",p.id);
-        let (actual,l)=tokio::try_join!(
-            async{self.position(a).await.map_err(|_|"position_initial_failed")},
-            async{self.transport.request(Method::GET,&leverage_path,"","").await.map_err(|_|"leverage_request_failed")}
-        )?;
+        // Leverage is independent of the position bracket. Keep its request
+        // in flight through both bracket reads instead of blocking the first.
+        let (l,(actual,protection))=tokio::try_join!(
+            async{self.transport.request(Method::GET,&leverage_path,"","").await.map_err(|_|"leverage_request_failed".into())},
+            async{
+                let actual=self.position(a).await.map_err(|_|"position_initial_failed")?;
+                let (margined,orders)=tokio::try_join!(
+                    async{self.transport.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|"margined_position_request_failed")},
+                    async{self.transport.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|"active_orders_request_failed")}
+                )?;
+                let protection=demo_reconcile::protection(&margined,&orders,p,self.account,actual).map_err(|_|"position_protection_evidence_invalid")?;
+                if self.position(a).await.map_err(|_|"position_final_failed")?!=actual{return Err("position_changed_during_snapshot".into())}
+                Ok::<_,Box<dyn std::error::Error>>((actual,protection))
+            })?;
         let ten=read_leverage(&l,p.id).map_err(|_|"leverage_evidence_invalid")?==10.0;
-        let (margined,orders)=tokio::try_join!(
-            async{self.transport.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|"margined_position_request_failed")},
-            async{self.transport.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|"active_orders_request_failed")}
-        )?;
-        let protection=demo_reconcile::protection(&margined,&orders,p,self.account,actual).map_err(|_|"position_protection_evidence_invalid")?;
-        if self.position(a).await.map_err(|_|"position_final_failed")?!=actual{return Err("position_changed_during_snapshot".into())}
         Ok((actual,protection,ten))
     }
     pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
@@ -88,10 +92,13 @@ impl Reader{
     }
     pub(crate) async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{
         let begin=crate::journal::utc_ns()?;
-        let (available,isolated,b,e)=tokio::try_join!(
-            self.available_micro(),
-            async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
-            self.position_snapshot(Asset::Btc),self.position_snapshot(Asset::Eth))?;
+        let (available,isolated,b,e)=tokio::time::timeout(
+            std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),async{
+                tokio::try_join!(
+                    self.available_micro(),
+                    async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
+                    self.position_snapshot(Asset::Btc),self.position_snapshot(Asset::Eth))
+            }).await.map_err(|_|"account_snapshot_expired")??;
         let end=crate::journal::utc_ns()?;
         check_snapshot_age(begin,end)?;
         Ok((available,[(b.0,b.1,isolated&&b.2,end),(e.0,e.1,isolated&&e.2,end)]))
