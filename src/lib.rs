@@ -14,6 +14,7 @@ pub mod portfolio;
 pub mod continuous;
 pub mod crossimpact;
 pub mod toxicity;
+pub mod leadlag;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
 
