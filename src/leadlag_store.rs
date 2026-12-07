@@ -53,7 +53,7 @@ fn read<T:serde::de::DeserializeOwned>(p:&Path)->io::Result<T>{
 fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
 pub struct DurableRuntime{
     runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
-    _owner:File,recovery:[bool;2],poisoned:bool,known_ids:HashSet<String>,
+    _owner:File,dir_handle:File,recovery:[bool;2],poisoned:bool,known_ids:HashSet<String>,
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
@@ -76,6 +76,7 @@ impl DurableRuntime{
         let mut opt=OpenOptions::new();opt.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]opt.mode(0o600);
         let owner=opt.open(dir.join("owner.lock"))?;fs2::FileExt::try_lock_exclusive(&owner)?;
+        let dir_handle=File::open(dir)?;
         let mut seqs=Vec::new();let mut intents=HashSet::new();let mut submissions=HashSet::new();
         for entry in fs::read_dir(dir)?{
             let entry=entry?;let name=entry.file_name().into_string().map_err(|_|err("invalid journal filename"))?;
@@ -105,7 +106,7 @@ impl DurableRuntime{
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,recovery:[false;2],poisoned:false,known_ids};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],poisoned:false,known_ids};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
@@ -122,17 +123,16 @@ impl DurableRuntime{
             let mut opt=OpenOptions::new();opt.write(true).create_new(true);
             #[cfg(unix)]opt.mode(0o600);
             let mut f=opt.open(self.dir.join(filename(seq)))?;
-            f.write_all(&bytes)?;f.sync_all()?;File::open(&self.dir)?.sync_all()?;Ok(())
+            f.write_all(&bytes)?;f.sync_all()?;self.dir_handle.sync_all()?;Ok(())
         })();
         match result{Ok(())=>{self.seq=seq;Ok(())},Err(e)=>{self.poisoned=true;self.recovery=[false;2];Err(e)}}
     }
     fn record(&mut self,event:Value)->io::Result<()>{self.append(self.seq.checked_add(1).ok_or_else(||err("journal sequence overflow"))?,event)}
     // Persist only actual paper state changes, not every quote timestamp.
     pub fn market(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence)->io::Result<Option<Trade>>{
-        self.healthy()?;let i=idx(a);let mut before=self.runtime.paper[i].clone();
+        self.healthy()?;let i=idx(a);let before=self.runtime.paper[i];
         let trade=self.runtime.market(a,v,q,now,p);
-        before.last_ns=self.runtime.paper[i].last_ns;
-        if serde_json::to_vec(&before).map_err(io::Error::other)?!=serde_json::to_vec(&self.runtime.paper[i]).map_err(io::Error::other)?{
+        if self.runtime.paper[i].durable_changed(before){
             self.record(json!({"kind":"paper_transition","asset":i,"trade":trade}))?;
         }
         Ok(trade)
@@ -183,6 +183,24 @@ impl DurableRuntime{
     fn paper(t:u64)->PaperEvidence{PaperEvidence{terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),funding:Some(Funding{at:t,due:3600*T,interval:3600*T,rate_ppm:100}),mark:Some(Mark{at:t,price:50_000_000_000})}}
     fn ev(a:Asset,t:u64,owned:i32)->DemoEvidence{let (pid,p)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};DemoEvidence{product:Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:DemoQuote{quote:q(p,p+100_000,t),mark_micro:p,mark_at:t},account_verified:true,isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
     fn open_signal(s:&mut DurableRuntime,t:u64){s.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,t)),t,paper(t)).unwrap();s.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,t)),t,paper(t)).unwrap();}
+    #[test]fn unchanged_quotes_do_not_write_and_risk_transitions_do(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        let initial=s.seq;
+        for t in T..T+1000{
+            s.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,t)),t,paper(t)).unwrap();
+        }
+        assert_eq!(s.seq,initial);
+        let t=T+1001;open_signal(&mut s,t);
+        assert_eq!(s.seq,initial+1);
+        let mut p=paper(t+1);p.mark=Some(Mark{at:t+1,price:45_000_000_000});
+        // A gap blocks the fill, but the pending risk exit must be durable.
+        assert!(s.market(Asset::Btc,Venue::Delta,None,t+1,p).unwrap().is_none());
+        assert_eq!(s.seq,initial+2);
+        assert!(s.runtime().paper[0].position.as_ref().unwrap().pending_exit);
+        drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert!(s.runtime().paper[0].position.as_ref().unwrap().pending_exit);
+        drop(s);fs::remove_dir_all(d).unwrap();
+    }
     #[test]fn clean_shutdown_explicitly_releases_owner_lock(){
         let d=dir();
         for _ in 0..32{

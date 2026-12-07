@@ -16,6 +16,8 @@ jobs:
       - run: cargo build --release
       - run: /usr/bin/time -v ./target/release/crypto-hft-engine bench 1000000
       - run: ./target/release/leadlag-bench 1000000
+      - name: Benchmark native runtime and accounting state comparison
+        run: /usr/bin/time -v ./target/release/leadlag-runtime-bench 1000000
       - run: ls -lh target/release/crypto-hft-engine
       - name: Package Linux binary
         run: |

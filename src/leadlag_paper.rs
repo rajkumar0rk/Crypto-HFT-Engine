@@ -11,7 +11,7 @@ pub struct Terms{pub at:u64,pub taker_gst_ppm:u32,pub maintenance_ppm:u32,pub in
 pub struct Funding{pub at:u64,pub due:u64,pub interval:u64,pub rate_ppm:i32}
 #[derive(Clone,Copy,Debug)]
 pub struct Mark{pub at:u64,pub price:i64}
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Position{
     pub side:Side,pub entry:i64,pub at:u64,pub margin:i128,pub fee:i128,pub funding:i128,
     pub funding_complete:bool,pub due:u64,pub interval:u64,pub pending_exit:bool,
@@ -21,7 +21,7 @@ pub struct Trade{
     pub side:Side,pub entry:i64,pub exit:i64,pub entry_at:u64,pub exit_at:u64,
     pub gross_micro:i128,pub fees_micro:i128,pub funding_micro:Option<i128>,pub net_micro:Option<i128>,pub risk_exit:bool,
 }
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Lane{
     pub cash_micro:Option<i128>,pub position:Option<Position>,pub entries:u64,pub closed:u64,pub wins:u64,
     pub known_net_micro:i128,pub unknown_trades:u64,pub missing_funding:u64,pub halted:bool,pub last_ns:u64,
@@ -46,6 +46,14 @@ fn valid_funding(f:Funding,now:u64)->bool{
     f.due-now<=f.interval&&f.rate_ppm.unsigned_abs()<=100_000
 }
 impl Lane{
+    /// Compare all durable accounting/risk fields without allocating JSON.
+    /// Quote-clock progression alone does not require a disk write.
+    #[inline]
+    pub fn durable_changed(&self,previous:Self)->bool{
+        let mut before=previous;
+        before.last_ns=self.last_ns;
+        *self!=before
+    }
     // Funding uses strictly pre-boundary evidence. Unknown settlement invalidates
     // cash and net P&L rather than assuming zero. Does not block risk exits.
     pub fn settle(&mut self,asset:Asset,now:u64,funding:Option<Funding>,mark:Option<Mark>){
@@ -116,6 +124,20 @@ impl Lane{
         let d=q(50_000_000_000,50_001_000_000,now);
         let s=Signal::new(Asset::Btc,q(50_102_000_000,50_103_000_000,now),d,now).unwrap();
         l.step(Asset::Btc,now,Some(s),Some(d),Some(terms(now)),Some(funding(now)),Some(Mark{at:now,price:d.bid}));
+    }
+    #[test]fn direct_comparison_matches_old_json_comparison(){
+        let mut l=Lane::default();let base=l;
+        l.last_ns=100;assert!(!l.durable_changed(base));
+        open(&mut l,SEC);let opened=l;
+        let check=|a:Lane,b:Lane|{
+            let mut prev=b;prev.last_ns=a.last_ns;
+            assert_eq!(a.durable_changed(b),serde_json::to_vec(&a).unwrap()!=serde_json::to_vec(&prev).unwrap());
+        };
+        check(l,base);l.position.as_mut().unwrap().funding=-123;check(l,opened);
+        let previous=l;l.position.as_mut().unwrap().pending_exit=true;check(l,previous);
+        let previous=l;l.missing_funding+=1;check(l,previous);
+        let previous=l;l.halted=true;check(l,previous);
+        let previous=l;l.last_ns+=1;check(l,previous);
     }
     #[test]fn requires_market_evidence_and_books_fees(){
         let mut l=Lane::default();open(&mut l,SEC);
