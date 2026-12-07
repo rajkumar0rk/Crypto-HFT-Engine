@@ -10,11 +10,12 @@ pub const ENDPOINT:&str="wss://socket-ind.testnet.deltaex.org";
 #[derive(Clone,Copy,Default,Debug)]
 pub struct Status{
     pub authenticated:bool,pub order_snapshots:[bool;2],pub order_snapshot_seen:[bool;2],pub position_snapshot:bool,
-    pub notifications:u64,pub gaps:u64,pub reconnects:u64,pub diagnostic:&'static str,pub unattributed_orders:u64,pub last_order_shape:&'static str,
+    pub notifications:u64,pub gaps:u64,pub reconnects:u64,pub diagnostic:&'static str,pub unattributed_orders:u64,pub last_order_shape:&'static str,pub incomplete_order_snapshots:u64,
 }
 impl Status{
     pub fn ready(&self)->bool{self.authenticated&&self.order_snapshots==[true;2]&&self.position_snapshot}
     fn snapshots_received(&self)->bool{self.authenticated&&self.order_snapshot_seen==[true;2]&&self.position_snapshot}
+    fn notification_only(&self)->bool{self.authenticated&&self.position_snapshot&&(self.unattributed_orders>0||self.incomplete_order_snapshots>0)}
 }
 fn auth(key:&str,secret:&str,ts:u64)->Value{
     json!({"type":"key-auth","payload":{"api-key":key,"timestamp":ts,"signature":sign(secret.as_bytes(),"GET",&ts.to_string(),"/live","","")}})
@@ -77,9 +78,23 @@ impl Tracker{
             }else if matches!(v["action"].as_str(),Some("create"|"update"|"delete")){"incremental"}else{"other"};
             if !v["user_id"].is_null()&&num(&v["user_id"])!=Some(account){self.status.diagnostic="orders_update_identity_invalid";return false}
             if snapshot{
-                if v["success"]!=true{self.status.diagnostic="orders_snapshot_success_missing";return false}
                 let Some(rows)=v["result"].as_array()else{self.status.diagnostic="orders_snapshot_result_not_array";return false};
                 if !rows.iter().all(|r|num(&r["user_id"])==Some(account)){self.status.diagnostic="orders_snapshot_identity_invalid";return false}
+                // Demo can omit success on an empty snapshot. This is only
+                // a notification: do not certify per-product sequence state,
+                // infer an empty account, or authorize an order from it.
+                if v["success"]!=true{
+                    if !rows.is_empty()||!v["success"].is_null(){self.status.diagnostic="orders_snapshot_success_invalid";return false}
+                    match self.resolve_order(v){
+                        Err(())=>{self.status.diagnostic="orders_product_identity_conflict_or_unknown";return false},
+                        Ok(Some(i))=>{self.orders[i]=None;self.status.order_snapshot_seen[i]=true;self.status.order_snapshots[i]=false;},
+                        Ok(None)=>{self.orders=[None;2];self.status.order_snapshot_seen=[false;2];self.status.order_snapshots=[false;2];self.status.unattributed_orders=self.status.unattributed_orders.saturating_add(1);}
+                    }
+                    self.status.incomplete_order_snapshots=self.status.incomplete_order_snapshots.saturating_add(1);
+                    self.status.diagnostic="orders_empty_snapshot_missing_success_rest_only";
+                    self.status.notifications=self.status.notifications.saturating_add(1);
+                    return true
+                }
             }
             let i=match self.resolve_order(v){
                 Ok(Some(i))=>i,
@@ -157,7 +172,7 @@ impl Tracker{
             if num(&v["user_id"]).is_some_and(|id|id!=account){return false}
             if v["symbol"].as_str().and_then(idx).is_none(){return true}
         }else{return true}
-        self.status.diagnostic=if self.status.ready(){"none"}else if self.status.unattributed_orders>0&&self.status.order_snapshot_seen!=[true;2]{"orders_unattributed_rest_only"}else if self.status.order_snapshot_seen.iter().zip(self.status.order_snapshots.iter()).any(|(seen,verified)|*seen&&!*verified){"orders_empty_snapshot_unsequenced"}else{"awaiting_snapshots"};
+        self.status.diagnostic=if self.status.ready(){"none"}else if self.status.incomplete_order_snapshots>0{"orders_empty_snapshot_missing_success_rest_only"}else if self.status.unattributed_orders>0&&self.status.order_snapshot_seen!=[true;2]{"orders_unattributed_rest_only"}else if self.status.order_snapshot_seen.iter().zip(self.status.order_snapshots.iter()).any(|(seen,verified)|*seen&&!*verified){"orders_empty_snapshot_unsequenced"}else{"awaiting_snapshots"};
         self.status.notifications=self.status.notifications.saturating_add(1);
         true
     }
@@ -172,7 +187,7 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         let mut total=Status::default();let mut backoff=5;
         loop{
             if tx.is_closed(){return}
-            total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.unattributed_orders=0;total.last_order_shape="none";
+            total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.unattributed_orders=0;total.incomplete_order_snapshots=0;total.last_order_shape="none";
             total.reconnects=total.reconnects.saturating_add(1);
             if total.diagnostic.is_empty(){total.diagnostic="connecting";}
             let _=tx.send(total);
@@ -214,7 +229,7 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
                                         continue
                                     }
                                     let next=tracker.status;
-                                    if next.snapshots_received()||(next.authenticated&&next.position_snapshot&&next.unattributed_orders>0){backoff=5;}
+                                    if next.snapshots_received()||next.notification_only(){backoff=5;}
                                     if next.authenticated!=total.authenticated||next.notifications!=total.notifications||next.gaps!=total.gaps||next.diagnostic!=total.diagnostic||next.ready()!=total.ready(){total=next;let _=tx.send(total);}
                                 },
                                 Some(Ok(Message::Ping(p)))=>{if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))){break}},
@@ -224,7 +239,7 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
                             },
                             _=tick.tick()=>{
                                 if heartbeat.elapsed()>Duration::from_secs(35){total.diagnostic="heartbeat_timeout";break}
-                                if !tracker.status.snapshots_received()&&!(tracker.status.authenticated&&tracker.status.position_snapshot&&tracker.status.unattributed_orders>0)&&connected.elapsed()>Duration::from_secs(20){total.diagnostic="initial_snapshot_timeout";break}
+                                if !tracker.status.snapshots_received()&&!tracker.status.notification_only()&&connected.elapsed()>Duration::from_secs(20){total.diagnostic="initial_snapshot_timeout";break}
                             }
                         }
                     }
@@ -270,6 +285,23 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         assert!(t.ingest(&json!({"type":"orders","action":"snapshot","success":true,"meta":{"seq_no":7},"result":[{"user_id":42,"product_id":12}]}),42));
         assert!(t.ingest(&json!({"type":"orders","action":"snapshot","success":true,"symbol":"ETHUSD","meta":{"seq_no":9},"result":[]}),42));
         assert!(t.status.ready());
+    }
+    #[test]fn demo_empty_snapshot_without_success_is_notification_only(){
+        let mut t=Tracker{products:[12,13],..Default::default()};t.status.authenticated=true;
+        assert!(t.ingest(&json!({"type":"positions","action":"snapshot","success":true,"result":[]}),42));
+        for symbol in ["BTCUSD","ETHUSD"]{
+            assert!(t.ingest(&json!({"type":"orders","action":"snapshot","success":true,"symbol":symbol,"meta":{"seq_no":7},"result":[]}),42));
+        }
+        assert!(t.status.ready());
+        assert!(t.ingest(&json!({"type":"orders","action":"snapshot","result":[]}),42));
+        assert!(!t.status.ready());assert!(t.status.notification_only());
+        assert_eq!(t.status.diagnostic,"orders_empty_snapshot_missing_success_rest_only");
+        assert_eq!(t.status.incomplete_order_snapshots,1);
+        assert!(!t.ingest(&json!({"type":"orders","action":"snapshot","success":false,"result":[]}),42));
+        assert!(!t.ingest(&json!({"type":"orders","action":"snapshot","result":[{"user_id":42}]}),42));
+        assert!(!t.ingest(&json!({"type":"orders","action":"snapshot","symbol":"BTCUSD","product_id":13,"result":[]}),42));
+        assert!(t.ingest(&json!({"type":"orders","action":"snapshot","symbol":"BTCUSD","result":[]}),42));
+        assert!(!t.status.ready());
     }
     #[test]fn empty_snapshot_does_not_fake_sequence_readiness(){
         let mut t=Tracker::default();t.status.authenticated=true;
