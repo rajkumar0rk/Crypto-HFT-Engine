@@ -11,11 +11,27 @@ pub const ENDPOINT:&str="wss://socket-ind.testnet.deltaex.org";
 pub struct Status{
     pub authenticated:bool,pub order_snapshots:[bool;2],pub order_snapshot_seen:[bool;2],pub position_snapshot:bool,
     pub notifications:u64,pub gaps:u64,pub reconnects:u64,pub diagnostic:&'static str,pub unattributed_orders:u64,pub last_order_shape:&'static str,pub incomplete_order_snapshots:u64,pub subscription_mask:u8,pub heartbeats:u64,pub order_shape_mask:u16,
+    pub active_order_ids:[Option<u64>;2],pub active_order_known:[bool;2],
+    pub connected_at_ms:u64,pub heartbeat_at_ms:u64,pub transport_since_ms:u64,pub disconnects:u64,pub heartbeat_timeouts:u64,pub longest_healthy_ms:u64,
 }
 impl Status{
     pub fn ready(&self)->bool{self.authenticated&&self.order_snapshots==[true;2]&&self.position_snapshot}
     fn snapshots_received(&self)->bool{self.authenticated&&self.order_snapshot_seen==[true;2]&&self.position_snapshot}
     pub fn notification_transport_ready(&self)->bool{self.authenticated&&self.subscription_mask==127&&self.heartbeats>0}
+    pub fn fresh_transport(&self,now_ms:u64)->bool{self.notification_transport_ready()&&self.heartbeat_at_ms>0&&self.heartbeat_at_ms<=now_ms&&now_ms-self.heartbeat_at_ms<=35_000}
+    pub fn healthy_ms(&self,now_ms:u64)->u64{if self.fresh_transport(now_ms)&&self.transport_since_ms>0{now_ms.saturating_sub(self.transport_since_ms)}else{0}}
+    pub fn same_account_epoch(&self,other:&Self,now_ms:u64)->bool{
+        self.fresh_transport(now_ms)&&other.fresh_transport(now_ms)&&self.reconnects==other.reconnects&&self.gaps==other.gaps&&self.notifications==other.notifications
+    }
+    pub fn order_match(&self,rest:[Option<u64>;2])->bool{
+        self.ready()&&self.active_order_known==[true;2]&&self.active_order_ids==rest
+    }
+    fn update_health(&mut self,now_ms:u64){
+        if self.fresh_transport(now_ms){
+            if self.transport_since_ms==0{self.transport_since_ms=now_ms}
+            self.longest_healthy_ms=self.longest_healthy_ms.max(self.healthy_ms(now_ms));
+        }else{self.transport_since_ms=0;}
+    }
     fn notification_only(&self)->bool{self.authenticated&&self.position_snapshot&&(self.unattributed_orders>0||self.incomplete_order_snapshots>0)}
 }
 fn auth(key:&str,secret:&str,ts:u64)->Value{
@@ -81,6 +97,37 @@ impl Tracker{
         }
         Ok(found)
     }
+    fn clear_orders(&mut self){
+        self.orders=[None;2];self.status.order_snapshots=[false;2];self.status.order_snapshot_seen=[false;2];
+        self.status.active_order_ids=[None;2];self.status.active_order_known=[false;2];
+    }
+    fn track_snapshot(&mut self,i:usize,rows:&[Value]){
+        self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;
+        // A protected strategy lane may own at most one active order.
+        if rows.is_empty(){self.status.active_order_known[i]=true;return}
+        if rows.len()==1&&matches!(rows[0]["state"].as_str(),Some("open"|"pending")){
+            if let Some(id)=num(&rows[0]["id"]).filter(|id|*id>0){
+                self.status.active_order_ids[i]=Some(id);self.status.active_order_known[i]=true;
+            }
+        }
+    }
+    fn track_update(&mut self,i:usize,v:&Value,account:u64){
+        if !self.status.active_order_known[i]{return}
+        let Some(id)=num(&v["id"]).filter(|id|*id>0)else{self.status.active_order_known[i]=false;return};
+        if num(&v["user_id"])!=Some(account){self.status.active_order_known[i]=false;return}
+        let old=self.status.active_order_ids[i];
+        match v["state"].as_str(){
+            Some("open"|"pending") if v["action"]!="delete"=>{
+                if old.is_none()||old==Some(id){self.status.active_order_ids[i]=Some(id)}
+                else{self.status.active_order_known[i]=false;}
+            },
+            Some("closed"|"cancelled")=>{
+                if old==Some(id){self.status.active_order_ids[i]=None;}
+            },
+            _ if v["action"]=="delete"=>{if old==Some(id){self.status.active_order_ids[i]=None}},
+            _=>self.status.active_order_known[i]=false,
+        }
+    }
     fn ingest(&mut self,v:&Value,account:u64)->bool{
         let kind=v["type"].as_str().unwrap_or("");
         let snapshot=v["action"]=="snapshot";
@@ -115,8 +162,8 @@ impl Tracker{
                     if !rows.is_empty()||!v["success"].is_null(){self.status.diagnostic="orders_snapshot_success_invalid";return false}
                     match self.resolve_order(v){
                         Err(())=>{self.status.diagnostic="orders_product_identity_conflict_or_unknown";return false},
-                        Ok(Some(i))=>{self.orders[i]=None;self.status.order_snapshot_seen[i]=true;self.status.order_snapshots[i]=false;},
-                        Ok(None)=>{self.orders=[None;2];self.status.order_snapshot_seen=[false;2];self.status.order_snapshots=[false;2];self.status.unattributed_orders=self.status.unattributed_orders.saturating_add(1);}
+                        Ok(Some(i))=>{self.orders[i]=None;self.status.order_snapshot_seen[i]=true;self.status.order_snapshots[i]=false;self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;},
+                        Ok(None)=>{self.clear_orders();self.status.unattributed_orders=self.status.unattributed_orders.saturating_add(1);}
                     }
                     self.status.incomplete_order_snapshots=self.status.incomplete_order_snapshots.saturating_add(1);
                     self.status.diagnostic="orders_empty_snapshot_missing_success_rest_only";
@@ -131,8 +178,7 @@ impl Tracker{
                     // A symbol-less snapshot or update cannot establish any
                     // per-product sequence. Invalidate both lanes, keep the
                     // authenticated notification connection, and rely on REST.
-                    self.orders=[None;2];self.status.order_snapshots=[false;2];
-                    self.status.order_snapshot_seen=[false;2];
+                    self.clear_orders();
                     self.status.unattributed_orders=self.status.unattributed_orders.saturating_add(1);
                     self.status.diagnostic="orders_unattributed_rest_only";
                     self.status.notifications=self.status.notifications.saturating_add(1);
@@ -149,20 +195,20 @@ impl Tracker{
                     // Keep the notification transport alive, but do not declare
                     // sequence continuity or use the snapshot for order admission.
                     if rows.is_empty()&&v["meta"]["seq_no"].is_null(){
-                        self.orders[i]=None;self.status.order_snapshots[i]=false;
+                        self.orders[i]=None;self.status.order_snapshots[i]=false;self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;
                         self.status.diagnostic="orders_empty_snapshot_unsequenced";
                         self.status.notifications=self.status.notifications.saturating_add(1);
                         return true
                     }
                     self.status.diagnostic="orders_snapshot_sequence_invalid";return false
                 };
-                self.orders[i]=Some(seq);self.status.order_snapshots[i]=true;
+                self.orders[i]=Some(seq);self.status.order_snapshots[i]=true;self.track_snapshot(i,rows);
             }else{
                 if !matches!(v["action"].as_str(),Some("create"|"update"|"delete")){self.status.diagnostic="orders_action_unknown";return false}
                 if !v["user_id"].is_null()&&num(&v["user_id"])!=Some(account){self.status.diagnostic="orders_update_identity_invalid";return false}
                 let Some(seq)=num(&v["seq_no"])else{self.status.diagnostic="orders_update_sequence_invalid";return false};
                 if !self.status.order_snapshot_seen[i]{
-                    self.orders[i]=None;self.status.order_snapshots[i]=false;
+                    self.orders[i]=None;self.status.order_snapshots[i]=false;self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;
                     self.status.diagnostic="orders_update_before_snapshot_rest_only";
                     self.status.notifications=self.status.notifications.saturating_add(1);return true
                 }
@@ -173,7 +219,7 @@ impl Tracker{
                     // gap detection, not proof of a complete initial snapshot.
                     self.status.order_snapshots[i]=false;
                 }
-                self.orders[i]=Some(seq);
+                self.orders[i]=Some(seq);self.track_update(i,v,account);
             }
         }else if kind=="v2/user_trades"{
             if num(&v["u"])!=Some(account){return false}
@@ -215,7 +261,7 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         let mut total=Status::default();let mut backoff=5;
         loop{
             if tx.is_closed(){return}
-            total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.unattributed_orders=0;total.incomplete_order_snapshots=0;total.subscription_mask=0;total.heartbeats=0;total.order_shape_mask=0;total.last_order_shape="none";
+            total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.unattributed_orders=0;total.incomplete_order_snapshots=0;total.subscription_mask=0;total.heartbeats=0;total.order_shape_mask=0;total.last_order_shape="none";total.active_order_known=[false;2];total.active_order_ids=[None;2];total.connected_at_ms=0;total.heartbeat_at_ms=0;total.transport_since_ms=0;
             total.reconnects=total.reconnects.saturating_add(1);
             if total.diagnostic.is_empty(){total.diagnostic="connecting";}
             let _=tx.send(total);
@@ -233,12 +279,12 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
                                 Some(Ok(Message::Text(raw)))=>{
                                     let Ok(v)=serde_json::from_str::<Value>(&raw)else{total.diagnostic="invalid_json";break};
                                     if v["type"]=="heartbeat"{
-                                        heartbeat=Instant::now();tracker.status.heartbeats=tracker.status.heartbeats.saturating_add(1);
+                                        heartbeat=Instant::now();tracker.status.heartbeats=tracker.status.heartbeats.saturating_add(1);tracker.status.heartbeat_at_ms=crate::status::unix_ms();tracker.status.update_health(tracker.status.heartbeat_at_ms);
                                         total=tracker.status;let _=tx.send(total);continue
                                     }
                                     if v["type"]=="key-auth"{
                                         if tracker.status.authenticated||v["success"]!=true||v["status_code"]!=200{total.diagnostic="authentication_rejected";break}
-                                        tracker.status.authenticated=true;tracker.status.diagnostic="awaiting_snapshots";
+                                        tracker.status.authenticated=true;tracker.status.connected_at_ms=crate::status::unix_ms();tracker.status.diagnostic="awaiting_snapshots";
                                         let mut sent=true;
                                         for request in subscriptions().into_iter().chain([json!({"type":"enable_heartbeat"})]){
                                             if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(request.to_string().into()))).await,Ok(Ok(()))){sent=false;break}
@@ -259,8 +305,8 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
                                         }
                                         continue
                                     }
-                                    let next=tracker.status;
-                                    if next.snapshots_received()||next.notification_only(){backoff=5;}
+                                    tracker.status.update_health(crate::status::unix_ms());let next=tracker.status;
+                                    if next.notification_transport_ready()&&next.healthy_ms(crate::status::unix_ms())>=60_000{backoff=5;}
                                     if next.authenticated!=total.authenticated||next.notifications!=total.notifications||next.gaps!=total.gaps||next.diagnostic!=total.diagnostic||next.ready()!=total.ready()||next.subscription_mask!=total.subscription_mask||next.order_shape_mask!=total.order_shape_mask{total=next;let _=tx.send(total);}
                                 },
                                 Some(Ok(Message::Ping(p)))=>{if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))){break}},
@@ -269,14 +315,14 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
                                 _=>{}
                             },
                             _=tick.tick()=>{
-                                if heartbeat.elapsed()>Duration::from_secs(35){total.diagnostic="heartbeat_timeout";break}
-                                if !tracker.status.snapshots_received()&&!tracker.status.notification_only()&&tracker.status.subscription_mask!=127&&connected.elapsed()>Duration::from_secs(20){total.diagnostic="initial_snapshot_timeout";break}
+                                if heartbeat.elapsed()>Duration::from_secs(35){total.diagnostic="heartbeat_timeout";total.heartbeat_timeouts=total.heartbeat_timeouts.saturating_add(1);break}
+                                if tracker.status.subscription_mask!=127&&connected.elapsed()>Duration::from_secs(20){total.diagnostic="initial_snapshot_timeout";break}
                             }
                         }
                     }
                 }
             }
-            total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;let _=tx.send(total);
+            total.disconnects=total.disconnects.saturating_add(1);total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.active_order_known=[false;2];total.active_order_ids=[None;2];total.transport_since_ms=0;total.subscription_mask=0;let _=tx.send(total);
             tokio::time::sleep(Duration::from_secs(backoff)).await;backoff=(backoff*2).min(300);
         }
     });
@@ -297,6 +343,23 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         t.status.heartbeats=1;assert!(t.status.notification_transport_ready());assert!(!t.status.ready());
         assert!(!t.ingest(&json!({"type":"subscriptions","channels":[{"name":"orders","error":"forbidden"}]}),42));
         assert_eq!(order_shape(&json!({"type":"orders","action":"snapshot","result":[]})),(1<<6)|(1<<8));
+    }
+    #[test]fn verified_order_identity_and_health(){
+        let mut t=Tracker{products:[12,13],..Default::default()};t.status.authenticated=true;
+        t.status.subscription_mask=127;t.status.heartbeats=1;t.status.heartbeat_at_ms=1000;t.status.update_health(1000);
+        assert!(t.status.fresh_transport(1000));assert_eq!(t.status.healthy_ms(2000),1000);
+        assert!(!t.status.fresh_transport(36001));assert_eq!(t.status.healthy_ms(36001),0);
+        assert!(t.ingest(&json!({"type":"positions","action":"snapshot","success":true,"result":[]}),42));
+        for symbol in ["BTCUSD","ETHUSD"]{assert!(t.ingest(&json!({"type":"orders","action":"snapshot","success":true,"symbol":symbol,"meta":{"seq_no":7},"result":[]}),42));}
+        assert!(t.status.order_match([None,None]));
+        let before=t.status;
+        assert!(t.ingest(&json!({"type":"orders","action":"create","symbol":"BTCUSD","seq_no":8,"id":123,"user_id":42,"state":"open"}),42));
+        assert!(t.status.order_match([Some(123),None]));assert!(!t.status.order_match([None,None]));
+        assert!(!before.same_account_epoch(&t.status,2000));
+        assert!(t.ingest(&json!({"type":"orders","action":"delete","symbol":"BTCUSD","seq_no":9,"id":123,"user_id":42,"state":"cancelled"}),42));
+        assert!(t.status.order_match([None,None]));
+        assert!(t.ingest(&json!({"type":"orders","action":"snapshot","result":[]}),42));
+        assert!(!t.status.order_match([None,None]));
     }
     #[test]fn auth_and_sequences(){
         let a=auth("key","secret",123);

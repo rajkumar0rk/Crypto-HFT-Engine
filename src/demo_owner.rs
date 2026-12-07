@@ -57,6 +57,12 @@ impl Owner{
         Ok(Self{state,backend:Exchange{reader,writer}})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
+    // Only expose an active-order baseline when both lanes have just passed
+    // recovery checks and neither has submitted an unresolved intent.
+    pub fn verified_active_orders(&self)->Option<[Option<u64>;2]>{
+        if !self.state.recovery_ready()||self.state.runtime().demo.iter().any(|l|l.pending.is_some()||l.halted){return None}
+        Some(self.backend.reader.active_order_ids())
+    }
     // Every cycle starts from read-only reconciliation. Pending intents are
     // never resubmitted, even after a timeout, a restart or an expired quote.
     pub async fn cycle(&mut self,markets:[Option<Market>;2],id:&str)->R<Cycle>{

@@ -51,7 +51,11 @@ async fn run(root:&Path)->R<()>{
     let mut owner=Owner::connect(&root.join("data/demo-execution-journal")).await?;
     let mut private=crypto_hft_engine::demo_private::start(owner.state().account_identity(),owner.state().product_ids());
     let mut backoff=5;
+    let health_path=root.join("data/demo-private-health.json");
+    let mut last_health=std::time::Instant::now()-Duration::from_secs(60);
+    let mut last_health_key=None;
     loop{
+        let ws_before=*private.borrow_and_update();
         let id=format!("hft-{:016x}",journal::utc_ns()?);
         let started=std::time::Instant::now();
         let result=owner.cycle_fresh(||markets(root),&id).await;
@@ -68,9 +72,20 @@ async fn run(root:&Path)->R<()>{
             Err(_)=>("cycle_error",false,false),
         };
         let ws=*private.borrow_and_update();
+        let now_ms=status::unix_ms();
+        let rest_orders=if matches!(state,"ready_no_intent"|"waiting_for_market")&&cycle_ms<2000{owner.verified_active_orders()}else{None};
+        let hybrid_verified=rest_orders.is_some()&&ws_before.same_account_epoch(&ws,now_ms);
+        let ws_order_state_matched=hybrid_verified&&rest_orders.is_some_and(|ids|ws.order_match(ids));
+        let healthy_ms=ws.healthy_ms(now_ms);
+        let health_key=(ws.fresh_transport(now_ms),ws.reconnects,ws.gaps,ws.heartbeat_timeouts,ws_order_state_matched);
+        if last_health_key!=Some(health_key)||last_health.elapsed()>=Duration::from_secs(60){
+            let report=json!({"mode":"demo_private_health","updated_ms":now_ms,"connected_at_ms":ws.connected_at_ms,"heartbeat_at_ms":ws.heartbeat_at_ms,"transport_ready":ws.fresh_transport(now_ms),"continuous_healthy_ms":healthy_ms,"longest_healthy_ms":ws.longest_healthy_ms,"one_hour_soak_passed":healthy_ms>=3_600_000,"connection_attempts":ws.reconnects,"disconnects":ws.disconnects,"gaps":ws.gaps,"heartbeat_timeouts":ws.heartbeat_timeouts,"subscription_mask":ws.subscription_mask,"hybrid_order_baseline_verified":hybrid_verified,"ws_order_state_matched":ws_order_state_matched,"ws_sequence_verified":ws.ready(),"rest_authoritative":true});
+            status::durable_write(&health_path,report.to_string().as_bytes())?;
+            last_health=std::time::Instant::now();last_health_key=Some(health_key);
+        }
         let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
-        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
-        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask);
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"rest_order_baseline_verified":rest_orders.is_some(),"hybrid_order_baseline_verified":hybrid_verified,"ws_order_state_matched":ws_order_state_matched,"ws_continuous_healthy_ms":healthy_ms,"ws_one_hour_soak_passed":healthy_ms>=3_600_000,"ws_heartbeat_timeouts":ws.heartbeat_timeouts,"ws_disconnects":ws.disconnects,"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={} hybrid_verified={} ws_order_match={} ws_healthy_ms={} ws_disconnects={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask,hybrid_verified,ws_order_state_matched,healthy_ms,ws.disconnects);
         if halted{return Ok(())}
         if diagnostic==Some("account_snapshot_expired"){backoff=1}
         else if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
@@ -92,7 +107,7 @@ async fn run(root:&Path)->R<()>{
             let candidate=markets(root).iter().flatten().any(|m|m.signal.evaluate().for_position(None)!=Action::Hold);
             if candidate{break}
             tokio::select!{
-                changed=private.changed()=>{if changed.is_ok(){break}else{tokio::time::sleep(Duration::from_millis(250)).await;}},
+                changed=private.changed()=>{if changed.is_ok(){let latest=*private.borrow_and_update();if latest.notifications!=ws.notifications||latest.reconnects!=ws.reconnects||latest.gaps!=ws.gaps||latest.authenticated!=ws.authenticated{break}}else{tokio::time::sleep(Duration::from_millis(250)).await;}},
                 _=tokio::time::sleep(Duration::from_millis(250))=>{}
             }
         }

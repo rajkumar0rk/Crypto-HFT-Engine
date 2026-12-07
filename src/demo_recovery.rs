@@ -26,9 +26,10 @@ fn product(v:&Value,a:Asset)->R<Product>{
     let fee_gst_ppm=u32::try_from((fee*118+99)/100)?;
     Ok(Product{asset:a,id,tick_micro,maintenance_ppm,fee_gst_ppm})
 }
-pub struct Reader{transport:Testnet,account:u64,products:[Product;2]}
+pub struct Reader{transport:Testnet,account:u64,products:[Product;2],active_orders:std::cell::Cell<[Option<u64>;2]>}
 impl Reader{
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,[self.products[0].id,self.products[1].id])}
+    pub(crate) fn active_order_ids(&self)->[Option<u64>;2]{self.active_orders.get()}
     pub(crate) fn product_for(&self,a:Asset)->Product{self.products[index(a)]}
     pub(crate) async fn available_micro(&self)->R<i64>{
         let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|"wallet_request_failed")?;
@@ -51,7 +52,7 @@ impl Reader{
         let e=t.request(Method::GET,"/v2/products/ETHUSD","","").await?;
         let products=[product(result(&b)?,Asset::Btc)?,product(result(&e)?,Asset::Eth)?];
         if products[0].id==products[1].id{return Err("product collision".into())}
-        Ok(Self{transport:t,account,products})
+        Ok(Self{transport:t,account,products,active_orders:std::cell::Cell::new([None;2])})
     }
     async fn position(&self,a:Asset)->R<i32>{
         let p=self.products[index(a)];
@@ -96,7 +97,7 @@ impl Reader{
         let lp=[format!("/v2/products/{}/orders/leverage",ids[0]),format!("/v2/products/{}/orders/leverage",ids[1])];
         let mq=format!("?product_ids={},{}",ids[0],ids[1]);
         let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
-        let (available,isolated,l0,l1,(actual,protected))=tokio::time::timeout(
+        let (available,isolated,l0,l1,(actual,protected,active_orders))=tokio::time::timeout(
             std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),async{
                 tokio::try_join!(
                     self.available_micro(),
@@ -114,13 +115,22 @@ impl Reader{
                         let p1=demo_reconcile::protection(&m[1],&o[1],self.products[1],self.account,e).map_err(|_|"position_protection_evidence_invalid")?;
                         let (b2,e2)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth)).map_err(|_|"position_final_failed")?;
                         if (b,e)!=(b2,e2){return Err("position_changed_during_snapshot".into())}
-                        Ok::<_,Box<dyn std::error::Error>>(([b,e],[p0,p1]))
+                        let mut active=[None;2];
+                        for i in 0..2{
+                            let rows=o[i]["result"].as_array().ok_or("position_protection_evidence_invalid")?;
+                            if rows.len()>1{return Err("position_protection_evidence_invalid".into())}
+                            if let Some(row)=rows.first(){
+                                active[i]=Some(row["id"].as_u64().or_else(||row["id"].as_str()?.parse().ok()).filter(|id|*id>0).ok_or("position_protection_evidence_invalid")?);
+                            }
+                        }
+                        Ok::<_,Box<dyn std::error::Error>>(([b,e],[p0,p1],active))
                     })
             }).await.map_err(|_|"account_snapshot_expired")??;
         let ten0=read_leverage(&l0,ids[0]).map_err(|_|"leverage_evidence_invalid")?==10.0;
         let ten1=read_leverage(&l1,ids[1]).map_err(|_|"leverage_evidence_invalid")?==10.0;
         let end=crate::journal::utc_ns()?;
         check_snapshot_age(begin,end)?;
+        self.active_orders.set(active_orders);
         Ok((available,[(actual[0],protected[0],isolated&&ten0,begin),(actual[1],protected[1],isolated&&ten1,begin)]))
     }
     /// Explicit local recovery of an existing journal. No new intents,
