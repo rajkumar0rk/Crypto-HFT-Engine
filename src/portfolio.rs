@@ -14,6 +14,7 @@ pub struct Portfolio{
     #[serde(default)] retired:bool,
     #[serde(default)] candidate:Option<crate::crossimpact::Live>,
     #[serde(default)] additional:Vec<crate::crossimpact::Live>,
+    #[serde(default)] depth:crate::depth::Book,
     lanes:Vec<Lane>,anchor:u64,quotes:[u64;3],last_quote:[Option<u64>;3],frames:[u64;4],gaps:[u64;4],events:u64,at:u64,eval:Hist,ingress:Hist
 }
 impl Portfolio{
@@ -27,12 +28,12 @@ impl Portfolio{
         }
         let p=PaperConfig{capital_micro:p.capital_micro.checked_mul(2).ok_or("capital overflow")?,maker_fee_ppm:Some(236),..p};
         lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,missing_funding:0,estimated_funding:0,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
-        Ok(Self{funding:FundingClock::default(),retired:false,candidate:None,additional:vec![],lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
+        Ok(Self{funding:FundingClock::default(),retired:false,candidate:None,additional:vec![],depth:crate::depth::Book::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8],now:u64)->R<()>{
         if at<self.at{return Err("non-monotonic portfolio input".into());}
         let start=Instant::now();
-        let decoded=crate::rawpaper::decode(source,at,data)?;
+        let decoded=if self.additional.iter().any(|c|c.enabled()&&c.kind().needs_depth()){crate::rawpaper::decode_depth(source,at,data,&mut self.depth)?}else{crate::rawpaper::decode(source,at,data)?};
         self.settle_before(at)?;
         self.at=at;self.events+=1;
         if data.is_empty(){self.gaps[source as usize]+=1;}else{self.frames[source as usize]+=1;}
@@ -110,7 +111,7 @@ impl Portfolio{
     pub fn load_candidate(&mut self,data:&std::path::Path)->R<()>{
         if !self.retired{return Ok(());}
         if self.candidate.is_none(){self.candidate=Some(crate::crossimpact::Live::new(crate::crossimpact::Kind::CrossImpact));}
-        for kind in [crate::crossimpact::Kind::OrderFlow,crate::crossimpact::Kind::TradeFlow]{
+        for kind in crate::crossimpact::Kind::ALL.into_iter().skip(1){
             if !self.additional.iter().any(|c|c.kind()==kind){self.additional.push(crate::crossimpact::Live::new(kind));}
         }
         for c in self.candidate.iter_mut().chain(self.additional.iter_mut()){

@@ -34,7 +34,18 @@ fn next_settlement(lines:&mut std::io::Lines<BufReader<File>>)->R<Option<Settlem
 // Decode a raw event once, then fan out the typed event to independent portfolios.
 #[derive(Debug)]
 pub enum Decoded{
-    Gap(u8),Quote(Venue,crate::Quote),DeltaTrade(Trade),Fx(i64),Spot(i64),Funding(Option<(u64,u64,i64)>),Mark(i64),Reference(Venue,Vec<i64>),Ignore
+    Gap(u8),Depth(Option<crate::depth::Levels>),Quote(Venue,crate::Quote),DeltaTrade(Trade),Fx(i64),Spot(i64),Funding(Option<(u64,u64,i64)>),Mark(i64),Reference(Venue,Vec<i64>),Ignore
+}
+pub fn is_depth(data:&[u8])->bool{
+    data.windows(12).any(|b|b==b"\"ob_updates\"")&&data.windows(8).any(|b|b==b"\"action\"")
+}
+pub fn decode_depth(source:u8,at:u64,data:&[u8],book:&mut crate::depth::Book)->R<Decoded>{
+    if source==0&&data.is_empty(){book.reset();}
+    if source==0&&is_depth(data){
+        let r=book.apply(std::str::from_utf8(data)?);
+        return Ok(Decoded::Depth(if r.is_ok(){book.levels()}else{None}));
+    }
+    decode(source,at,data)
 }
 pub fn decode(source:u8,at:u64,data:&[u8])->R<Decoded>{
     if source>3||data.len()>MAX_FRAME{return Err("invalid raw frame".into());}
@@ -130,7 +141,7 @@ impl Session{
             Decoded::Reference(venue,prices)=>{
                 if self.strategy==Strategy::TradeLeadLag{for price in prices{self.reference(*venue,at,*price);}}
             }
-            Decoded::Ignore=>{}
+            Decoded::Ignore|Decoded::Depth(_)=>{}
         }
         Ok(())
     }

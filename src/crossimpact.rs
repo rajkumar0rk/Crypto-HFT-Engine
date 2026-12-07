@@ -21,17 +21,19 @@ const BUFFER_BPS:f64=1.0;
 const VERSION:u32=1;
 const NAME:&str="cross-impact-ols-1s";
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
-pub enum Kind{#[default] CrossImpact,OrderFlow,TradeFlow}
+pub enum Kind{#[default] CrossImpact,OrderFlow,TradeFlow,MultiDepth,Spread,Sweep,Vacuum,Momentum,Reversion,Breakout}
 impl Kind{
-    pub const ALL:[Self;3]=[Self::CrossImpact,Self::OrderFlow,Self::TradeFlow];
-    pub fn parse(s:&str)->Option<Self>{match s{"cross-impact"=>Some(Self::CrossImpact),"order-flow"=>Some(Self::OrderFlow),"trade-flow"=>Some(Self::TradeFlow),_=>None}}
-    pub fn name(self)->&'static str{match self{Self::CrossImpact=>NAME,Self::OrderFlow=>"aggregated-ofi-15s",Self::TradeFlow=>"signed-trade-flow-60s"}}
-    pub fn slug(self)->&'static str{match self{Self::CrossImpact=>"cross-impact",Self::OrderFlow=>"order-flow",Self::TradeFlow=>"trade-flow"}}
-    fn hold(self)->u64{match self{Self::CrossImpact=>HOLD,Self::OrderFlow=>15*SEC,Self::TradeFlow=>60*SEC}}
-    fn window(self)->u64{match self{Self::CrossImpact=>LOOKBACK,Self::OrderFlow=>5*SEC,Self::TradeFlow=>60*SEC}}
-    fn sample(self)->u64{match self{Self::CrossImpact=>SAMPLE,Self::OrderFlow=>SEC,Self::TradeFlow=>5*SEC}}
-    fn bucket(self)->u64{match self{Self::CrossImpact=>50*MS,Self::OrderFlow=>100*MS,Self::TradeFlow=>250*MS}}
-    fn source(self)->&'static str{match self{Self::CrossImpact=>"https://doi.org/10.1080/1350486X.2022.2080083",Self::OrderFlow=>"https://academic.oup.com/jfec/article-abstract/12/1/47/816163",Self::TradeFlow=>"https://link.springer.com/article/10.1007/s42521-023-00095-9"}}
+    pub const ALL:[Self;10]=[Self::CrossImpact,Self::OrderFlow,Self::TradeFlow,Self::MultiDepth,Self::Spread,Self::Sweep,Self::Vacuum,Self::Momentum,Self::Reversion,Self::Breakout];
+    pub fn parse(s:&str)->Option<Self>{match s{"cross-impact"=>Some(Self::CrossImpact),"order-flow"=>Some(Self::OrderFlow),"trade-flow"=>Some(Self::TradeFlow),"multi-depth"=>Some(Self::MultiDepth),"spread-reversion"=>Some(Self::Spread),"sweep-reversal"=>Some(Self::Sweep),"vacuum-breakout"=>Some(Self::Vacuum),"momentum-continuation"=>Some(Self::Momentum),"mean-reversion"=>Some(Self::Reversion),"volatility-breakout"=>Some(Self::Breakout),_=>None}}
+    pub fn name(self)->&'static str{match self{Self::CrossImpact=>NAME,Self::OrderFlow=>"aggregated-ofi-15s",Self::TradeFlow=>"signed-trade-flow-60s",Self::MultiDepth=>"multi-level-ofi-30s",Self::Spread=>"statistical-spread-60s",Self::Sweep=>"liquidity-sweep-reversal-60s",Self::Vacuum=>"liquidity-vacuum-30s",Self::Momentum=>"momentum-continuation-300s",Self::Reversion=>"mean-reversion-300s",Self::Breakout=>"volatility-breakout-300s"}}
+    pub fn slug(self)->&'static str{match self{Self::CrossImpact=>"cross-impact",Self::OrderFlow=>"order-flow",Self::TradeFlow=>"trade-flow",Self::MultiDepth=>"multi-depth",Self::Spread=>"spread-reversion",Self::Sweep=>"sweep-reversal",Self::Vacuum=>"vacuum-breakout",Self::Momentum=>"momentum-continuation",Self::Reversion=>"mean-reversion",Self::Breakout=>"volatility-breakout"}}
+    fn hold(self)->u64{match self{Self::CrossImpact=>HOLD,Self::OrderFlow=>15*SEC,Self::TradeFlow=>60*SEC,Self::MultiDepth=>30*SEC,Self::Spread=>60*SEC,Self::Sweep=>60*SEC,Self::Vacuum=>30*SEC,Self::Momentum=>300*SEC,Self::Reversion=>300*SEC,Self::Breakout=>300*SEC}}
+    fn window(self)->u64{match self{Self::CrossImpact=>LOOKBACK,Self::OrderFlow=>5*SEC,Self::TradeFlow=>60*SEC,Self::MultiDepth=>10*SEC,Self::Spread=>60*SEC,Self::Sweep=>60*SEC,Self::Vacuum=>15*SEC,Self::Momentum=>300*SEC,Self::Reversion=>300*SEC,Self::Breakout=>300*SEC}}
+    fn sample(self)->u64{match self{Self::CrossImpact=>SAMPLE,Self::OrderFlow=>SEC,Self::TradeFlow=>5*SEC,Self::MultiDepth=>2*SEC,Self::Spread=>5*SEC,Self::Sweep=>5*SEC,Self::Vacuum=>2*SEC,Self::Momentum=>5*SEC,Self::Reversion=>5*SEC,Self::Breakout=>5*SEC}}
+    fn bucket(self)->u64{match self{Self::CrossImpact=>50*MS,Self::OrderFlow=>100*MS,Self::TradeFlow=>250*MS,Self::MultiDepth=>250*MS,Self::Spread=>250*MS,Self::Sweep=>250*MS,Self::Vacuum=>250*MS,Self::Momentum=>500*MS,Self::Reversion=>500*MS,Self::Breakout=>500*MS}}
+    pub fn needs_depth(self)->bool{matches!(self,Self::MultiDepth|Self::Sweep|Self::Vacuum)}
+    fn needs_trades(self)->bool{matches!(self,Self::TradeFlow|Self::Sweep)}
+    fn source(self)->&'static str{match self{Self::CrossImpact=>"https://doi.org/10.1080/1350486X.2022.2080083",Self::OrderFlow=>"https://academic.oup.com/jfec/article-abstract/12/1/47/816163",Self::TradeFlow=>"https://link.springer.com/article/10.1007/s42521-023-00095-9",Self::MultiDepth=>"https://arxiv.org/abs/1907.06230",Self::Spread=>"https://mitsloan.mit.edu/cfi/trading-and-arbitrage-cryptocurrency-markets",Self::Sweep=>"https://arxiv.org/abs/1907.06230",Self::Vacuum=>"https://arxiv.org/abs/1907.06230",Self::Momentum=>"https://doi.org/10.1111/fire.12290",Self::Reversion=>"https://www.sciencedirect.com/science/article/pii/S1062940822000833",Self::Breakout=>"https://www.sciencedirect.com/science/article/pii/S1544612319300315"}}
 }
 fn default_hold()->u64{HOLD}
 #[derive(Clone,Default,Serialize,Deserialize)]
@@ -41,14 +43,38 @@ struct Features{
     #[serde(default)] kind:Kind,
     #[serde(default)] ofi:VecDeque<(u64,f64,f64,u64)>,
     #[serde(default)] trades:VecDeque<(u64,f64,f64)>,
+    #[serde(default)] depth_last:Option<(u64,crate::depth::Levels)>,
+    #[serde(default)] depth_flow:VecDeque<(u64,[f64;5])>,
+    #[serde(default)] depth_history:VecDeque<(u64,f64,f64)>,
+    #[serde(default)] fx:Option<(u64,i64)>,
 }
 impl Features{
-    fn clear(&mut self){for h in &mut self.history{h.clear();}self.ofi.clear();self.trades.clear();self.last_sample=None;}
+    fn clear(&mut self){for h in &mut self.history{h.clear();}self.ofi.clear();self.trades.clear();self.depth_last=None;self.depth_flow.clear();self.depth_history.clear();self.fx=None;self.last_sample=None;}
     fn trade(&mut self,at:u64,t:&crate::maker::Trade){
-        if self.kind!=Kind::TradeFlow||t.size<=0{return;}
+        if !self.kind.needs_trades()||t.size<=0{return;}
         let bucket=at/SEC*SEC;let volume=t.size as f64;let signed=if t.aggressor==crate::Side::Long{volume}else{-volume};
         if let Some(b)=self.trades.back_mut().filter(|b|b.0==bucket){b.1+=signed;b.2+=volume;}else{self.trades.push_back((bucket,signed,volume));}
         while self.trades.front().is_some_and(|b|at.saturating_sub(b.0)>62*SEC){self.trades.pop_front();}
+    }
+    fn depth(&mut self,at:u64,level:Option<crate::depth::Levels>){
+        if !self.kind.needs_depth(){return;}
+        let Some(l)=level else{self.depth_last=None;self.depth_flow.clear();self.depth_history.clear();return;};
+        let (bid,ask)=l.totals();
+        if let Some((prev_at,prev))=&self.depth_last{
+            if at.saturating_sub(*prev_at)>SEC{self.depth_flow.clear();self.depth_history.clear();}
+            else {
+                let flow=l.ofi(prev);
+                let bucket=at/(100*MS)*(100*MS);
+                if let Some(b)=self.depth_flow.back_mut().filter(|b|b.0==bucket){for i in 0..5{b.1[i]+=flow[i];}}
+                else{self.depth_flow.push_back((bucket,flow));}
+            }
+        }
+        self.depth_last=Some((at,l));
+        let bucket=at/(250*MS)*(250*MS);
+        if self.depth_history.back().is_some_and(|b|b.0==bucket){self.depth_history.pop_back();}
+        self.depth_history.push_back((bucket,bid,ask));
+        while self.depth_history.front().is_some_and(|b|at.saturating_sub(b.0)>62*SEC){self.depth_history.pop_front();}
+        while self.depth_flow.front().is_some_and(|b|at.saturating_sub(b.0)>12*SEC){self.depth_flow.pop_front();}
     }
     fn update(&mut self,v:Venue,q:Quote)->bool{
         let kind=self.kind;
@@ -70,6 +96,16 @@ impl Features{
         while h.front().is_some_and(|p|q.received_ns.saturating_sub(p.received_ns)>kind.window()+2*SEC){h.pop_front();}
         true
     }
+    fn range(&self,target:u64)->Option<(f64,f64,f64,f64)>{
+        let h=&self.history[0];let current=h.back()?;
+        let (mut low,mut high,mut sum,mut ss,mut n,mut prev)=(f64::INFINITY,0.0f64,0.0,0.0,0u64,None::<f64>);
+        // Exclude the current quote from range/volatility computation.
+        for p in h.iter().filter(|p|p.received_ns>=target&&p.received_ns<current.received_ns){
+            let m=p.mid() as f64;low=low.min(m);high=high.max(m);sum+=m;n+=1;
+            if let Some(v)=prev{ss+=((m/v-1.0)*10000.0).powi(2);}prev=Some(m);
+        }
+        if n<3{return None;}Some((low,high,sum/n as f64,ss.sqrt()))
+    }
     fn sample(&mut self,at:u64)->Option<[f64;N]>{
         if self.last_sample.is_some_and(|p|at.saturating_sub(p)<self.kind.sample()){return None;}
         let mut x=[1.0;N];let target=at.checked_sub(self.kind.window())?;
@@ -77,7 +113,7 @@ impl Features{
             let q=h.back()?;
             if at.checked_sub(q.received_ns)?>300*MS{return None;}
             let prev=h.iter().rev().find(|p|p.received_ns<=target)?;
-            if target-prev.received_ns>300*MS{return None;}
+            if target-prev.received_ns>300*MS+self.kind.bucket(){return None;}
             x[1+i]=(q.mid() as f64/prev.mid() as f64-1.0)*10000.0;
             x[4+i]=10.0*(q.bid_size as f64-q.ask_size as f64)/(q.bid_size as f64+q.ask_size as f64);
         }
@@ -93,6 +129,48 @@ impl Features{
                 let (s5,v5)=self.trades.iter().filter(|b|b.0>=at.saturating_sub(5*SEC)).fold((0.0,0.0),|(s,v),b|(s+b.1,v+b.2));
                 if v<=0.0||v5<=0.0{return None;}
                 x=[1.0,10.0*s/v,10.0*s5/v5,x[1],(x[2]+x[3])/2.0,x[4],(x[5]+x[6])/2.0];
+            }
+            Kind::MultiDepth=>{
+                let (t,l)=self.depth_last.as_ref()?;
+                if at.saturating_sub(*t)>300*MS||self.depth_flow.front().is_none_or(|b|b.0>target+SEC){return None;}
+                let mut flow=[0.0;5];for (_,f) in self.depth_flow.iter().filter(|b|b.0>=target){for i in 0..5{flow[i]+=f[i];}}
+                let (bid,ask)=l.totals();
+                x=[1.0,flow[0].clamp(-100.0,100.0),flow[1].clamp(-100.0,100.0),flow[2].clamp(-100.0,100.0),flow[3].clamp(-100.0,100.0),flow[4].clamp(-100.0,100.0),10.0*(bid-ask)/(bid+ask)];
+            },
+            Kind::Spread=>{
+                let (ft,fx)=self.fx?;if at.saturating_sub(ft)>15*SEC{return None;}
+                let h=&self.history[0];let q=h.back()?;let b=self.history[1].back()?;let y=self.history[2].back()?;
+                let basis=((b.mid() as f64+y.mid() as f64)*0.5*fx as f64/1e6/q.mid() as f64-1.0)*10000.0;
+                // Estimate prior basis using relative returns over the same window (FX assumed stable over 60s).
+                x=[1.0,basis,(x[2]+x[3])*0.5-x[1],x[1],x[4],x[5],x[6]];
+            },
+            Kind::Sweep|Kind::Vacuum=>{
+                let (t,l)=self.depth_last.as_ref()?;
+                if at.saturating_sub(*t)>300*MS{return None;}
+                let (bid,ask)=l.totals();
+                let (_,pb,pa)=self.depth_history.iter().rev().find(|b|b.0<=target)?;
+                if *pb<=0.0||*pa<=0.0{return None;}
+                let (bd,ad)=((bid/pb).ln(),(ask/pa).ln());
+                let (low,high,mean,vol)=self.range(target)?;
+                let q=self.history[0].back()?.mid() as f64;
+                let reclaim=(q-low).min(high-q).max(0.0)/q*10000.0;
+                if self.kind==Kind::Sweep{
+                    let (s,v)=self.trades.iter().filter(|b|b.0>=at.saturating_sub(5*SEC)).fold((0.0,0.0),|(s,v),b|(s+b.1,v+b.2));
+                    if v<=0.0{return None;}
+                    x=[1.0,x[1],10.0*s/v,bd,ad,reclaim,(q-mean)/q*10000.0];
+                }else{x=[1.0,x[1],bd,ad,10.0*(bid-ask)/(bid+ask),vol,(q-mean)/q*10000.0];}
+            },
+            Kind::Momentum|Kind::Reversion|Kind::Breakout=>{
+                let (low,high,mean,vol)=self.range(target)?;
+                let q=self.history[0].back()?.mid() as f64;
+                let trend=x[1];let reference=(x[2]+x[3])*0.5;
+                let deviation=(q-mean)/mean*10000.0;
+                let above=(q-high)/high*10000.0;let below=(q-low)/low*10000.0;
+                x=match self.kind{
+                    Kind::Momentum=>[1.0,trend,reference,deviation,vol,trend*vol/10.0,x[4]],
+                    Kind::Reversion=>[1.0,deviation,trend,vol,deviation*vol/10.0,x[4],reference-trend],
+                    _=>[1.0,above,below,vol,(high-low)/mean*10000.0,trend,reference],
+                };
             }
         }
         self.last_sample=Some(at);
@@ -135,11 +213,20 @@ impl Row{
     }
 }
 fn predict(b:&[f64;N],x:&[f64;N])->f64{b.iter().zip(x).map(|(b,x)|b*x).sum()}
-fn side(b:&[f64;N],t:&Trial,promo:bool)->i8{
+fn side_kind(b:&[f64;N],t:&Trial,promo:bool,kind:Kind)->i8{
     let f=predict(b,&t.x);
     let spread=(t.signal.ask-t.signal.bid)as f64/t.signal.mid()as f64*10000.0;
     let threshold=spread+(if promo{FEE}else{2.0*FEE})*10000.0+2.0*SLIP*10000.0+BUFFER_BPS;
-    if f>threshold{1}else if f< -threshold{-1}else{0}
+    let s=if f>threshold{1}else if f< -threshold{-1}else{0};
+    // Distinct economic hypotheses; regression alone cannot turn one into another.
+    match kind{
+        Kind::Momentum if t.x[1]*s as f64<=0.0=>0,
+        Kind::Reversion if t.x[1]*s as f64>=0.0=>0,
+        Kind::Breakout if (s>0&&t.x[1]<=0.0)||(s<0&&t.x[2]>=0.0)=>0,
+        Kind::Sweep if t.x[1]*s as f64>=0.0||t.x[2]*s as f64>=0.0=>0,
+        Kind::Vacuum if (s>0&&t.x[3]>=0.0)||(s<0&&t.x[2]>=0.0)=>0,
+        _=>s,
+    }
 }
 #[derive(Clone,Default,Serialize,Deserialize)]
 struct Metrics{
@@ -198,6 +285,8 @@ impl Live{
             return Ok(());
         }
         if let Decoded::DeltaTrade(t)=d{self.features.trade(utc,t);return Ok(());}
+        if let Decoded::Depth(l)=d{self.features.depth(utc,*l);return Ok(());}
+        if let Decoded::Fx(f)=d{self.features.fx=Some((utc,*f));return Ok(());}
         let Decoded::Quote(v,q)=d else{return Ok(());};
         let q=Quote{received_ns:utc,..*q};
         if !self.features.update(*v,q){
@@ -215,7 +304,7 @@ impl Live{
         let m=self.model.as_ref().unwrap();
         if self.halted||self.trial.is_some()||utc<=self.metrics.busy_until||utc<=m.last{return Ok(());}
         self.evaluations+=1;self.max_abs_forecast_bps=self.max_abs_forecast_bps.max(predict(&m.coefficients,&x).abs());
-        let t=Trial::for_kind(utc,x,q,self.kind);let s=side(&m.coefficients,&t,false);
+        let t=Trial::for_kind(utc,x,q,self.kind);let s=side_kind(&m.coefficients,&t,false,self.kind);
         if s!=0&&q.ask as f64*1.0007*1e-9<=100.0+self.metrics.net{self.trial=Some((t,s));}
         Ok(())
     }
@@ -237,6 +326,8 @@ impl Samples{
     fn apply(&mut self,at:u64,d:Decoded)->R<()>{
         if matches!(d,Decoded::Gap(_)){return self.gap(at);}
         if let Decoded::DeltaTrade(t)=d{self.features.trade(at,&t);return Ok(());}
+        if let Decoded::Depth(l)=d{self.features.depth(at,l);return Ok(());}
+        if let Decoded::Fx(f)=d{self.features.fx=Some((at,f));return Ok(());}
         let Decoded::Quote(v,q)=d else{return Ok(());};let q=Quote{received_ns:at,..q};
         if !self.features.update(v,q){return self.gap(at);}
         if v!=Venue::Delta{return Ok(());}
@@ -274,9 +365,9 @@ fn extract(data:&Path,tmp:&Path,kind:Kind)->R<(u64,u64,u64,usize,u64)>{
     // Bound initial research to the latest 30 completed segments (~1h); do not claim all-history coverage.
     if files.len()>30{files.drain(..files.len()-30);}if files.is_empty(){return Err("no verified completed live journals".into());}
     let mut s=Samples{features:Features{kind,..Features::default()},pending:VecDeque::new(),out:BufWriter::new(File::create(tmp)?),first:0,last:0,rows:0};
-    let mut prior:Option<(String,u64)>=None;let mut last=0;let mut frames=0;
+    let mut prior:Option<(String,u64)>=None;let mut last=0;let mut frames=0;let mut book=crate::depth::Book::default();
     for (run,i,p) in &files{
-        if prior.as_ref().is_some_and(|(r,j)|r!=run||j+1!=*i){s.gap(last)?;}
+        if prior.as_ref().is_some_and(|(r,j)|r!=run||j+1!=*i){s.gap(last)?;book.reset();}
         prior=Some((run.clone(),*i));
         let f=File::open(p.join("raw.ticks.gz"))?;
         let mut child=Command::new("gzip").arg("-dc").stdin(Stdio::from(f)).stdout(Stdio::piped()).spawn()?;
@@ -291,7 +382,10 @@ fn extract(data:&Path,tmp:&Path,kind:Kind)->R<(u64,u64,u64,usize,u64)>{
             let len=u32::from_le_bytes(h[9..].try_into()?)as usize;
             if source>3||len>512*1024||at<last{return Err("invalid or unordered raw journal".into());}
             bytes.resize(len,0);r.read_exact(&mut bytes)?;last=at;frames+=1;
-            if relevant(source,&bytes)||(kind==Kind::TradeFlow&&source==0&&bytes.windows(8).any(|b|b==b"\"trades\"")){s.apply(at,rawpaper::decode(source,at,&bytes)?)?;}
+            if relevant(source,&bytes)||(kind.needs_trades()&&source==0&&bytes.windows(8).any(|b|b==b"\"trades\""))||(kind.needs_depth()&&source==0&&crate::rawpaper::is_depth(&bytes))||(kind==Kind::Spread&&source==0&&bytes.windows(10).any(|b|b==b".DEUSDTUSD")){
+                let d=if kind.needs_depth(){rawpaper::decode_depth(source,at,&bytes,&mut book)?}else{rawpaper::decode(source,at,&bytes)?};
+                s.apply(at,d)?;
+            }
         }
         drop(r);if !child.wait()?.success(){return Err("gzip invalid".into());}
     }
@@ -318,7 +412,7 @@ fn rows(path:&Path,mut f:impl FnMut(Row)->R<()>)->R<()>{
     for l in BufReader::new(File::open(path)?).lines(){
         let r:Row=serde_json::from_str(&l?)?;watermark=watermark.max(r.end);pending.push(r);
         pending.sort_by_key(|r|r.trial.start);
-        while pending.first().is_some_and(|r|r.trial.start.saturating_add(65*SEC)<watermark){f(pending.remove(0))?;}
+        while pending.first().is_some_and(|r|r.trial.start.saturating_add(305*SEC)<watermark){f(pending.remove(0))?;}
     }
     pending.sort_by_key(|r|r.trial.start);for r in pending{f(r)?;}Ok(())
 }
@@ -343,7 +437,7 @@ pub fn research(data:&Path,output:&Path,kind:Kind)->R<()>{
             if r.trial.start<split{return Ok(());}
             if let Some(y)=r.label(){let e=y-predict(&coeff,&r.trial.x);sse+=e*e;sy+=y;sy2+=y*y;valid+=1;}
             normal.observe(&r);promo.observe(&r);
-            normal.record(&r,side(&coeff,&r.trial,false),false);promo.record(&r,side(&coeff,&r.trial,true),true);
+            normal.record(&r,side_kind(&coeff,&r.trial,false,kind),false);promo.record(&r,side_kind(&coeff,&r.trial,true,kind),true);
             Ok(())
         })?;
         let train_days=training_days.values().filter(|(a,b)|b-a>=6*3600*SEC).count()as u64;
@@ -351,7 +445,7 @@ pub fn research(data:&Path,output:&Path,kind:Kind)->R<()>{
         m.approved=last-first>=7*DAY&&train>=10000&&train_days>=3&&m.normal.passes();
         m.paper_eligible=train>=200&&valid>=100&&m.normal.unresolved==0&&m.normal.net>=0.0&&m.normal.stress>=0.0&&m.normal.max_dd<10.0;
         let denom=if valid>0{sy2-sy*sy/valid as f64}else{0.0};
-        let report=json!({"strategy":kind.name(),"research_source":kind.source(),"hold_seconds":kind.hold()/SEC,"lookback_ms":kind.window()/MS,"method":"chronological 60/40 train/holdout; one frozen model, no parameter search","coverage_seconds":(last-first)/SEC,"segments":files,"raw_frames":frames,"samples":n,"test_labels":valid,"test_r2":if denom>0.0{Some(1.0-sse/denom)}else{None},"model":m,"scalper_offer_sensitivity":promo,"activation":"initial paper eligibility, not profitability approval","paper_gate":{"min_training_labels":200,"min_holdout_labels":100,"no_unresolved":true,"nonnegative_normal_and_double_slippage":true,"zero_trades_allowed_for_exploration":true},"reliability_gate":{"span_days":7,"training_days_with_6h":3,"holdout_profitable_days_with_6h":3,"closed_trades":100,"positive_normal_fee_and_double_slippage":true,"unresolved_trades":0},"limitations":["L1 feature adaptation, not full L2 paper replication","public data only; simulated fills","funding-boundary exposures flagged incomplete","Scalper Offer is conditional and not required for approval"]});
+        let report=json!({"strategy":kind.name(),"research_source":kind.source(),"hold_seconds":kind.hold()/SEC,"lookback_ms":kind.window()/MS,"method":"chronological 60/40 train/holdout; one frozen model, no parameter search","coverage_seconds":(last-first)/SEC,"segments":files,"raw_frames":frames,"samples":n,"test_labels":valid,"test_r2":if denom>0.0{Some(1.0-sse/denom)}else{None},"model":m,"scalper_offer_sensitivity":promo,"activation":"initial paper eligibility, not profitability approval","paper_gate":{"min_training_labels":200,"min_holdout_labels":100,"no_unresolved":true,"nonnegative_normal_and_double_slippage":true,"zero_trades_allowed_for_exploration":true},"reliability_gate":{"span_days":7,"training_days_with_6h":3,"holdout_profitable_days_with_6h":3,"closed_trades":100,"positive_normal_fee_and_double_slippage":true,"unresolved_trades":0},"limitations":["Research adaptations, not exact published model reproductions","public data only; simulated fills","funding-boundary exposures flagged incomplete","Scalper Offer is conditional and not required for approval"]});
         status::durable_write(output,serde_json::to_string_pretty(&report)?.as_bytes())?;
         println!("CROSSIMPACT_RESEARCH {}",serde_json::to_string(&report)?);
         Ok(())
@@ -380,5 +474,5 @@ pub fn research(data:&Path,output:&Path,kind:Kind)->R<()>{
         let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:200,train_days:0,normal:Metrics::default(),approved:false,kind:Kind::CrossImpact,test_labels:100,paper_eligible:true};
         assert!(m.valid());assert!(!m.approved);
     }
-    #[test]fn price_forecast_must_cover_cost(){let t=Trial::new(SEC,[1.0;N],q(SEC,50_000_000_000));let mut b=[0.0;N];b[0]=5.0;assert_eq!(side(&b,&t,false),0);b[0]=20.0;assert_eq!(side(&b,&t,false),1);}
+    #[test]fn price_forecast_must_cover_cost(){let t=Trial::new(SEC,[1.0;N],q(SEC,50_000_000_000));let mut b=[0.0;N];b[0]=5.0;assert_eq!(side_kind(&b,&t,false,Kind::CrossImpact),0);b[0]=20.0;assert_eq!(side_kind(&b,&t,false,Kind::CrossImpact),1);}
 }

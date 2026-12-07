@@ -7,9 +7,22 @@ struct Frame<'a> {
     action: &'a str, sy: &'a str, #[serde(rename="type")] kind: &'a str,
     seq: u64, cs: u32, #[serde(borrow)] a: Vec<[&'a str;2]>, #[serde(borrow)] b: Vec<[&'a str;2]>,
 }
-#[derive(Default)]
+#[derive(Default,serde::Serialize,serde::Deserialize)]
 pub struct Book {
     bids: BTreeMap<i64,(String,String)>, asks: BTreeMap<i64,(String,String)>, seq: Option<u64>,
+}
+#[derive(Clone,Copy,Debug,serde::Serialize,serde::Deserialize)]
+pub struct Levels{pub bids:[(i64,i64);5],pub asks:[(i64,i64);5]}
+impl Levels{
+    pub fn totals(&self)->(f64,f64){(self.bids.iter().map(|x|x.1 as f64).sum(),self.asks.iter().map(|x|x.1 as f64).sum())}
+    pub fn ofi(&self,p:&Self)->[f64;5]{
+        std::array::from_fn(|i|{
+            let (b,bs)=self.bids[i];let (a,asize)=self.asks[i];let (pb,pbs)=p.bids[i];let (pa,pas)=p.asks[i];
+            let e=if b>pb{bs as f64}else if b==pb{(bs-pbs)as f64}else{-(pbs as f64)};
+            let f=if a<pa{asize as f64}else if a==pa{(asize-pas)as f64}else{-(pas as f64)};
+            (e-f)/((bs as f64+asize as f64+pbs as f64+pas as f64)/4.0).max(1.0)
+        })
+    }
 }
 const MAX_LEVELS: usize=100_000;
 fn apply_side(side: &mut BTreeMap<i64,(String,String)>, updates: Vec<[&str;2]>) -> Option<()> {
@@ -31,6 +44,14 @@ fn crc32(data: &[u8]) -> u32 {
 }
 impl Book {
     pub fn reset(&mut self) { self.bids.clear(); self.asks.clear(); self.seq=None; }
+    pub fn levels(&self)->Option<Levels>{
+        self.seq?;
+        if self.bids.len()<5||self.asks.len()<5{return None;}
+        let mut bids=[(0,0);5];let mut asks=[(0,0);5];
+        for (i,(&p,(_,s))) in self.bids.iter().rev().take(5).enumerate(){bids[i]=(p,fixed(s,8)?);}
+        for (i,(&p,(_,s))) in self.asks.iter().take(5).enumerate(){asks[i]=(p,fixed(s,8)?);}
+        Some(Levels{bids,asks})
+    }
     pub fn top(&self) -> Option<(i64,i64)> {
         self.seq?;
         Some((*self.bids.last_key_value()?.0,*self.asks.first_key_value()?.0))
