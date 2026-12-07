@@ -18,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - name: Build and test read-only service
         run: |
-          cargo test --locked --features testnet-execution
+          cargo test --features testnet-execution
           cargo build --locked --release --features testnet-execution --bin demo-account-monitor
           mkdir package
           cp target/release/demo-account-monitor package/
