@@ -4,7 +4,8 @@ use std::{env,path::Path};
 async fn main()->Result<(),Box<dyn std::error::Error>>{
     if rustls::crypto::CryptoProvider::get_default().is_none(){rustls::crypto::ring::default_provider().install_default().map_err(|_|"TLS provider initialization failed")?;}
     let a:Vec<_>=env::args().collect();
-    if a.len()<2{println!("TESTNET ONLY: open | reconcile ID | place ID buy/sell PRICE entry/reduce maker/ioc AUDIT_PATH | cancel ID PRODUCT_ID");return Ok(());}
+    if a.len()<2{println!("TESTNET ONLY: demo-preflight | open | reconcile ID | place ID buy/sell PRICE entry/reduce maker/ioc AUDIT_PATH | cancel ID PRODUCT_ID");return Ok(());}
+    if a[1]=="demo-preflight" && a.len()==2{println!("{}",Testnet::demo_preflight().await?);return Ok(());}
     let t=Testnet::from_env()?;
     let v=match a[1].as_str(){
         "open" if a.len()==2=>t.open_orders().await?,

@@ -12,6 +12,30 @@ pub fn sign(secret:&[u8],method:&str,ts:&str,path:&str,query:&str,body:&str)->St
     let tag=h.sign();let mut out=String::with_capacity(64);
     for b in tag.as_ref(){use std::fmt::Write;let _=write!(out,"{b:02x}");}out
 }
+fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
+fn verify_preferences(v:&Value,expected:u64)->R<()>{
+    let id=v.get("user_id").and_then(|x|x.as_u64().or_else(||x.as_str()?.parse().ok()));
+    if id!=Some(expected){return Err("Demo account identity mismatch".into());}
+    if v.get("default_auto_topup").and_then(Value::as_bool)!=Some(false){return Err("disable Demo auto margin topup first".into());}
+    if v.get("margin_mode").is_some_and(|m|m.as_str()!=Some("isolated")){return Err("Demo margin mode is not isolated".into());}
+    Ok(())
+}
+fn verify_flat(v:&Value)->R<()>{
+    let rows=v.get("result").and_then(Value::as_array).ok_or("position response invalid")?;
+    if rows.iter().any(|p|p.get("size").and_then(number)!=Some(0.0)){return Err("Demo account has open or unknown positions".into());}
+    if v.get("meta").and_then(|m|m.get("after")).is_some_and(|a|!a.is_null()&&a.as_str()!=Some("")){return Err("position pagination not verified".into());}
+    Ok(())
+}
+fn verify_no_orders(v:&Value)->R<()>{
+    if !v.get("result").and_then(Value::as_array).is_some_and(Vec::is_empty){return Err("Demo account has active or unknown orders".into());}
+    if v.get("meta").and_then(|m|m.get("after")).is_some_and(|a|!a.is_null()&&a.as_str()!=Some("")){return Err("order pagination not verified".into());}
+    Ok(())
+}
+fn verify_product(v:&Value,symbol:&str,contract:i64)->R<u64>{
+    if v.get("symbol").and_then(Value::as_str)!=Some(symbol)||v.get("trading_status").and_then(Value::as_str)!=Some("operational")
+       ||v.get("contract_value").and_then(number)!=Some(contract as f64/1_000_000.0){return Err("Demo product contract mismatch".into());}
+    v.get("id").and_then(Value::as_u64).filter(|x|*x>0).ok_or_else(||"invalid product id".into())
+}
 fn id_valid(id:&str)->bool{!id.is_empty()&&id.len()<=32&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<String>{
     if !id_valid(id)||fixed(price,6).filter(|p|*p>0).is_none(){return Err("invalid id or limit price".into());}
@@ -23,8 +47,45 @@ impl Testnet{
         let key=std::env::var("HFT_TESTNET_API_KEY")?;
         let secret=std::env::var("HFT_TESTNET_API_SECRET")?;
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
-        let client=Client::builder().https_only(true).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(1).tcp_nodelay(true).build()?;
+        Self::new(key,secret)
+    }
+    fn new(key:String,secret:String)->R<Self>{
+        if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
+        let client=Client::builder().https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(1).tcp_nodelay(true).build()?;
         Ok(Self{client,key,secret})
+    }
+    /// Local operator invokes this read-only check. Never log account IDs or credentials.
+    pub async fn demo_preflight()->R<Value>{
+        if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("explicit Demo endpoint required".into());}
+        let id=|name:&str|->R<u64>{let v=std::env::var(name).map_err(|_|"missing expected account identity")?.parse::<u64>().map_err(|_|"invalid expected account identity")?;if v==0{return Err("invalid expected account identity".into())}Ok(v)};
+        let expected=id("EXPECTED_DELTA_ACCOUNT_ID")?;
+        let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;
+        let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
+        if expected==main||expected==other||main==other{return Err("account isolation identity collision".into());}
+        let t=Self::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo API key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo API secret")?)?;
+        let prefs=t.request(Method::GET,"/v2/users/trading_preferences","","").await?;
+        let p=prefs.get("result").ok_or("missing preferences result")?;
+        verify_preferences(p,expected)?;
+        let positions=t.request(Method::GET,"/v2/positions/margined","","").await?;
+        verify_flat(&positions)?;
+        let orders=t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=50","").await?;
+        verify_no_orders(&orders)?;
+        let mut products=Vec::new();
+        for (symbol,contract) in [("BTCUSD",1000),("ETHUSD",10000)]{
+            let p=t.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await?;
+            let p=p.get("result").ok_or("missing product result")?;
+            let pid=verify_product(p,symbol,contract)?;
+            let l=t.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await?;
+            if l.get("result").and_then(|x|x.get("leverage")).and_then(number)!=Some(10.0){return Err("set both Demo products to 10x first".into());}
+            products.push(json!({"symbol":symbol,"contract_verified":true,"leverage":10}));
+        }
+        let wallet=t.request(Method::GET,"/v2/wallet/balances","","").await?;
+        let rows=wallet.get("result").and_then(Value::as_array).ok_or("wallet response invalid")?;
+        let usd=rows.iter().filter(|x|x.get("asset_symbol").and_then(Value::as_str)==Some("USD")).collect::<Vec<_>>();
+        if usd.len()!=1{return Err("USD wallet not verified".into());}
+        let available=usd[0].get("available_balance").and_then(number).ok_or("USD available balance not verified")?;
+        if available<200.0{return Err("Demo USD available balance below configured combined allocation of 200".into());}
+        Ok(json!({"result":"DEMO_READ_ONLY_CHECK_PASSED","account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"margin_mode_verified":false,"operator_must_confirm_isolated":true,"orders_submitted":0}))
     }
     async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
@@ -73,6 +134,17 @@ impl Testnet{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn demo_preflight_schema_guards(){
+        assert!(verify_preferences(&json!({"user_id":2,"default_auto_topup":false}),2).is_ok());
+        assert!(verify_preferences(&json!({"user_id":1,"default_auto_topup":false}),2).is_err());
+        assert!(verify_preferences(&json!({"user_id":2,"default_auto_topup":true}),2).is_err());
+        assert!(verify_preferences(&json!({"user_id":2,"default_auto_topup":false,"margin_mode":"cross"}),2).is_err());
+        assert!(verify_flat(&json!({"result":[{"size":"0"}]})).is_ok());
+        assert!(verify_flat(&json!({"result":[{"size":5}]})).is_err());
+        assert!(verify_no_orders(&json!({"result":[]})).is_ok());
+        assert!(verify_no_orders(&json!({"result":[],"meta":{"after":"cursor"}})).is_err());
+        assert!(verify_product(&json!({"id":4,"symbol":"ETHUSD","trading_status":"operational","contract_value":"0.01"}),"ETHUSD",10000).is_ok());
+    }
     #[test]fn hmac_vector(){assert_eq!(sign(b"key","The quick brown fox jumps over the lazy dog","","","",""),"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");}
     #[test]fn order_is_btc_one_lot_and_bounded(){let v:Value=serde_json::from_str(&intent("test-1",Side::Long,"50000",false,true).unwrap()).unwrap();assert_eq!(v["product_symbol"],"BTCUSD");assert_eq!(v["size"],1);assert_eq!(v["post_only"],true);assert!(intent("../bad",Side::Long,"1",false,true).is_err());assert!(intent("ok",Side::Long,"0",false,true).is_err());}
 }
