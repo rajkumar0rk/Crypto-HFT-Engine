@@ -1,0 +1,119 @@
+//! Demo order payload and stop evidence, shared with mock tests.
+//! Order placement must be performed by a dedicated verified testnet owner.
+use crate::{Quote,leadlag::{Asset,MAX_AGE_NS},leadlag_execution::{Intent,Direction,LOTS,OrderEvidence,Terminal}};
+use serde_json::{Value,json};
+const SCALE:i128=1_000_000;
+fn id_ok(s:&str)->bool{!s.is_empty()&&s.len()<=32&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
+fn down(p:i128,t:i128)->i128{p/t*t}
+fn up(p:i128,t:i128)->i128{(p+t-1)/t*t}
+fn decimal(p:i128)->String{format!("{}.{:06}",p/SCALE,p%SCALE)}
+fn num(v:&Value)->Option<i64>{v.as_i64().or_else(||v.as_str()?.parse().ok())}
+fn price(v:&Value)->Option<i64>{crate::fixed(v.as_str()?,6)}
+#[derive(Clone,Copy,Debug)]
+pub struct Product{pub asset:Asset,pub id:u64,pub tick_micro:i64,pub maintenance_ppm:u32,pub fee_gst_ppm:u32}
+#[derive(Clone,Copy,Debug)]
+pub struct DemoQuote{pub quote:Quote,pub mark_micro:i64,pub mark_at:u64}
+#[derive(Clone,Debug)]
+pub struct Prepared{pub intent:Intent,pub body:Value,pub limit_micro:i64,pub stop_micro:Option<i64>,pub valid_until_ns:u64}
+impl Product{
+    pub fn prepare(self,i:&Intent,d:DemoQuote,now:u64,available_micro:i64)->Option<Prepared>{
+        let q=d.quote;let tick=self.tick_micro as i128;
+        if self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>LOTS||
+           q.bid<=0||q.ask<q.bid||q.exchange_ns>q.received_ns||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||
+           d.mark_micro<=0||d.mark_at>now||now-d.mark_at>MAX_AGE_NS||
+           self.maintenance_ppm==0||self.maintenance_ppm>=100_000||self.fee_gst_ppm>100_000{return None}
+        let buy=i.side==Direction::Buy;
+        let depth=if buy{q.ask_size}else{q.bid_size};
+        if depth<(i.size as i64)*100_000_000{return None}
+        if i.reduce_only{
+            if !((i.before>0&&!buy&&i.size==i.before)||(i.before<0&&buy&&i.size==-i.before)){return None}
+        }else if i.before!=0||i.size!=LOTS{return None}
+        // Bound adverse entry/exit limit to 5 bps, rounding inward.
+        let limit=if buy{down(q.ask as i128*10005/10000,tick)}else{up((q.bid as i128*9995+9999)/10000,tick)};
+        if limit<=0||limit>i64::MAX as i128||(buy&&limit<q.ask as i128)||(!buy&&limit>q.bid as i128){return None}
+        let mut body=json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"limit_order",
+            "limit_price":decimal(limit),"time_in_force":"ioc","reduce_only":i.reduce_only,"client_order_id":i.id});
+        let mut stop=None;
+        if !i.reduce_only{
+            let denom=if self.asset==Asset::Btc{1000}else{100};
+            let notional=(limit.max(q.ask as i128)*i.size as i128+denom-1)/denom;
+            let required=(notional+9)/10+(notional*2000+999999)/1000000;
+            if required>100_000_000||required>available_micro as i128{return None}
+            // Conservative provisional estimate, not exchange liquidation.
+            // 0.5% extra cushion; verify exchange-reported liquidation after fill.
+            let r=if buy{limit.max(d.mark_micro as i128)}else{limit.min(d.mark_micro as i128)};
+            let m=self.maintenance_ppm as i128;
+            let buffer=if self.asset==Asset::Btc{1_000_000}else{200_000};
+            let cushion=(r*5+999)/1000+buffer;
+            let p=if buy{up(r*(900_000+m)/SCALE+cushion,tick)}
+                else{down(r*(1_100_000-m)/SCALE-cushion,tick)};
+            if p<=0||p>i64::MAX as i128||(buy&&(p>=d.mark_micro as i128||p>=limit))||(!buy&&(p<=d.mark_micro as i128||p<=limit)){return None}
+            body["bracket_stop_loss_price"]=json!(decimal(p));
+            body["bracket_stop_trigger_method"]=json!("mark_price");
+            stop=Some(p as i64);
+        }
+        let valid_until=q.exchange_ns.min(d.mark_at).saturating_add(MAX_AGE_NS);
+        Some(Prepared{intent:i.clone(),body,limit_micro:limit as i64,stop_micro:stop,valid_until_ns:valid_until})
+    }
+    // Native stop must be reduce-only, correct instrument, full owned size,
+    // opposite direction, mark triggered, and outside the liquidation buffer.
+    pub fn verify_stop(self,o:&Value,owned:i32,liquidation:i64,mark:i64)->bool{
+        if owned==0||owned.unsigned_abs()>LOTS as u32||liquidation<=0||mark<=0{return false}
+        let buffer=if self.asset==Asset::Btc{1_000_000}else{200_000};
+        let Some(p)=o.get("stop_price").and_then(price)else{return false};
+        o.get("product_id").and_then(Value::as_u64)==Some(self.id)&&
+        o.get("id").and_then(Value::as_u64).is_some_and(|id|id>0)&&
+        o.get("size").and_then(num)==Some(owned.unsigned_abs()as i64)&&
+        o.get("side").and_then(Value::as_str)==Some(if owned>0{"sell"}else{"buy"})&&
+        o.get("reduce_only").and_then(Value::as_bool)==Some(true)&&
+        o.get("state").and_then(Value::as_str).is_some_and(|s|s=="open"||s=="pending")&&
+        o.get("stop_order_type").and_then(Value::as_str)==Some("stop_loss_order")&&
+        o.get("stop_trigger_method").and_then(Value::as_str)==Some("mark_price")&&
+        if owned>0{p>=liquidation.saturating_add(buffer)&&p<mark}else{p<=liquidation.saturating_sub(buffer)&&p>mark}
+    }
+}
+pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
+    let id=v.get("client_order_id")?.as_str()?.to_owned();if !id_ok(&id){return None}
+    let size=i32::try_from(num(v.get("size")?)?).ok()?;
+    let unfilled=i32::try_from(num(v.get("unfilled_size")?)?).ok()?;
+    if size<=0||size>LOTS||unfilled<0||unfilled>size{return None}
+    let terminal=match v.get("state")?.as_str()?{"closed" if unfilled==0=>Terminal::Filled,"cancelled"=>Terminal::Cancelled,_=>return None};
+    Some(OrderEvidence{id,product_id:v.get("product_id")?.as_u64()?,side:match v.get("side")?.as_str()?{"buy"=>Direction::Buy,"sell"=>Direction::Sell,_=>return None},
+        size,filled:size-unfilled,reduce_only:v.get("reduce_only")?.as_bool()?,terminal})
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    fn prod(asset:Asset)->Product{Product{asset,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590}}
+    fn quote(p:i64)->DemoQuote{DemoQuote{quote:Quote{bid:p,ask:p+100_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:1,received_ns:1,sequence:1},mark_micro:p,mark_at:1}}
+    fn i(side:Direction,before:i32,reduce_only:bool)->Intent{Intent{id:"test-1".into(),product_id:12,side,size:5,reduce_only,before}}
+    #[test]fn both_assets_protected_bounded_entry(){
+        for (a,p) in [(Asset::Btc,50_000_000_000),(Asset::Eth,2_000_000_000)]{
+            for side in [Direction::Buy,Direction::Sell]{
+                let q=quote(p);let x=prod(a).prepare(&i(side,0,false),q,1,100_000_000).unwrap();
+                assert_eq!(x.body["size"],5);assert_eq!(x.body["bracket_stop_trigger_method"],"mark_price");assert_eq!(x.body["time_in_force"],"ioc");
+                assert!(x.stop_micro.is_some());
+            }
+        }
+    }
+    #[test]fn no_entry_on_stale_depth_or_margin(){
+        let p=prod(Asset::Btc);let mut q=quote(50_000_000_000);
+        assert!(p.prepare(&i(Direction::Buy,0,false),q,MAX_AGE_NS+2,100_000_000).is_none());
+        assert!(p.prepare(&i(Direction::Buy,0,false),q,1,1).is_none());
+        q.quote.ask_size=1;assert!(p.prepare(&i(Direction::Buy,0,false),q,1,100_000_000).is_none());
+    }
+    #[test]fn reduce_only_exit_no_new_bracket(){
+        let x=prod(Asset::Eth).prepare(&i(Direction::Sell,5,true),quote(2_000_000_000),1,0).unwrap();
+        assert_eq!(x.body["reduce_only"],true);assert!(x.stop_micro.is_none());
+        assert!(prod(Asset::Eth).prepare(&i(Direction::Sell,0,true),quote(2_000_000_000),1,0).is_none());
+    }
+    #[test]fn stop_must_cover_liquidation_buffer(){
+        let mut o=json!({"id":3,"product_id":12,"side":"sell","size":5,"reduce_only":true,"state":"pending","stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":"45001"});
+        let p=prod(Asset::Btc);
+        assert!(p.verify_stop(&o,5,45_000_000_000,50_000_000_000));
+        o["stop_price"]=json!("45000.5");assert!(!p.verify_stop(&o,5,45_000_000_000,50_000_000_000));
+    }
+    #[test]fn terminal_not_post_ack(){
+        let mut o=json!({"client_order_id":"test-1","product_id":12,"side":"buy","size":5,"unfilled_size":5,"reduce_only":false,"state":"open"});
+        assert!(terminal_evidence(&o).is_none());o["state"]=json!("cancelled");assert_eq!(terminal_evidence(&o).unwrap().filled,0);
+    }
+}
