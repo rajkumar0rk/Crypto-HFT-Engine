@@ -7,6 +7,7 @@ from paper_history import page
 
 def build_handler(root):
     class Handler(BaseHTTPRequestHandler):
+        timeout=5
         def send_body(self,code,body,kind,head):
             self.send_response(code);self.send_header("Content-Type",kind)
             self.send_header("Content-Length",str(len(body)));self.send_header("Cache-Control","no-store")

@@ -1,5 +1,6 @@
 """Incremental, rebuildable index of immutable paper trades. Never changes ledgers."""
 import json,sqlite3
+from contextlib import closing
 from pathlib import Path
 
 ASSETS=("BTC","ETH")
@@ -21,7 +22,7 @@ def insert(db,t):
 
 def refresh(root):
     if not (root/"data/native-paper/active").is_file():raise ValueError("native history not active")
-    with sqlite3.connect(index_path(root),timeout=2) as db:
+    with closing(sqlite3.connect(index_path(root),timeout=2)) as db, db:
         db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""CREATE TABLE IF NOT EXISTS trades(asset TEXT NOT NULL,trade_id TEXT NOT NULL,exit_at REAL NOT NULL,payload TEXT NOT NULL,UNIQUE(asset,trade_id));
         CREATE INDEX IF NOT EXISTS history_time ON trades(exit_at DESC,trade_id DESC);
@@ -34,7 +35,7 @@ def refresh(root):
             counts=[]
             for asset,lane in zip(ASSETS,manifest["lanes"]):
                 if lane["asset"]!=asset:raise ValueError("legacy asset mismatch")
-                with readonly(root/"m8-final"/(asset.lower()+".sqlite3")) as legacy:
+                with closing(readonly(root/"m8-final"/(asset.lower()+".sqlite3"))) as legacy:
                     count=0
                     for eid,at,payload in legacy.execute("SELECT id,at,payload FROM events WHERE lane=? AND kind='modeled_trade_closed' ORDER BY id",(asset+"-LEAD-LAG-L1",)):
                         x=json.loads(payload)
@@ -65,7 +66,7 @@ def refresh(root):
 def page(root,asset="ALL",page_number=1,size=10,snapshot=None):
     if asset not in ("ALL",*ASSETS) or type(page_number) is not int or not 1<=page_number<=1000000 or type(size) is not int or size not in (10,25,50):raise ValueError("invalid page")
     if snapshot is not None and (type(snapshot) is not int or not 0<=snapshot<=9223372036854775807):raise ValueError("invalid snapshot")
-    with readonly(index_path(root)) as db:
+    with closing(readonly(index_path(root))) as db:
         db.execute("BEGIN")
         maximum=db.execute("SELECT coalesce(max(rowid),0) FROM trades").fetchone()[0]
         if snapshot is None:snapshot=maximum

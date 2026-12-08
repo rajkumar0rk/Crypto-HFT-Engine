@@ -21,6 +21,7 @@ async function loadTradePage(reset=false){
     const response=await fetch("leadlag.json?"+q,{cache:"no-store"});
     if(!response.ok)throw Error();
     const s=await response.json();if(request!==tradeRequest)return;
+    if(!Array.isArray(s.trades)||!Number.isInteger(s.page)||!Number.isInteger(s.total_pages)||!Number.isInteger(s.total)||!Number.isInteger(s.snapshot))throw Error('Unexpected history response');
     tradeSnapshot=s.snapshot;tradeTotalPages=s.total_pages;rows.replaceChildren();
     const trades=s.trades;
     document.querySelector("#tradepage").textContent="Page "+s.page+" of "+Math.max(1,s.total_pages);
@@ -31,7 +32,7 @@ async function loadTradePage(reset=false){
     const values=[t.asset,t.side===1?"LONG":t.side===-1?"SHORT":"Unknown",t.lots,t.quantity,fmtTime(t.entry_at),fmtTime(t.exit_at),fmtNum(t.entry),fmtNum(t.exit),fmtNum(t.gross_usd),fmtNum(fees),fmtNum(t.funding_usd),fmtNum(t.net_usd),t.reason];
     const tr=document.createElement("tr");values.forEach((v,i)=>{const td=document.createElement("td");td.textContent=v??"—";if(i===11&&t.net_usd!=null)td.className=t.net_usd>0?"good":t.net_usd<0?"bad":"";tr.append(td)});rows.append(tr);
   }
-  }catch(e){if(request!==tradeRequest)return;rows.replaceChildren();info.textContent="Trade history unavailable. Use Refresh to retry.";prev.disabled=tradePage<=1;next.disabled=true;}
+  }catch(e){if(request!==tradeRequest)return;rows.replaceChildren();document.querySelector("#tradepage").textContent="Page —";info.textContent="Trade history unavailable. Use Refresh to retry.";prev.disabled=tradePage<=1;next.disabled=true;}
 }
 document.querySelector("#tradeasset").addEventListener("change",()=>loadTradePage(true));
 document.querySelector("#tradesize").addEventListener("change",()=>loadTradePage(true));

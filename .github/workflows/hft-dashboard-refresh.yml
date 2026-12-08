@@ -39,9 +39,7 @@ jobs:
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT" && test -d "$HOME/.local/share/crypto-hft-engine/public"'
-          scp "${opts[@]}" leadlag/demo_settlement.py "$VPS_USER@$VPS_HOST:.local/share/crypto-hft-engine/bin/demo-settlement.py.new"
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s" < deploy/vps/demo-settlement.sh
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'umask 077; python3 - "$HOME/.local/share/crypto-hft-engine"' < deploy/vps/demo-btc-reporting-reset.py
+          # Pagination repair does not modify settlement or reporting state.
           tar -czf dashboard-pagination.tar.gz -C leadlag dashboard_export.py paper_history.py dashboard_server.py -C ../deploy/vps index.html crypto-hft-engine-dashboard.service
           scp "${opts[@]}" dashboard-pagination.tar.gz "$VPS_USER@$VPS_HOST:.hft-pagination-$GITHUB_RUN_ID.tar.gz"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID" < deploy/vps/dashboard-pagination.sh
