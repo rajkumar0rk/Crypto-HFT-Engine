@@ -2,7 +2,7 @@
 Description=Crypto HFT local-only research dashboard
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -m http.server 18765 --bind 127.0.0.1 --directory %h/.local/share/crypto-hft-engine/public
+ExecStart=/usr/bin/python3 %h/.local/share/crypto-hft-engine/bin/dashboard_server.py %h/.local/share/crypto-hft-engine
 WorkingDirectory=%h/.local/share/crypto-hft-engine
 Restart=on-failure
 RestartSec=15
