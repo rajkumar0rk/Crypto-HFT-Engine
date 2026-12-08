@@ -41,5 +41,25 @@ class DemoEntryCounts(unittest.TestCase):
             path.write_text(json.dumps(status))
             self.assertEqual(demo_execution(root,now+21)["lanes"]["BTC"]["exchange_trading_status"],"disrupted_cancel_only")
 
+    def test_startup_retry_is_visible_without_inventing_trade_state(self):
+        now=1800000000
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"data").mkdir()
+            path=root/"data/demo-execution-status.json"
+            status=dict(mode="demo_execution",state="startup_retry",orders_enabled=False,
+                        diagnostic="startup_reader_profile_request_failed",updated_ns=now*10**9)
+            path.write_text(json.dumps(status))
+            report=demo_execution(root,now)
+            self.assertTrue(report["available"])
+            self.assertEqual(report["state"],"startup_retry")
+            self.assertEqual(report["diagnostic"],"startup_reader_profile_request_failed")
+            self.assertFalse(report["orders_enabled"])
+            self.assertEqual(report["lanes"],{})
+            self.assertFalse(demo_execution(root,now+21)["available"])
+            status["orders_enabled"]=True
+            path.write_text(json.dumps(status))
+            self.assertFalse(demo_execution(root,now)["available"])
+
 if __name__=="__main__":
     unittest.main()

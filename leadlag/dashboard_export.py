@@ -91,6 +91,15 @@ def demo_execution(root,now):
         age=now-heartbeat/1e9
         if s["mode"]!="demo_execution" or not 0<=age<=20:
             return dict(empty,state="stale")
+        # Startup status is useful even before journal ownership is recovered.
+        # Never invent a zero entry count, a flat position, or a nonpending order.
+        if s["state"] in ("connecting","startup_retry","startup_failed"):
+            if s["orders_enabled"] is not False:return empty
+            diagnostic=s.get("diagnostic")
+            if not isinstance(diagnostic,str) or len(diagnostic)>96 or not all(c.isascii() and (c.islower() or c.isdigit() or c=="_") for c in diagnostic):
+                diagnostic=None
+            return dict(empty,available=True,state=s["state"],orders_enabled=False,
+                        updated_ms=int(heartbeat/1e6),snapshot_updated_ms=int(s["updated_ns"]/1e6),diagnostic=diagnostic)
         states={"connecting","ready_no_intent","waiting_for_market","waiting_for_exchange","waiting_for_recovery","unknown_reconcile","submitted_not_fill","reconciled","cycle_error","halted"}
         if s["state"] not in states or not isinstance(s["orders_enabled"],bool):
             return empty
