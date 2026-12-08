@@ -62,20 +62,36 @@ jobs:
               try:
                   with opener.open(req,timeout=5) as r:
                       v=json.loads(r.read(1048576));return r.status,v
-              except urllib.error.HTTPError as e:return e.code,{}
-              except Exception:return 0,{}
+              except urllib.error.HTTPError as e:
+                  try:
+                      raw=json.loads(e.read(65536))
+                      error=raw.get("error",{})
+                      code=error.get("code") if isinstance(error,dict) else None
+                      safe_codes={"invalid_api_key","invalid_signature","signature_expired","unauthorized","forbidden","ip_not_whitelisted","rate_limit_exceeded","too_many_requests","service_unavailable","internal_server_error","invalid_request","maintenance_mode","product_unavailable","not_found","api_key_expired","api_key_disabled","permission_denied"}
+                      return e.code,{"error_code":code if code in safe_codes else "unclassified"}
+                  except Exception:return e.code,{"error_code":"non_json_error"}
+              except Exception as e:return 0,{"error_code":type(e).__name__}
           def run():
               if os.environ.get("DELTA_BASE_URL")!="https://cdn-ind.testnet.deltaex.org":return
               recs=sorted(d.glob("*.state.json"))
               if not recs:return
               state=json.loads(recs[-1].read_text());account=int(os.environ["EXPECTED_DELTA_ACCOUNT_ID"])
               if state["account"]!=account:return
+              # Probe exactly the two startup reads together as in Rust.
+              from concurrent.futures import ThreadPoolExecutor
+              for attempt in range(2):
+                  with ThreadPoolExecutor(max_workers=2) as pool:
+                      paths=["/v2/profile","/v2/users/trading_preferences"]
+                      for path,(code,v) in zip(paths,pool.map(get,paths)):
+                          r=v.get("result") or {}
+                          print("PROFILE_PROBE",json.dumps({"attempt":attempt+1,"path":path,"http":code,"error_code":v.get("error_code"),"success":v.get("success") is True,"account_match":str(r.get("id" if path.endswith("/profile") else "user_id"))==str(account),"margin_mode":r.get("margin_mode"),"auto_topup_disabled":r.get("default_auto_topup") is False if path.endswith("trading_preferences") else None}))
+                  time.sleep(2)
               # Verify startup endpoints without changing the account or opening the journal for writing.
               for path in ("/v2/profile","/v2/users/trading_preferences","/v2/products/BTCUSD","/v2/products/ETHUSD"):
                   code,v=get(path);result=v.get("result") or {}
-                  report={"http":code,"success":v.get("success") is True}
-                  if path=="/v2/profile":report["account_match"]=str(result.get("id",result.get("user_id")))==str(account)
-                  if path.endswith("trading_preferences"):report["margin_mode"]=result.get("margin_mode")
+                  report={"http":code,"success":v.get("success") is True,"error_code":v.get("error_code")}
+                  if path=="/v2/profile":report.update(account_match=str(result.get("id"))==str(account),margin_mode=result.get("margin_mode"))
+                  if path.endswith("trading_preferences"):report.update(account_match=str(result.get("user_id"))==str(account),margin_mode=result.get("margin_mode"),auto_topup_disabled=result.get("default_auto_topup") is False)
                   if "/products/" in path:
                       pid=result.get("id");report["product_match"]=pid in state["products"];report["operational"]=result.get("trading_status")=="operational"
                       for key in ("symbol","state","trading_status","contract_value","contract_type","is_quanto","tick_size","maintenance_margin","taker_commission_rate"):
