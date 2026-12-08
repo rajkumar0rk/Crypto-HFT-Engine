@@ -52,12 +52,15 @@ jobs:
           systemd-run --user --quiet --wait --pipe --collect -p "EnvironmentFile=$HOME/.config/crypto-hft-engine/demo.env" /usr/bin/python3 - "$root" <<'PY'
           import json,sys,pathlib,time,os,hmac,hashlib,urllib.request,urllib.error,re
           root=pathlib.Path(sys.argv[1]);d=root/"data/demo-execution-journal"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
           def get(path,query=""):
               ts=str(int(time.time()))
               sig=hmac.new(os.environ["DELTA_DEMO_API_SECRET"].encode(),("GET"+ts+path+query).encode(),hashlib.sha256).hexdigest()
               req=urllib.request.Request("https://cdn-ind.testnet.deltaex.org"+path+query,headers={"api-key":os.environ["DELTA_DEMO_API_KEY"],"timestamp":ts,"signature":sig,"User-Agent":"crypto-hft-diagnostic","Accept":"application/json"})
               try:
-                  with urllib.request.urlopen(req,timeout=5) as r:
+                  with opener.open(req,timeout=5) as r:
                       v=json.loads(r.read(1048576));return r.status,v
               except urllib.error.HTTPError as e:return e.code,{}
               except Exception:return 0,{}
@@ -80,6 +83,20 @@ jobs:
                   print("PENDING_AUDIT",asset,json.dumps({"submission_exists":audit.is_file(),"events":[x if x in allowed else "other" for x in events],"before":i["before"],"size":i["size"],"reduce_only":i["reduce_only"]}))
                   code,v=get("/v2/orders/client_order_id/"+oid);o=v.get("result") or {}
                   print("ORDER_LOOKUP",asset,json.dumps({"http":code,"success":v.get("success") is True,"state":o.get("state") if o.get("state") in ("open","pending","closed","cancelled") else "unknown","size":o.get("size"),"unfilled_size":o.get("unfilled_size"),"account_match":str(o.get("user_id"))==str(account),"product_match":str(o.get("product_id"))==str(pid),"client_match":o.get("client_order_id")==oid,"reduce_only_match":o.get("reduce_only")==i["reduce_only"]}))
+                  if audit.is_file():
+                      lines=[json.loads(line) for line in audit.read_text().splitlines()]
+                      if len(lines)==2 and lines[0].get("client_order_id")==oid and lines[1].get("event")=="acknowledged_not_fill":
+                          ack=lines[1].get("exchange_order_id")
+                          if type(ack) is int and ack>0:
+                              code,v=get("/v2/orders/"+str(ack));o=v.get("result") or {}
+                              print("EXCHANGE_ID_LOOKUP",asset,json.dumps({"http":code,"success":v.get("success") is True,"state":o.get("state") if o.get("state") in ("open","pending","closed","cancelled") else "unknown","size":o.get("size"),"unfilled_size":o.get("unfilled_size"),"account_match":str(o.get("user_id"))==str(account),"product_match":str(o.get("product_id"))==str(pid),"client_match":o.get("client_order_id")==oid,"id_match":str(o.get("id"))==str(ack),"reduce_only_match":o.get("reduce_only")==i["reduce_only"]}))
+                              start=int(lines[0]["valid_until_ns"]//1000)-3000000
+                              end=int(time.time()*1e6)
+                              if 0<end-start<=86400000000:
+                                  code,v=get("/v2/fills",f"?product_ids={pid}&start_time={start}&end_time={end}&page_size=50")
+                                  rows=v.get("result") or []
+                                  matches=[r for r in rows if str(r.get("order_id"))==str(ack)]
+                                  print("MATCHING_FILLS",asset,json.dumps({"http":code,"matching_count":len(matches),"filled_lots":sum(int(r["size"]) for r in matches),"has_more":bool((v.get("meta") or {}).get("after")),"rows":[{"product_match":str(r.get("product_id"))==str(pid),"symbol_match":r.get("product_symbol")==asset+"USD","type":r.get("fill_type"),"settlement":r.get("settling_asset_symbol"),"has_id":bool(r.get("id")),"commission_type":type(r.get("commission")).__name__,"commission_decimals":len(str(r.get("commission")).partition(".")[2]),"price_decimals":len(str(r.get("price")).partition(".")[2])} for r in matches]}))
                   code,v=get("/v2/positions","?product_id="+str(pid));r=v.get("result") or {}
                   print("POSITION_LOOKUP",asset,json.dumps({"http":code,"size":r.get("size")}))
                   code,v=get("/v2/positions/margined","?product_ids="+str(pid));rows=v.get("result") or []
