@@ -130,6 +130,26 @@ impl DurableRuntime{
         }
         Err(err("missing pending intent record"))
     }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn pending_ack_id(&self,a:Asset)->io::Result<Option<u64>>{
+        let Some(i)=self.runtime.demo[idx(a)].pending.as_ref()else{return Ok(None)};
+        let path=self.dir.join(format!("{}.submission.jsonl",i.id));
+        let file=match File::open(path){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e)};
+        let mut raw=String::new();file.take(16385).read_to_string(&mut raw)?;
+        if raw.len()>16384{return Err(err("invalid submission audit"))}
+        let mut lines=raw.lines();
+        let first:Value=serde_json::from_str(lines.next().ok_or_else(||err("invalid submission audit"))?).map_err(io::Error::other)?;
+        if first["event"]!="prepared"||first["client_order_id"]!=i.id||first["endpoint"]!="delta-india-testnet"||
+            first["body"]["product_id"].as_u64()!=Some(i.product_id)||first["body"]["client_order_id"]!=i.id{return Err(err("invalid submission audit"))}
+        let Some(line)=lines.next()else{return Ok(None)};
+        let last:Value=serde_json::from_str(line).map_err(io::Error::other)?;
+        if lines.next().is_some(){return Err(err("invalid submission audit"))}
+        match last["event"].as_str(){
+            Some("acknowledged_not_fill")=>last["exchange_order_id"].as_u64().filter(|v|*v>0).map(Some).ok_or_else(||err("invalid submission audit")),
+            Some("unknown_reconcile_before_any_retry"|"expired_before_post")=>Ok(None),
+            _=>Err(err("invalid submission audit")),
+        }
+    }
     /// Check recovered ownership against fresh read-only account evidence.
     /// No new order or intent is created by this method.
     pub(crate) fn observe_recovery(&mut self,a:Asset,actual:i32,protected:bool,observed:u64,now:u64)->io::Result<bool>{

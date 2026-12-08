@@ -33,6 +33,7 @@ trait Backend{
         Ok((available,[btc,eth]))
     }
     async fn pending(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>;
+    async fn pending_ack(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,_ack:Option<u64>)->R<crate::demo_reconcile::Evidence>{self.pending(a,i,start).await}
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>;
 }
 struct Exchange{reader:Reader,writer:DemoWriter}
@@ -42,6 +43,7 @@ impl Backend for Exchange{
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{self.reader.snapshot(a).await}
     async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{self.reader.snapshot_pair().await}
     async fn pending(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence(a,i,start).await}
+    async fn pending_ack(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence_ack(a,i,start,ack).await}
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>{state.submit_persisted(a,p,&mut self.writer).await}
 }
 pub struct Owner{state:DurableRuntime,backend:Exchange}
@@ -80,7 +82,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
             if state.runtime().demo[i].halted{return Ok(Cycle::Halted)}
             if let Some(start)=state.pending_start_us(a)?{
                 let intent=state.runtime().demo[i].pending.clone().ok_or("pending identity")?;
-                let e=backend.pending(a,&intent,start).await?;
+                let e=backend.pending_ack(a,&intent,start,state.pending_ack_id(a)?).await?;
                 let r=state.reconcile_verified(a,&e,clock()?)?;
                 return Ok(match r{Outcome::Reconciled=>Cycle::Reconciled,Outcome::Wait=>Cycle::UnknownRetained,_=>Cycle::Halted});
             }

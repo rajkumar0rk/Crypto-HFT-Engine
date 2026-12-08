@@ -153,27 +153,44 @@ pub(crate) async fn all(t:&Testnet,path:&str,query:&str)->R<Vec<Value>>{
     Err("pagination limit reached; evidence incomplete".into())
 }
 pub(crate) async fn reconcile(t:&Testnet,account:u64,product:Product,i:&Intent,start_us:u64)->R<Evidence>{
+    reconcile_ack(t,account,product,i,start_us,None).await
+}
+pub(crate) async fn reconcile_ack(t:&Testnet,account:u64,product:Product,i:&Intent,start_us:u64,ack:Option<u64>)->R<Evidence>{
     if i.product_id!=product.id||i.id.is_empty()||i.id.len()>32||!i.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return Err("invalid reconciliation identity".into())}
     let now=crate::journal::utc_ns()?;
     if start_us==0||start_us>=now/1000||now/1000-start_us>86_400_000_000{return Err("invalid bounded fill time window".into())}
     let path=format!("/v2/products/{}/orders/leverage",product.id);
-    let (isolated,l,v)=tokio::try_join!(t.isolated_profile(account),t.request(Method::GET,&path,"",""),t.reconcile(&i.id))?;
+    let (isolated,l,v)=tokio::try_join!(
+        async{t.isolated_profile(account).await.map_err(|_|"reconcile_profile_request_failed".into())},
+        async{t.request(Method::GET,&path,"","").await.map_err(|_|"reconcile_leverage_request_failed".into())},
+        async{
+            // The Demo client-order-ID endpoint can return HTTP 400 even
+            // after an acknowledged order. Use the durable exchange ID.
+            match ack{
+                Some(id) if id>0=>t.request(Method::GET,&format!("/v2/orders/{id}"),"","").await.map_err(|_|"reconcile_exchange_id_lookup_failed".into()),
+                Some(_)=>Err("reconcile_invalid_ack".into()),
+                None=>t.reconcile(&i.id).await.map_err(|_|"reconcile_client_id_lookup_failed".into()),
+            }
+        })?;
     if !isolated{return Err("account profile margin mode not verified".into())}
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
     let(e,oid)=order(&v,i,account,product.asset)?;
-    let f=all(t,"/v2/fills",&format!("?product_ids={}&start_time={}&end_time={}&page_size=100",product.id,start_us,now/1000)).await?;
+    if ack.is_some_and(|id|id!=oid){return Err("reconcile_ack_id_mismatch".into())}
+    let f=all(t,"/v2/fills",&format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,now/1000)).await.map_err(|_|"reconcile_fills_request_failed")?;
     let receipts=fills(&f,i,&e,oid,product.asset)?;
     let q=format!("?product_id={}",product.id);
-    let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await?)?;
+    let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_position_request_failed")?)?;
     let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
     if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
     let margin_query=format!("?product_ids={}",product.id);
     let order_query=format!("?product_ids={}&state=open,pending&page_size=100",product.id);
-    let (margined,orders,w)=tokio::try_join!(t.request(Method::GET,"/v2/positions/margined",&margin_query,""),
-        t.request(Method::GET,"/v2/orders",&order_query,""),t.request(Method::GET,"/v2/wallet/balances","",""))?;
+    let (margined,orders,w)=tokio::try_join!(
+        async{t.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|"reconcile_margin_request_failed")},
+        async{t.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|"reconcile_active_orders_request_failed")},
+        async{t.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|"reconcile_wallet_request_failed")})?;
     let protected=protection(&margined,&orders,product,account,actual)?;
     let available=wallet(&w,account)?;
-    let checked=position(&t.request(Method::GET,"/v2/positions",&q,"").await?)?;
+    let checked=position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_final_position_request_failed")?)?;
     if checked!=actual{return Err("position changed during reconciliation".into())}
     Ok(Evidence{order:e,exchange_order_id:oid,fills:receipts,actual_lots:actual,protection_verified:protected,isolated_verified:true,available_e8:available,observed_ns:crate::journal::utc_ns()?})
 }

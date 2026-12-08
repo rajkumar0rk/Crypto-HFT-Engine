@@ -3,7 +3,7 @@
 use crate::{Quote,leadlag::{Asset,MAX_AGE_NS,decode_l1},demo_order::DemoQuote};
 use serde_json::{json,Value};
 pub const DEMO_PUBLIC:&str="wss://socket-ind-pub.testnet.deltaex.org";
-pub const SUBSCRIBE:&str=r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]}]}}"#;
+pub const SUBSCRIBE:&str=r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]},{"name":"ticker","symbols":["BTCUSD","ETHUSD"]}]}}"#;
 #[derive(Default)]
 pub struct Feed{quote:[Option<Quote>;2],mark:[Option<(i64,u64)>;2],updates:[u64;2],marks:[u64;2],rejected:u64}
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
@@ -14,13 +14,34 @@ impl Feed{
         let Ok(v)=serde_json::from_slice::<Value>(raw)else{self.gap();self.rejected+=1;return};
         match v.get("type").and_then(Value::as_str){
             Some("ob_l1")=>{
-                let Some((a,_,q))=decode_l1(0,raw,now)else{self.quote=[None;2];self.rejected+=1;return};
+                let Some((a,_,q))=decode_l1(0,raw,now)else{if let Some(i)=v["sy"].as_str().and_then(|s|match s{"BTCUSD"=>Some(0),"ETHUSD"=>Some(1),_=>None}){self.quote[i]=None;}self.rejected+=1;return};
                 let i=idx(a);
                 if q.bid<=0||q.ask<q.bid||q.bid_size<=0||q.ask_size<=0||q.exchange_ns>now||now-q.exchange_ns>MAX_AGE_NS||
                     self.quote[i].is_some_and(|old|q.exchange_ns<old.exchange_ns){
                     self.quote[i]=None;self.rejected+=1;return
                 }
                 self.quote[i]=Some(q);self.updates[i]+=1;
+            }
+            Some("ticker")=>{
+                // Independent exchange timestamp, never replace an earlier
+                // timestamp with local receipt time. Backup snapshots only.
+                let Some(at)=v["ts"].as_u64().or_else(||v["ts"].as_str()?.parse().ok()).and_then(|t|t.checked_mul(1000))else{return};
+                if at>now||now-at>MAX_AGE_NS{return}
+                let Some(rows)=v["d"].as_array()else{return};
+                for row in rows{
+                    let i=match row["s"].as_str(){Some("BTCUSD")=>0,Some("ETHUSD")=>1,_=>continue};
+                    if let Some(p)=row["m"].as_str().and_then(|s|crate::fixed(s,8)).map(|x|x/100).filter(|p|*p>0){
+                        if self.mark[i].is_none_or(|(_,old)|at>=old){self.mark[i]=Some((p,at));self.marks[i]+=1;}
+                    }
+                    let fields=(row["q"][0].as_str(),row["q"][1].as_str(),row["q"][2].as_str(),row["q"][3].as_str());
+                    if let (Some(ap),Some(asz),Some(bp),Some(bs))=fields{
+                        if let (Some(ask),Some(ask_size),Some(bid),Some(bid_size))=(crate::fixed(ap,6),crate::fixed(asz,8),crate::fixed(bp,6),crate::fixed(bs,8)){
+                            if bid>0&&ask>=bid&&ask_size>0&&bid_size>0&&self.quote[i].is_none_or(|q|at>=q.exchange_ns){
+                                self.quote[i]=Some(Quote{bid,ask,bid_size,ask_size,exchange_ns:at,received_ns:now,sequence:at});self.updates[i]+=1;
+                            }
+                        }
+                    }
+                }
             }
             Some("mark_price")=>{
                 let i=match v.get("sy").and_then(Value::as_str){Some("MARK:BTCUSD")=>0,Some("MARK:ETHUSD")=>1,_=>return};
@@ -45,7 +66,7 @@ impl Feed{
         let rows=[Asset::Btc,Asset::Eth].into_iter().map(|a|{
             let i=idx(a);let q=self.quote(a,now);
             json!({"asset":if i==0{"BTC"}else{"ETH"},"quote_updates":self.updates[i],"mark_updates":self.marks[i],
-                "fresh":connected&&q.is_some(),"quote":q.map(|d|d.quote),"mark_micro":q.map(|d|d.mark_micro),"mark_at_ns":q.map(|d|d.mark_at)})
+                "quote_age_ms":self.quote[i].map(|v|now.saturating_sub(v.exchange_ns)/1_000_000),"mark_age_ms":self.mark[i].map(|(_,t)|now.saturating_sub(t)/1_000_000),"fresh":connected&&q.is_some(),"quote":q.map(|d|d.quote),"mark_micro":q.map(|d|d.mark_micro),"mark_at_ns":q.map(|d|d.mark_at)})
         }).collect::<Vec<_>>();
         json!({"mode":"demo_public_read_only","endpoint":DEMO_PUBLIC,"updated_ns":now,"connected":connected,
             "assets":rows,"rejected":self.rejected,"orders_enabled":false,"orders_submitted":0,"authenticated":false})

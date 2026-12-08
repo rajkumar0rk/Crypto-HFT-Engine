@@ -41,6 +41,51 @@ fn reason(e:&dyn std::error::Error)->&'static str{
         "position_final_failed"=>"position_final_failed",
         "position_changed_during_snapshot"=>"position_changed_during_snapshot",
         "account_snapshot_expired"=>"account_snapshot_expired",
+        "invalid reconciliation identity"=>"invalid_reconciliation_identity",
+        "invalid bounded fill time window"=>"invalid_bounded_fill_time_window",
+        "reconcile_profile_request_failed"=>"reconcile_profile_request_failed",
+        "reconcile_leverage_request_failed"=>"reconcile_leverage_request_failed",
+        "reconcile_exchange_id_lookup_failed"=>"reconcile_exchange_id_lookup_failed",
+        "reconcile_client_id_lookup_failed"=>"reconcile_client_id_lookup_failed",
+        "reconcile_invalid_ack"=>"reconcile_invalid_ack",
+        "reconcile_ack_id_mismatch"=>"reconcile_ack_id_mismatch",
+        "invalid submission audit"=>"invalid_submission_audit",
+        "account profile margin mode not verified"=>"account_profile_margin_mode_not_verified",
+        "Demo leverage changed"=>"demo_leverage_changed",
+        "foreign order evidence"=>"foreign_order_evidence",
+        "order not terminal"=>"order_not_terminal",
+        "order identity mismatch"=>"order_identity_mismatch",
+        "missing exchange order id"=>"missing_exchange_order_id",
+        "reconcile_fills_request_failed"=>"reconcile_fills_request_failed",
+        "missing fill order identity"=>"missing_fill_order_identity",
+        "foreign or unsupported fill"=>"foreign_or_unsupported_fill",
+        "missing fill id"=>"missing_fill_id",
+        "duplicate fill id"=>"duplicate_fill_id",
+        "invalid fill lots"=>"invalid_fill_lots",
+        "fill sum overflow"=>"fill_sum_overflow",
+        "missing or unsupported commission precision"=>"missing_or_unsupported_commission_precision",
+        "missing fill price"=>"missing_fill_price",
+        "missing fill timestamp"=>"missing_fill_timestamp",
+        "fill quantity incomplete or inconsistent"=>"fill_quantity_incomplete_or_inconsistent",
+        "reconcile_position_request_failed"=>"reconcile_position_request_failed",
+        "real-time position does not match terminal order and fills"=>"real_time_position_does_not_match_terminal_order_and_fills",
+        "reconcile_margin_request_failed"=>"reconcile_margin_request_failed",
+        "reconcile_active_orders_request_failed"=>"reconcile_active_orders_request_failed",
+        "reconcile_wallet_request_failed"=>"reconcile_wallet_request_failed",
+        "incomplete risk evidence"=>"incomplete_risk_evidence",
+        "foreign active order"=>"foreign_active_order",
+        "flat position has delayed or residual order evidence"=>"flat_position_has_delayed_or_residual_order_evidence",
+        "margin position not uniquely identified"=>"margin_position_not_uniquely_identified",
+        "position identity or isolated margin mismatch"=>"position_identity_or_isolated_margin_mismatch",
+        "missing liquidation price"=>"missing_liquidation_price",
+        "missing mark price"=>"missing_mark_price",
+        "wallet account identity mismatch"=>"wallet_account_identity_mismatch",
+        "invalid available wallet balance"=>"invalid_available_wallet_balance",
+        "reconcile_final_position_request_failed"=>"reconcile_final_position_request_failed",
+        "position changed during reconciliation"=>"position_changed_during_reconciliation",
+        "invalid real-time position"=>"invalid_real_time_position",
+        "missing pending intent record"=>"missing_pending_intent_record",
+        "missing admission time"=>"missing_admission_time",
         _=>"other_reconciliation_or_journal_error",
     }
 }
@@ -93,7 +138,14 @@ async fn run(root:&Path)->R<()>{
         // open positions get priority, while a flat lane waits for a candidate
         // or a bounded safety refresh. WebSocket messages only wake checks.
         if state=="cycle_error"{
-            tokio::time::sleep(Duration::from_secs(backoff)).await;
+            // Publish status at a bounded cadence while preserving retry backoff.
+            let deadline=std::time::Instant::now()+Duration::from_secs(backoff);
+            while std::time::Instant::now()<deadline{
+                tokio::time::sleep(Duration::from_secs(5).min(deadline.saturating_duration_since(std::time::Instant::now()))).await;
+                let mut v=read_collector(&out).ok_or("execution status read failed")?;
+                v["status_heartbeat_ns"]=json!(journal::utc_ns()?);
+                status::atomic_write(&out,&v.to_string())?;
+            }
             continue
         }
         let pending=owner.state().runtime().demo.iter().any(|l|l.pending.is_some());

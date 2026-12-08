@@ -20,11 +20,11 @@ async fn run(path:&Path,production:Option<&Path>)->R<()>{
         if let Ok(Ok((mut ws,_)))=opened{
             if matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(SUBSCRIBE.into()))).await,Ok(Ok(()))){
                 let mut tick=tokio::time::interval(Duration::from_millis(500));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut seen=std::time::Instant::now();let mut ping=seen;
+                let mut seen=std::time::Instant::now();let mut ping=seen;let mut last_fresh=[seen;2];
                 loop{
                     tokio::select!{
                         m=ws.next()=>match m{
-                            Some(Ok(Message::Text(raw)))=>{seen=std::time::Instant::now();f.ingest(raw.as_bytes(),journal::utc_ns()?);backoff=5;}
+                            Some(Ok(Message::Text(raw)))=>{seen=std::time::Instant::now();f.ingest(raw.as_bytes(),journal::utc_ns()?);}
                             Some(Ok(Message::Ping(p)))=>{if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))){break}}
                             Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
                             _=>{}
@@ -35,6 +35,12 @@ async fn run(path:&Path,production:Option<&Path>)->R<()>{
                                 if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Ping(Vec::new().into()))).await,Ok(Ok(()))){break}
                                 ping=std::time::Instant::now();
                             }
+                            let now=journal::utc_ns()?;
+                            for (i,a) in [crypto_hft_engine::leadlag::Asset::Btc,crypto_hft_engine::leadlag::Asset::Eth].into_iter().enumerate(){
+                                if f.quote(a,now).is_some(){last_fresh[i]=std::time::Instant::now();}
+                                if last_fresh.iter().all(|t|t.elapsed()<Duration::from_secs(2)){backoff=5;}
+                            }
+                            if last_fresh.iter().any(|t|t.elapsed()>Duration::from_secs(30)){break}
                             publish(&f,path,production,true)?;
                         }
                     }

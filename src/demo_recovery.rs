@@ -38,6 +38,9 @@ impl Reader{
     pub(crate) async fn pending_evidence(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<demo_reconcile::Evidence>{
         demo_reconcile::reconcile(&self.transport,self.account,self.products[index(a)],i,start).await
     }
+    pub(crate) async fn pending_evidence_ack(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>)->R<demo_reconcile::Evidence>{
+        demo_reconcile::reconcile_ack(&self.transport,self.account,self.products[index(a)],i,start,ack).await
+    }
     async fn preferences(&self)->R<bool>{
         self.transport.isolated_profile(self.account).await
     }
@@ -145,7 +148,7 @@ impl Reader{
                 let intent=d.runtime().demo[i].pending.clone().ok_or("missing pending intent")?;
                 // Any unresolved response stops this recovery cycle. A
                 // missing order is not proof that it never reached exchange.
-                let e=demo_reconcile::reconcile(&self.transport,self.account,self.products[i],&intent,start).await?;
+                let e=self.pending_evidence_ack(a,&intent,start,d.pending_ack_id(a)?).await?;
                 let now=crate::journal::utc_ns()?;
                 outcome=match d.reconcile_verified(a,&e,now)?{
                     Outcome::Wait=>"unresolved",Outcome::Reconciled=>"reconciled",
