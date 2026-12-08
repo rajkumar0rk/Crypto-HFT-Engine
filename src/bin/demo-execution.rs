@@ -171,14 +171,26 @@ async fn run(root:&Path)->R<()>{
     let health_path=root.join("data/demo-private-health.json");
     let mut last_health=std::time::Instant::now()-Duration::from_secs(60);
     let mut last_health_key=None;
+    let mut last_full_check=std::time::Instant::now()-Duration::from_secs(60);
+    let mut last_account_epoch=None;
     loop{
         let ws_before=*private.borrow_and_update();
         let id=format!("hft-{:016x}",journal::utc_ns()?);
         let started=std::time::Instant::now();
-        let result=owner.cycle_fresh(||markets(root),&id).await;
+        let epoch=(ws_before.notifications,ws_before.reconnects,ws_before.gaps,ws_before.authenticated);
+        let force_full=last_full_check.elapsed()>=Duration::from_secs(60)||last_account_epoch!=Some(epoch);
+        let result=owner.scheduled_cycle(||markets(root),&id,force_full).await;
+        last_account_epoch=Some(epoch);
+        // Only a full, successful account snapshot extends the periodic
+        // verification deadline. Idle probes never certify readiness.
+        if matches!(&result,Ok(Cycle::NoIntent|Cycle::WaitingForExchange))||
+            matches!(&result,Ok(Cycle::WaitingForMarket))&&force_full&&owner.verified_active_orders().is_some(){
+            last_full_check=std::time::Instant::now();
+        }
         let cycle_ms=started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let diagnostic=result.as_ref().err().map(|e|reason(e.as_ref()));
         let (state,enabled,halted)=match result{
+            Ok(Cycle::IdleMonitoring)=>("idle_monitoring",false,false),
             Ok(Cycle::Halted)=>("halted",false,true),
             Ok(Cycle::WaitingForRecovery)=>("waiting_for_recovery",false,false),
             Ok(Cycle::WaitingForMarket)=>("waiting_for_market",false,false),

@@ -100,7 +100,7 @@ def demo_execution(root,now):
                 diagnostic=None
             return dict(empty,available=True,state=s["state"],orders_enabled=False,
                         updated_ms=int(heartbeat/1e6),snapshot_updated_ms=int(s["updated_ns"]/1e6),diagnostic=diagnostic)
-        states={"connecting","ready_no_intent","waiting_for_market","waiting_for_exchange","waiting_for_recovery","unknown_reconcile","submitted_not_fill","reconciled","cycle_error","halted"}
+        states={"connecting","ready_no_intent","idle_monitoring","waiting_for_market","waiting_for_exchange","waiting_for_recovery","unknown_reconcile","submitted_not_fill","reconciled","cycle_error","halted"}
         if s["state"] not in states or not isinstance(s["orders_enabled"],bool):
             return empty
         lanes=s["lanes"]

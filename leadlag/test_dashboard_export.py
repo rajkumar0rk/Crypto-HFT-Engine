@@ -99,5 +99,18 @@ class DemoEntryCounts(unittest.TestCase):
             v=demo_execution(root,now)["lanes"]["BTC"]
             self.assertEqual((v["entries"],v["closed"],v["posted_net_usd"],v["lifetime_closed"]),(1,1,0.9,2))
 
+    def test_idle_monitoring_is_armed_but_not_order_authorized(self):
+        now=1800000000
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"data").mkdir()
+            lane=dict(owned_lots=0,pending=False,halted=False)
+            (root/"data/demo-execution-status.json").write_text(json.dumps(dict(mode="demo_execution",state="idle_monitoring",
+                updated_ns=now*10**9,write_armed=True,orders_enabled=False,lanes=[lane,lane])))
+            v=demo_execution(root,now)
+            self.assertTrue(v["available"])
+            self.assertTrue(v["write_armed"])
+            self.assertFalse(v["orders_enabled"])
+            self.assertEqual(v["state"],"idle_monitoring")
+
 if __name__=="__main__":
     unittest.main()

@@ -1,7 +1,7 @@
 //! M9 bounded single-owner lifecycle. Production signal pairs and separate
 //! Demo executable BBO/mark are inputs. Network calls never run on the shared
 //! collector's hot path. No service or CLI activates this writer.
-use crate::{leadlag::{Asset,Signal,MAX_AGE_NS},leadlag_store::DurableRuntime,
+use crate::{leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_store::DurableRuntime,
     leadlag_runtime::DemoEvidence,demo_order::DemoQuote,demo_recovery::Reader,
     demo_writer::{DemoWriter,Submission},leadlag_execution::Outcome};
 use std::path::Path;
@@ -21,7 +21,7 @@ fn usable(m:Market,a:Asset,now:u64)->bool{
     m.demo.mark_micro>0&&m.demo.mark_at<=now&&now-m.demo.mark_at<=MAX_AGE_NS
 }
 #[derive(Debug,PartialEq,Eq)]
-pub enum Cycle{WaitingForRecovery,WaitingForMarket,WaitingForExchange,Halted,NoIntent,Reconciled,SubmittedNotFill,UnknownRetained}
+pub enum Cycle{IdleMonitoring,WaitingForRecovery,WaitingForMarket,WaitingForExchange,Halted,NoIntent,Reconciled,SubmittedNotFill,UnknownRetained}
 // Real and simulated transports run the exact same owner state machine.
 // Mock implementations are confined to unit tests, never a runtime option.
 trait Backend{
@@ -82,10 +82,35 @@ impl Owner{
     pub async fn cycle(&mut self,markets:[Option<Market>;2],id:&str)->R<Cycle>{
         run_cycle(&mut self.state,&mut self.backend,|| markets,id,crate::journal::utc_ns).await
     }
+    /// Lightweight idle mode is allowed only when the durable journal is flat,
+    /// all orders are resolved, and no fresh entry candidate exists. A periodic
+    /// full check and every private-account notification still force the full
+    /// path. The idle result never supplies order-admission evidence.
+    pub async fn scheduled_cycle(&mut self,markets:impl Fn()->[Option<Market>;2],id:&str,force_full:bool)->R<Cycle>{
+        let now=crate::journal::utc_ns()?;
+        let current=markets();
+        if !force_full&&idle_eligible(&self.state,current,now){
+            self.state.invalidate_recovery();
+            self.backend.reader.idle_flat_snapshot().await?;
+            // Do not consume a candidate using the idle snapshot. The next
+            // iteration runs the full verification and reloads fresh quotes.
+            let now=crate::journal::utc_ns()?;
+            let current=markets();
+            if !idle_eligible(&self.state,current,now){
+                return run_cycle(&mut self.state,&mut self.backend,markets,id,crate::journal::utc_ns).await
+            }
+            return Ok(if current.iter().enumerate().any(|(i,m)|m.is_some_and(|m|usable(m,ASSETS[i],now))){Cycle::IdleMonitoring}else{Cycle::WaitingForMarket})
+        }
+        run_cycle(&mut self.state,&mut self.backend,markets,id,crate::journal::utc_ns).await
+    }
     /// Reload public market evidence after private network checks, never extend freshness.
     pub async fn cycle_fresh(&mut self, markets:impl FnOnce()->[Option<Market>;2],id:&str)->R<Cycle>{
         run_cycle(&mut self.state,&mut self.backend,markets,id,crate::journal::utc_ns).await
     }
+}
+fn idle_eligible(state:&DurableRuntime,markets:[Option<Market>;2],now:u64)->bool{
+    state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted)&&
+        !markets.iter().enumerate().any(|(i,m)|m.is_some_and(|m|usable(m,ASSETS[i],now)&&m.signal.evaluate().flat!=Action::Hold))
 }
 async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:impl FnOnce()->[Option<Market>;2],id:&str,clock:impl Fn()->std::io::Result<u64>)->R<Cycle>{
         state.invalidate_recovery();
@@ -232,6 +257,25 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         b.operational=true;
         assert_eq!(run_cycle(&mut s,&mut b,||[None,Some(market(Asset::Eth,t))],"resumed",||Ok(t)).await.unwrap(),Cycle::SubmittedNotFill);
         assert_eq!(b.calls,2);
+        drop(s);std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn idle_path_only_for_flat_resolved_journal_without_candidate(){
+        let d=std::env::temp_dir().join(format!("m9-idle-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        std::fs::create_dir(&d).unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let t=10_000_000_000;
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert!(idle_eligible(&s,[None,None],t));
+        let m=market(Asset::Btc,t);
+        assert!(!idle_eligible(&s,[Some(m),None],t));
+        let mut hold=m;hold.signal=Signal::new(Asset::Btc,m.signal.delta,m.signal.delta,t).unwrap();
+        assert!(idle_eligible(&s,[Some(hold),None],t));
+        s.shared_signal(Asset::Btc,Some(m.signal.binance),Some(m.signal.delta),t).unwrap();
+        assert!(s.observe_recovery(Asset::Btc,0,false,t,t).unwrap());
+        assert!(s.observe_recovery(Asset::Eth,0,false,t,t).unwrap());
+        let e=DemoEvidence{product:Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:m.demo,account_verified:true,isolated_10x:true,position_lots:0,available_micro:100_000_000,snapshot_ns:t,protection_verified:false};
+        assert!(s.prepare_mock(Asset::Btc,e,t,"idle-block").unwrap().is_some());
+        assert!(!idle_eligible(&s,[None,None],t));
         drop(s);std::fs::remove_dir_all(d).unwrap();
     }
     #[test]fn stale_demo_quote_blocks_even_fresh_production_signal(){

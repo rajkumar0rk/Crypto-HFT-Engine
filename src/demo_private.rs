@@ -236,15 +236,19 @@ impl Tracker{
                 if rows.iter().any(|r|num(&r["user_id"]).is_some_and(|id|id!=account)){return false}
                 if !rows.iter().all(|r|num(&r["user_id"])==Some(account)){
                     self.status.diagnostic="wallet_snapshot_identity_unavailable";
+                    self.status.notifications=self.status.notifications.saturating_add(1);
                     return true
                 }
             }else{
                 self.status.diagnostic="wallet_notification_shape_unknown";
+                self.status.notifications=self.status.notifications.saturating_add(1);
                 return true
             }
         }else if kind=="positions"{
             if num(&v["user_id"]).is_some_and(|id|id!=account){return false}
-            if v["symbol"].as_str().and_then(idx).is_none(){return true}
+            // Unknown or symbol-less private updates are still wake signals.
+            // Do not treat them as authoritative position evidence.
+            if v["symbol"].as_str().and_then(idx).is_none(){self.status.notifications=self.status.notifications.saturating_add(1);self.status.diagnostic="position_notification_identity_unavailable";return true}
         }else{return true}
         self.status.diagnostic=if self.status.ready(){"none"}else if self.status.incomplete_order_snapshots>0{"orders_empty_snapshot_missing_success_rest_only"}else if self.status.unattributed_orders>0&&self.status.order_snapshot_seen!=[true;2]{"orders_unattributed_rest_only"}else if self.status.order_snapshot_seen.iter().zip(self.status.order_snapshots.iter()).any(|(seen,verified)|*seen&&!*verified){"orders_empty_snapshot_unsequenced"}else{"awaiting_snapshots"};
         self.status.notifications=self.status.notifications.saturating_add(1);
@@ -360,6 +364,18 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         assert!(t.status.order_match([None,None]));
         assert!(t.ingest(&json!({"type":"orders","action":"snapshot","result":[]}),42));
         assert!(!t.status.order_match([None,None]));
+    }
+    #[test]fn ambiguous_private_notifications_invalidate_account_epoch(){
+        let mut t=Tracker{products:[12,13],..Default::default()};
+        t.status.authenticated=true;t.status.subscription_mask=127;t.status.heartbeats=1;t.status.heartbeat_at_ms=1000;
+        let old=t.status;
+        assert!(t.ingest(&json!({"type":"margins","action":"snapshot","result":[{"asset_symbol":"USD"}]}),42));
+        assert_eq!(t.status.notifications,old.notifications+1);
+        assert!(!old.same_account_epoch(&t.status,1000));
+        let old=t.status;
+        assert!(t.ingest(&json!({"type":"positions","action":"update"}),42));
+        assert!(!old.same_account_epoch(&t.status,1000));
+        assert!(!t.status.ready());
     }
     #[test]fn auth_and_sequences(){
         let a=auth("key","secret",123);

@@ -116,6 +116,28 @@ impl Reader{
         let (b,e)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth))?;
         Ok([b,e])
     }
+    /// An idle, reconciled flat journal needs only a fresh flat-risk check.
+    /// This is NOT an order-admission snapshot and never authorizes a write.
+    pub(crate) async fn idle_flat_snapshot(&self)->R<()>{
+        self.market_state.set([("unknown",0);2]);
+        self.active_orders.set([None;2]);
+        let begin=crate::journal::utc_ns()?;
+        let ids=[self.products[0].id,self.products[1].id];
+        let mq=format!("?product_ids={},{}",ids[0],ids[1]);
+        let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
+        tokio::time::timeout(std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),async{
+            let (actual,(m,o))=tokio::try_join!(self.positions_pair(),self.risk_pair(ids,&mq,&oq))?;
+            if actual!=[0,0]{return Err("flat_snapshot_unexpected_exposure".into())}
+            for i in 0..2{
+                demo_reconcile::protection(&m[i],&o[i],self.products[i],self.account,0)
+                    .map_err(|_|"position_protection_evidence_invalid")?;
+            }
+            if self.positions_pair().await?!=actual{return Err("position_changed_during_snapshot".into())}
+            Ok::<(),Box<dyn std::error::Error>>(())
+        }).await.map_err(|_|"account_snapshot_expired")??;
+        check_snapshot_age(begin,crate::journal::utc_ns()?)?;
+        Ok(())
+    }
     pub(crate) async fn snapshot_pair(&self,flat_hint:bool)->R<(i64,[(i32,bool,bool,u64);2])>{
         let begin=crate::journal::utc_ns()?;
         let ids=[self.products[0].id,self.products[1].id];
