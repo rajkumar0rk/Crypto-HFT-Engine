@@ -77,14 +77,21 @@ impl Owner{
 }
 async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:impl FnOnce()->[Option<Market>;2],id:&str,clock:impl Fn()->std::io::Result<u64>)->R<Cycle>{
         state.invalidate_recovery();
+        let mut unresolved=false;
+        let mut pending_error=None;
         for a in ASSETS{
             let i=idx(a);
             if state.runtime().demo[i].halted{return Ok(Cycle::Halted)}
             if let Some(start)=state.pending_start_us(a)?{
                 let intent=state.runtime().demo[i].pending.clone().ok_or("pending identity")?;
-                let e=backend.pending_ack(a,&intent,start,state.pending_ack_id(a)?).await?;
-                let r=state.reconcile_verified(a,&e,clock()?)?;
-                return Ok(match r{Outcome::Reconciled=>Cycle::Reconciled,Outcome::Wait=>Cycle::UnknownRetained,_=>Cycle::Halted});
+                match backend.pending_ack(a,&intent,start,state.pending_ack_id(a)?).await{
+                    Ok(e)=>match state.reconcile_verified(a,&e,clock()?)?{
+                        Outcome::Reconciled=>return Ok(Cycle::Reconciled),
+                        Outcome::Wait=>unresolved=true,
+                        _=>return Ok(Cycle::Halted),
+                    },
+                    Err(e)=>{unresolved=true;if pending_error.is_none(){pending_error=Some(e);}}
+                }
             }
         }
         // Independent reads overlap; no concurrent writes or intent admission.
@@ -92,13 +99,21 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         let now=clock()?;
         for a in ASSETS{
             let (owned,protected,isolated,at)=snapshots[idx(a)];
-            if !isolated||!state.observe_recovery(a,owned,protected,at,now)?{return Ok(Cycle::WaitingForRecovery)}
+            if !isolated{return Ok(Cycle::WaitingForRecovery)}
+            let safe=if state.runtime().demo[idx(a)].pending.is_some(){
+                state.observe_pending_risk(a,owned,protected,at,now)?
+            }else{state.observe_recovery(a,owned,protected,at,now)?};
+            if !safe{
+                if let Some(e)=pending_error{return Err(e)}
+                return Ok(Cycle::WaitingForRecovery)
+            }
         }
         let markets=markets();
         let now=clock()?;
         let mut fresh=false;
         for a in ASSETS{
-            let i=idx(a);let Some(m)=markets[i].filter(|m|usable(*m,a,now))else{
+            let i=idx(a);if state.runtime().demo[i].pending.is_some(){continue}
+            let Some(m)=markets[i].filter(|m|usable(*m,a,now))else{
                 state.shared_signal(a,None,None,now)?;continue
             };
             fresh=true;
@@ -116,7 +131,8 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
                 Err(_)=>Ok(Cycle::UnknownRetained),
             }
         }
-        Ok(if fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
+        if let Some(e)=pending_error{return Err(e)}
+        Ok(if unresolved{Cycle::UnknownRetained}else if fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -166,6 +182,23 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         assert_eq!(b.calls,2);assert_eq!(s.runtime().demo[0].owned,0);assert_eq!(s.runtime().wallet.reserved(),0);
         let report=s.accounting_report();assert_eq!(report["assets"][0]["closed_receipt_pairs"],1);assert!(report["assets"][0]["net_e8"].is_null());
         drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert_eq!(s.accounting_report(),report);drop(s);std::fs::remove_dir_all(d).unwrap();
+    }
+    #[tokio::test]async fn unresolved_lane_can_only_admit_other_with_protected_bounded_exposure(){
+        let d=std::env::temp_dir().join(format!("m9-isolation-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        std::fs::create_dir(&d).unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let t=10_000_000_000;let mut b=Mock{now:t,owned:[0;2],calls:0,terminal:None,unknown:true};
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        run_cycle(&mut s,&mut b,||[Some(market(Asset::Btc,t)),None],"entry-btc",||Ok(t)).await.unwrap();
+        b.terminal=None;
+        b.owned[0]=-5;
+        assert!(run_cycle(&mut s,&mut b,||[None,Some(market(Asset::Eth,t))],"blocked-eth",||Ok(t)).await.is_err());
+        assert_eq!(b.calls,1);
+        b.owned[0]=5;
+        assert_eq!(run_cycle(&mut s,&mut b,||[None,Some(market(Asset::Eth,t))],"entry-eth",||Ok(t)).await.unwrap(),Cycle::UnknownRetained);
+        assert_eq!(b.calls,2);assert!(s.runtime().demo[0].pending.is_some());assert!(s.runtime().demo[1].pending.is_some());
+        assert!(s.runtime().wallet.reserved()>0);
+        drop(s);std::fs::remove_dir_all(d).unwrap();
     }
     #[test]fn stale_demo_quote_blocks_even_fresh_production_signal(){
         let a=Asset::Btc;let t=10_000_000_000;let mut m=market(a,t);

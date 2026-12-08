@@ -6,6 +6,14 @@ pub const DEMO_PUBLIC:&str="wss://socket-ind-pub.testnet.deltaex.org";
 pub const SUBSCRIBE:&str=r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]},{"name":"ticker","symbols":["BTCUSD","ETHUSD"]}]}}"#;
 #[derive(Default)]
 pub struct Feed{quote:[Option<Quote>;2],mark:[Option<(i64,u64)>;2],updates:[u64;2],marks:[u64;2],rejected:u64}
+// Mark prices may contain more than eight decimal places. Convert explicitly
+// to the engine's micro-dollar representation without rejecting valid precision.
+fn mark_micro(s:&str)->Option<i64>{
+    let (whole,fraction)=s.split_once('.').unwrap_or((s,""));
+    if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||!fraction.bytes().all(|b|b.is_ascii_digit()){return None}
+    let truncated=&fraction[..fraction.len().min(6)];
+    crate::fixed(&format!("{whole}.{truncated}"),6)
+}
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
 impl Feed{
     pub fn gap(&mut self){self.quote=[None;2];self.mark=[None;2];}
@@ -18,7 +26,7 @@ impl Feed{
                 let i=idx(a);
                 if q.bid<=0||q.ask<q.bid||q.bid_size<=0||q.ask_size<=0||q.exchange_ns>now||now-q.exchange_ns>MAX_AGE_NS||
                     self.quote[i].is_some_and(|old|q.exchange_ns<old.exchange_ns){
-                    self.quote[i]=None;self.rejected+=1;return
+                    self.rejected+=1;return
                 }
                 self.quote[i]=Some(q);self.updates[i]+=1;
             }
@@ -30,13 +38,13 @@ impl Feed{
                 let Some(rows)=v["d"].as_array()else{return};
                 for row in rows{
                     let i=match row["s"].as_str(){Some("BTCUSD")=>0,Some("ETHUSD")=>1,_=>continue};
-                    if let Some(p)=row["m"].as_str().and_then(|s|crate::fixed(s,8)).map(|x|x/100).filter(|p|*p>0){
-                        if self.mark[i].is_none_or(|(_,old)|at>=old){self.mark[i]=Some((p,at));self.marks[i]+=1;}
+                    if let Some(p)=row["m"].as_str().and_then(mark_micro).filter(|p|*p>0){
+                        if self.mark[i].is_none_or(|(_,old)|at>=old&&now.saturating_sub(old)>MAX_AGE_NS){self.mark[i]=Some((p,at));self.marks[i]+=1;}
                     }
                     let fields=(row["q"][0].as_str(),row["q"][1].as_str(),row["q"][2].as_str(),row["q"][3].as_str());
                     if let (Some(ap),Some(asz),Some(bp),Some(bs))=fields{
                         if let (Some(ask),Some(ask_size),Some(bid),Some(bid_size))=(crate::fixed(ap,6),crate::fixed(asz,8),crate::fixed(bp,6),crate::fixed(bs,8)){
-                            if bid>0&&ask>=bid&&ask_size>0&&bid_size>0&&self.quote[i].is_none_or(|q|at>=q.exchange_ns){
+                            if bid>0&&ask>=bid&&ask_size>0&&bid_size>0&&self.quote[i].is_none_or(|q|at>=q.exchange_ns&&now.saturating_sub(q.exchange_ns)>MAX_AGE_NS){
                                 self.quote[i]=Some(Quote{bid,ask,bid_size,ask_size,exchange_ns:at,received_ns:now,sequence:at});self.updates[i]+=1;
                             }
                         }
@@ -46,12 +54,12 @@ impl Feed{
             Some("mark_price")=>{
                 let i=match v.get("sy").and_then(Value::as_str){Some("MARK:BTCUSD")=>0,Some("MARK:ETHUSD")=>1,_=>return};
                 let at=v.get("ts").and_then(|x|x.as_u64().or_else(||x.as_str()?.parse().ok())).and_then(|x|x.checked_mul(1000));
-                let price=v.get("p").and_then(|x|x.as_str()).and_then(|s|crate::fixed(s,8)).map(|x|x/100);
+                let price=v.get("p").and_then(|x|x.as_str()).and_then(mark_micro);
                 match (price,at){
                     (Some(p),Some(t)) if p>0&&t<=now&&now-t<=MAX_AGE_NS&&!self.mark[i].is_some_and(|(_,old)|t<old)=>{
                         self.mark[i]=Some((p,t));self.marks[i]+=1;
                     }
-                    _=>{self.mark[i]=None;self.rejected+=1;}
+                    _=>{self.rejected+=1;}
                 }
             }
             _=>{}
@@ -74,6 +82,15 @@ impl Feed{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn valid_high_precision_mark_and_ticker_backup(){
+        let t=1775000000000000000;
+        let mut f=Feed::default();
+        f.ingest(br#"{"type":"ticker","ts":1775000000000000,"d":[{"s":"BTCUSD","m":"50000.123456789123","q":["50001","5","50000","5"]}]}"#,t);
+        assert_eq!(f.quote(Asset::Btc,t).unwrap().mark_micro,50000123456);
+        assert!(f.quote(Asset::Btc,t+MAX_AGE_NS+1).is_none());
+        assert_eq!(mark_micro("1.123456789123"),Some(1123456));
+        assert!(mark_micro("1.123456x").is_none());
+    }
     #[test]fn fresh_both_inputs_and_gap(){
         let t=1775000000000000000;
         let mut f=Feed::default();

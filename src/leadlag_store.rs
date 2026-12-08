@@ -53,7 +53,7 @@ fn read<T:serde::de::DeserializeOwned>(p:&Path)->io::Result<T>{
 fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
 pub struct DurableRuntime{
     runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
-    _owner:File,dir_handle:File,recovery:[bool;2],poisoned:bool,known_ids:HashSet<String>,
+    _owner:File,dir_handle:File,recovery:[bool;2],pending_risk:[bool;2],poisoned:bool,known_ids:HashSet<String>,
     #[cfg(feature="testnet-execution")] accounting:crate::demo_accounting::Ledger,
 }
 impl Drop for DurableRuntime{
@@ -109,7 +109,7 @@ impl DurableRuntime{
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
@@ -158,11 +158,25 @@ impl DurableRuntime{
         Ok(self.recovery[i])
     }
     pub fn recovery_ready(&self)->bool{!self.poisoned&&self.recovery==[true;2]}
-    pub(crate) fn invalidate_recovery(&mut self){self.recovery=[false;2];}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn observe_pending_risk(&mut self,a:Asset,actual:i32,protected:bool,observed:u64,now:u64)->io::Result<bool>{
+        self.healthy()?;let i=idx(a);let lane=&self.runtime.demo[i];
+        self.pending_risk[i]=lane.pending.as_ref().is_some_and(|p|{
+            let end=p.before+if p.side==crate::leadlag_execution::Direction::Buy{p.size}else{-p.size};
+            !lane.halted&&observed<=now&&now-observed<=MAX_AGE_NS&&
+            actual>=p.before.min(end)&&actual<=p.before.max(end)&&actual.unsigned_abs()<=LOTS as u32&&
+            (actual==0||protected)&&self.runtime.wallet.reserved_for(a)>0
+        });
+        Ok(self.pending_risk[i])
+    }
+    fn admission_ready(&self,a:Asset)->bool{
+        let i=idx(a);!self.poisoned&&self.recovery[i]&&(self.recovery[1-i]||self.pending_risk[1-i])
+    }
+    pub(crate) fn invalidate_recovery(&mut self){self.recovery=[false;2];self.pending_risk=[false;2];}
     #[cfg(feature="testnet-execution")]
     pub(crate) async fn submit_persisted(&mut self,a:Asset,p:&Prepared,writer:&mut crate::demo_writer::DemoWriter)->Result<crate::demo_writer::Submission,Box<dyn std::error::Error>>{
         self.healthy()?;
-        if !self.recovery_ready()||writer.identity()!=(self.account,self.products){return Err("Demo owner identity or recovery not verified".into())}
+        if !self.admission_ready(a)||writer.identity()!=(self.account,self.products){return Err("Demo owner identity or recovery not verified".into())}
         // The intent and reservation already exist in the durable journal.
         // Never make a new POST on behalf of a recovered pending intent.
         self.runtime.submit_prepared(a,p,writer,&self.dir).await
@@ -205,7 +219,7 @@ impl DurableRuntime{
     // intents never enter this path, and cannot be resubmitted by this wrapper.
     pub fn prepare_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,id:&str)->io::Result<Option<Prepared>>{
         self.healthy()?;
-        if !self.recovery_ready()||!valid_id(id)||self.known_ids.contains(id){return Ok(None)}
+        if !self.admission_ready(a)||!valid_id(id)||self.known_ids.contains(id){return Ok(None)}
         let p=match self.runtime.prepare_mock(a,e,now,id,&self.dir){Ok(p)=>p,Err(e)=>{self.poisoned=true;self.recovery=[false;2];return Err(e)}};
         if let Some(p)=&p{self.known_ids.insert(id.to_owned());self.record(json!({"kind":"intent_prepared","asset":idx(a),"id":id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro}))?;}
         Ok(p)

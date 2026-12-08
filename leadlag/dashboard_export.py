@@ -87,7 +87,8 @@ def demo_execution(root,now):
     empty=dict(available=False,state="unavailable",write_armed=None,orders_enabled=None,lanes={},ws_ready=False)
     try:
         s=json.loads((root/"data/demo-execution-status.json").read_text())
-        age=now-s["updated_ns"]/1e9
+        heartbeat=s.get("status_heartbeat_ns",s["updated_ns"]) if s["state"]=="cycle_error" else s["updated_ns"]
+        age=now-heartbeat/1e9
         if s["mode"]!="demo_execution" or not 0<=age<=20:
             return dict(empty,state="stale")
         states={"connecting","ready_no_intent","waiting_for_market","waiting_for_recovery","unknown_reconcile","submitted_not_fill","reconciled","cycle_error","halted"}
@@ -108,7 +109,7 @@ def demo_execution(root,now):
             entries=count+int(retained) if type(count) is int and count>=0 and type(retained) is bool else None
             net=a.get("net_e8") if a.get("gst_complete") is True and a.get("funding_complete") is True else None
             out[asset]=dict(owned_lots=owned,pending=lane["pending"],halted=lane["halted"],entries=entries,closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
-        return dict(available=True,state=s["state"],write_armed=s.get("write_armed") is True,orders_enabled=s["orders_enabled"],lanes=out,ws_ready=s.get("private_ws_notification_transport_ready") is True,hybrid_verified=s.get("hybrid_order_baseline_verified") is True,updated_ms=int(s["updated_ns"]/1e6))
+        return dict(available=True,state=s["state"],write_armed=s.get("write_armed") is True,orders_enabled=s["orders_enabled"],lanes=out,ws_ready=s.get("private_ws_notification_transport_ready") is True,hybrid_verified=s.get("hybrid_order_baseline_verified") is True,updated_ms=int(heartbeat/1e6),snapshot_updated_ms=int(s["updated_ns"]/1e6),diagnostic=s.get("diagnostic"))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return empty
 
