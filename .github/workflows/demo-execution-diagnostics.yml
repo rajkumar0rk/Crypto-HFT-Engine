@@ -39,7 +39,7 @@ jobs:
           for file,keys,scale,stamp in [
               ("demo-execution-status.json",["state","orders_enabled","diagnostic","cycle_ms","lanes","accounting","hybrid_order_baseline_verified","ws_order_state_matched","ws_one_hour_soak_passed"],1e9,"updated_ns"),
               ("demo-private-health.json",["transport_ready","continuous_healthy_ms","one_hour_soak_passed","disconnects","gaps","heartbeat_timeouts","hybrid_order_baseline_verified","ws_order_state_matched","ws_sequence_verified"],1e3,"updated_ms"),
-              ("demo-public-market.json",["connected","handoff"],1e9,"updated_ns")]:
+              ("demo-public-market.json",["connected","handoff","rejected","assets"],1e9,"updated_ns")]:
               try:
                   s=json.loads((root/"data"/file).read_text())
                   out={k:s.get(k) for k in keys}
@@ -70,6 +70,16 @@ jobs:
               if not recs:return
               state=json.loads(recs[-1].read_text());account=int(os.environ["EXPECTED_DELTA_ACCOUNT_ID"])
               if state["account"]!=account:return
+              from decimal import Decimal, InvalidOperation
+              code,v=get("/v2/wallet/balances");rows=v.get("result") or []
+              usd=[r for r in rows if r.get("asset_symbol")=="USD"]
+              def shape(r):
+                  value=r.get("available_balance")
+                  try:
+                      n=Decimal(str(value));finite=n.is_finite()
+                      return {"account_match":str(r.get("user_id"))==str(account),"type":type(value).__name__,"decimal_places":max(0,-n.as_tuple().exponent) if finite else None,"nonnegative":finite and n>=0,"valid_decimal":finite,"available_floor_micro":str(int(n*1000000)) if finite and n>=0 else None}
+                  except (InvalidOperation,ValueError,TypeError):return {"valid_decimal":False,"account_match":str(r.get("user_id"))==str(account),"type":type(value).__name__}
+              print("WALLET_SHAPE",json.dumps({"http":code,"success":v.get("success") is True,"usd_rows":len(usd),"rows":[shape(r) for r in usd]}))
               for asset,lane in zip(("BTC","ETH"),state["state"]["demo"]):
                   i=lane.get("pending")
                   if not i:continue
