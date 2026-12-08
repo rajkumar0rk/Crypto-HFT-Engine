@@ -33,6 +33,7 @@ jobs:
           unit=crypto-hft-engine-demo-execution.service
           systemctl --user show "$unit" -p ActiveState -p SubState -p Result -p MainPID -p ExecMainCode -p ExecMainStatus -p NRestarts -p MemoryCurrent -p MemoryMax
           journalctl --user -u "$unit" -n 80 --no-pager -o cat | grep -E '^DEMO_EXECUTION( state=|_FAILED|_STARTUP)' | tail -20 || true
+          journalctl --user -u "$unit" --since "10 minutes ago" --no-pager -o cat | python3 -c 'import collections,re,sys,json; rows=[x for x in sys.stdin if x.startswith("DEMO_EXECUTION state=")]; counts=collections.Counter(re.search(r"diagnostic=(\S+)",x).group(1) for x in rows if re.search(r"diagnostic=(\S+)",x)); print("RECENT_CYCLES",json.dumps({"total":len(rows),"diagnostics":counts}))'
           python3 - "$root" <<'PY'
           import json,sys,pathlib,time
           root=pathlib.Path(sys.argv[1])
@@ -117,6 +118,29 @@ jobs:
               if not recs:return
               state=json.loads(recs[-1].read_text());account=int(os.environ["EXPECTED_DELTA_ACCOUNT_ID"])
               if state["account"]!=account:return
+              # Measure the actual optimized flat-account request graph.
+              # Low-volume GET-only sample, no trading service restart.
+              from concurrent.futures import ThreadPoolExecutor
+              ids=state["products"]; joined=",".join(map(str,ids))
+              def timed(item):
+                  label,path,query=item
+                  start=time.monotonic()
+                  code,v=get(path,query)
+                  return {"endpoint":label,"http":code,"success":v.get("success") is True,"ms":round((time.monotonic()-start)*1000),"error_code":v.get("error_code")}
+              first=[("wallet","/v2/wallet/balances",""),("profile","/v2/profile",""),("preferences","/v2/users/trading_preferences",""),("btc_product","/v2/products/BTCUSD",""),("eth_product","/v2/products/ETHUSD",""),("btc_leverage",f"/v2/products/{ids[0]}/orders/leverage",""),("eth_leverage",f"/v2/products/{ids[1]}/orders/leverage",""),("btc_position","/v2/positions",f"?product_id={ids[0]}"),("eth_position","/v2/positions",f"?product_id={ids[1]}"),("margined","/v2/positions/margined",f"?product_ids={joined}"),("active_orders","/v2/orders",f"?product_ids={joined}&state=open,pending&page_size=100")]
+              final=[("btc_position_final","/v2/positions",f"?product_id={ids[0]}"),("eth_position_final","/v2/positions",f"?product_id={ids[1]}")]
+              for attempt in range(3):
+                  start=time.monotonic()
+                  with ThreadPoolExecutor(max_workers=11) as pool:
+                      # Finish the bracket concurrently with other independent reads.
+                      risk=first[7:]
+                      risk_jobs=[pool.submit(timed,x) for x in risk]
+                      other_jobs=[pool.submit(timed,x) for x in first[:7]]
+                      results=[f.result() for f in risk_jobs]
+                      results.extend(pool.map(timed,final))
+                      results.extend(f.result() for f in other_jobs)
+                  print("SNAPSHOT_TIMING",json.dumps({"attempt":attempt+1,"total_ms":round((time.monotonic()-start)*1000),"requests":results}),flush=True)
+                  time.sleep(3)
               # Probe exactly the two startup reads together as in Rust.
               from concurrent.futures import ThreadPoolExecutor
               for attempt in range(2):
