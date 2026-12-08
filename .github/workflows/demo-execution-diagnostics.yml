@@ -1,0 +1,50 @@
+name: Read-only Demo execution diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/demo-execution-diagnostics.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Inspect VPS without changing services
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'SH'
+          set -eu
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-demo-execution.service
+          systemctl --user show "$unit" -p ActiveState -p SubState -p Result -p MainPID -p ExecMainCode -p ExecMainStatus -p NRestarts -p MemoryCurrent -p MemoryMax
+          journalctl --user -u "$unit" -n 80 --no-pager -o cat | grep -E '^DEMO_EXECUTION( state=|_FAILED)' | tail -20 || true
+          python3 - "$root" <<'PY'
+          import json,sys,pathlib,time
+          root=pathlib.Path(sys.argv[1])
+          for file,keys,scale,stamp in [
+              ("demo-execution-status.json",["state","orders_enabled","diagnostic","cycle_ms","lanes","accounting","hybrid_order_baseline_verified","ws_order_state_matched","ws_one_hour_soak_passed"],1e9,"updated_ns"),
+              ("demo-private-health.json",["transport_ready","continuous_healthy_ms","one_hour_soak_passed","disconnects","gaps","heartbeat_timeouts","hybrid_order_baseline_verified","ws_order_state_matched","ws_sequence_verified"],1e3,"updated_ms"),
+              ("demo-public-market.json",["connected","handoff"],1e9,"updated_ns")]:
+              try:
+                  s=json.loads((root/"data"/file).read_text())
+                  out={k:s.get(k) for k in keys}
+                  out["age_s"]=round(time.time()-s[stamp]/scale,2)
+                  print(file,json.dumps(out))
+              except Exception as exc:print(file,type(exc).__name__)
+          PY
+          SH
