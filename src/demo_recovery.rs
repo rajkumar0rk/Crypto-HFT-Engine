@@ -185,9 +185,11 @@ impl Reader{
 #[cfg(test)]mod tests{
     use super::*;
     #[test]fn contract_metadata_requires_identity_and_tick(){
-        let mut v=json!({"id":12,"symbol":"BTCUSD","trading_status":"operational","contract_value":"0.001","contract_type":"perpetual_futures","is_quanto":false,"tick_size":"0.5","maintenance_margin":"0.5","taker_commission_rate":"0.0005"});
+        let mut v=json!({"id":12,"symbol":"BTCUSD","state":"live","trading_status":"operational","contract_value":"0.001","contract_type":"perpetual_futures","is_quanto":false,"tick_size":"0.5","maintenance_margin":"0.5","taker_commission_rate":"0.0005"});
         let p=product(&v,Asset::Btc).unwrap();assert_eq!(p.tick_micro,500000);assert_eq!(p.fee_gst_ppm,590);
-        assert!(product(&v,Asset::Eth).is_err());v["is_quanto"]=json!(true);assert!(product(&v,Asset::Btc).is_err());
+        v["trading_status"]=json!("disrupted_cancel_only");assert_eq!(product(&v,Asset::Btc).unwrap().id,12);
+        v["state"]=json!("expired");assert!(product(&v,Asset::Btc).is_err());
+        v["state"]=json!("live");assert!(product(&v,Asset::Eth).is_err());v["is_quanto"]=json!(true);assert!(product(&v,Asset::Btc).is_err());
     }
 }
 
