@@ -47,6 +47,46 @@ jobs:
                   print(file,json.dumps(out))
               except Exception as exc:print(file,type(exc).__name__)
           PY
+          # Public feed sample: inspect schema/timestamps, never change services.
+          python3 - <<'WS'
+          import socket,ssl,base64,os,struct,json,time,collections
+          host="socket-ind-pub.testnet.deltaex.org"
+          try:
+              sock=ssl.create_default_context().wrap_socket(socket.create_connection((host,443),timeout=5),server_hostname=host)
+              sock.settimeout(4)
+              key=base64.b64encode(os.urandom(16)).decode()
+              sock.sendall(f"GET / HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+              f=sock.makefile("rb")
+              status=f.readline()
+              if b" 101 " not in status:raise RuntimeError("upgrade")
+              while f.readline() not in (b"\r\n",b""):pass
+              def send(op,p):
+                  m=os.urandom(4);n=len(p)
+                  head=bytes([128|op,128|n]) if n<126 else bytes([128|op,254])+struct.pack("!H",n)
+                  sock.sendall(head+m+bytes(c^m[i%4] for i,c in enumerate(p)))
+              send(1,json.dumps({"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]},{"name":"ticker","symbols":["BTCUSD","ETHUSD"]}]}}).encode())
+              def read(n):
+                  p=f.read(n)
+                  if len(p)!=n:raise EOFError()
+                  return p
+              counts=collections.Counter();samples=collections.Counter();deadline=time.monotonic()+12
+              while time.monotonic()<deadline:
+                  a,b=read(2);op=a&15;n=b&127
+                  if n==126:n=struct.unpack("!H",read(2))[0]
+                  elif n==127:n=struct.unpack("!Q",read(8))[0]
+                  if n>65536:break
+                  m=read(4) if b&128 else None;p=read(n)
+                  if m:p=bytes(c^m[i%4] for i,c in enumerate(p))
+                  if op==9:send(10,p);continue
+                  if op==8:break
+                  if op!=1:continue
+                  v=json.loads(p);typ=v.get("type","unknown");counts[typ]+=1
+                  if samples[typ]<3 and typ in ("mark_price","ob_l1","ticker","subscriptions","error"):
+                      print("PUBLIC_WS_SAMPLE",json.dumps({"received_us":time.time_ns()//1000,"message":v})[:2500],flush=True);samples[typ]+=1
+              print("PUBLIC_WS_COUNTS",json.dumps(counts),flush=True)
+              sock.close()
+          except Exception as e:print("PUBLIC_WS_PROBE_ERROR",type(e).__name__)
+          WS
           # Local authenticated GET-only inspection, using the already installed
           # Demo environment. No secrets, order IDs, or raw API payloads printed.
           systemd-run --user --quiet --wait --pipe --collect -p "EnvironmentFile=$HOME/.config/crypto-hft-engine/demo.env" /usr/bin/python3 - "$root" <<'PY'
@@ -110,6 +150,13 @@ jobs:
                       return {"account_match":str(r.get("user_id"))==str(account),"type":type(value).__name__,"decimal_places":max(0,-n.as_tuple().exponent) if finite else None,"nonnegative":finite and n>=0,"valid_decimal":finite,"available_floor_micro":str(int(n*1000000)) if finite and n>=0 else None}
                   except (InvalidOperation,ValueError,TypeError):return {"valid_decimal":False,"account_match":str(r.get("user_id"))==str(account),"type":type(value).__name__}
               print("WALLET_SHAPE",json.dumps({"http":code,"success":v.get("success") is True,"usd_rows":len(usd),"rows":[shape(r) for r in usd]}))
+              # Inspect completed trade receipts and wallet settlement schema.
+              events=[json.loads(p.read_text()).get("event",{}) for p in recs]
+              legs=[e for e in events if e.get("kind")=="exchange_reconcile" and e.get("accounting_leg")]
+              for e in legs[-4:]:
+                  ev=e.get("evidence",{});print("RECEIPT_SUMMARY",json.dumps({"asset":e.get("asset"),"reduce_only":ev.get("order",{}).get("reduce_only"),"fills":[{"created_at":x.get("created_at"),"lots":x.get("lots"),"commission_e8":x.get("commission_e8")} for x in ev.get("fills",[])],"closed_accounting":e.get("closed_accounting")}))
+              code,v=get("/v2/wallet/transactions","?page_size=50");rows=v.get("result") or []
+              print("WALLET_TX_SCHEMA",json.dumps({"http":code,"success":v.get("success") is True,"count":len(rows),"has_more":bool((v.get("meta") or {}).get("after")),"rows":[{"keys":sorted(r.keys()),"type":r.get("transaction_type"),"amount":r.get("amount"),"asset":r.get("asset_symbol"),"created_at":r.get("created_at"),"product_match":r.get("product_id") in state["products"]} for r in rows[:25]]}))
               for asset,lane in zip(("BTC","ETH"),state["state"]["demo"]):
                   i=lane.get("pending")
                   if not i:continue
