@@ -78,6 +78,8 @@ jobs:
                   if path.endswith("trading_preferences"):report["margin_mode"]=result.get("margin_mode")
                   if "/products/" in path:
                       pid=result.get("id");report["product_match"]=pid in state["products"];report["operational"]=result.get("trading_status")=="operational"
+                      for key in ("symbol","state","trading_status","contract_value","contract_type","is_quanto","tick_size","maintenance_margin","taker_commission_rate"):
+                          report[key]=result.get(key)
                       if type(pid) is int and pid>0:
                           lc,lv=get(f"/v2/products/{pid}/orders/leverage");lr=lv.get("result") or {};report["leverage_http"]=lc;report["leverage"]=lr.get("leverage")
                   print("STARTUP_GET",path,json.dumps(report))
