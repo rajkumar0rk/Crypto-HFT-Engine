@@ -149,10 +149,29 @@ pub(crate) fn protection(v:&Value,orders:&Value,product:Product,account:u64,actu
     // A second active order or an unverified bracket is not safe evidence.
     Ok(active.len()==1&&product.verify_stop(&active[0],actual,liq,mark))
 }
+// Available margin is a conservative budget, not an accounting receipt.
+// Accept extra fractional precision by rounding down, never up.
+fn available_e8(v:&Value)->Option<i64>{
+    let s=v.as_str()?;
+    let (whole,fraction)=s.split_once('.').unwrap_or((s,""));
+    if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||!fraction.bytes().all(|b|b.is_ascii_digit()){return None}
+    crate::fixed(&format!("{whole}.{}",&fraction[..fraction.len().min(8)]),8)
+}
+#[cfg(test)]
+#[test]
+fn available_margin_precision_never_overstates_balance(){
+    use serde_json::json;
+    let wallet_row=|balance:Value|json!({"success":true,"result":[{"user_id":42,"asset_symbol":"USD","available_balance":balance}]});
+    assert_eq!(wallet(&wallet_row(json!("73.123456789123")),42).unwrap(),7312345678);
+    assert_eq!(wallet(&wallet_row(json!("0.000000009")),42).unwrap(),0);
+    assert!(wallet(&wallet_row(json!("-0.000000001")),42).is_err());
+    assert!(wallet(&wallet_row(json!("73.123x")),42).is_err());
+    assert!(wallet(&wallet_row(json!("73.123456789123")),43).is_err());
+}
 pub(crate) fn wallet(v:&Value,account:u64)->R<i64>{
     let a=rows(v)?.iter().filter(|r|r.get("asset_symbol").and_then(Value::as_str)==Some("USD")).collect::<Vec<_>>();
     if a.len()!=1||a[0].get("user_id").and_then(u)!=Some(account){return Err("wallet account identity mismatch".into())}
-    a[0].get("available_balance").and_then(signed_decimal).filter(|x|*x>=0).ok_or_else(||"invalid available wallet balance".into())
+    a[0].get("available_balance").and_then(available_e8).ok_or_else(||"invalid available wallet balance".into())
 }
 // Bounded GET-only pagination. Exceeding the bound leaves evidence incomplete.
 pub(crate) async fn all(t:&Testnet,path:&str,query:&str)->R<Vec<Value>>{

@@ -33,7 +33,7 @@ impl Reader{
     pub(crate) fn product_for(&self,a:Asset)->Product{self.products[index(a)]}
     pub(crate) async fn available_micro(&self)->R<i64>{
         let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|"wallet_request_failed")?;
-        Ok(demo_reconcile::wallet(&w,self.account).map_err(|_|"wallet_evidence_invalid")?/100)
+        Ok(demo_reconcile::wallet(&w,self.account)?/100)
     }
     pub(crate) async fn pending_evidence(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<demo_reconcile::Evidence>{
         demo_reconcile::reconcile(&self.transport,self.account,self.products[index(a)],i,start).await
