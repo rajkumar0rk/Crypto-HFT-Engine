@@ -110,6 +110,23 @@ fn batch_risk_split_rejects_foreign_and_incomplete_rows(){
     bad=v.clone();bad["result"][0]["product_id"]=serde_json::json!(99);
     assert!(split_risk(&bad,[12,13],42).is_err());
 }
+fn risk_price_micro(v:&Value,ceil:bool)->Option<i64>{
+    let s=v.as_str()?;
+    let (whole,fraction)=s.split_once('.').unwrap_or((s,""));
+    if whole.is_empty()||!whole.bytes().all(|b|b.is_ascii_digit())||!fraction.bytes().all(|b|b.is_ascii_digit()){return None}
+    let k=fraction.len().min(6);
+    let base=crate::fixed(&format!("{whole}.{}",&fraction[..k]),6)?;
+    let rounded=base.checked_add(i64::from(ceil&&fraction.as_bytes()[k..].iter().any(|b|*b!=b'0')))?;
+    (rounded>0).then_some(rounded)
+}
+#[cfg(test)]
+#[test]
+fn risk_rounding_is_conservative(){
+    let v=serde_json::json!("45000.0000000001");
+    assert_eq!(risk_price_micro(&v,true),Some(45000000001));
+    assert_eq!(risk_price_micro(&v,false),Some(45000000000));
+    assert!(risk_price_micro(&serde_json::json!("45000.bad"),true).is_none());
+}
 pub(crate) fn protection(v:&Value,orders:&Value,product:Product,account:u64,actual:i32)->R<bool>{
     if !complete(v)?||!complete(orders)?{return Err("incomplete risk evidence".into())}
     let positions=rows(v)?;let active=rows(orders)?;
@@ -125,10 +142,10 @@ pub(crate) fn protection(v:&Value,orders:&Value,product:Product,account:u64,actu
     if p.get("user_id").and_then(u)!=Some(account)||p.get("product_id").and_then(u)!=Some(product.id)||
         p.get("product_symbol").and_then(Value::as_str)!=Some(symbol(product.asset))||p.get("size").and_then(n)!=Some(actual)||
         p.get("margin_mode").and_then(Value::as_str)!=Some("isolated")||p.get("auto_topup").and_then(Value::as_bool)!=Some(false){return Err("position identity or isolated margin mismatch".into())}
-    let liq=p.get("liquidation_price").and_then(price).ok_or("missing liquidation price")?;
-    let mark=p.get("mark_price").and_then(price).ok_or("missing mark price")?;
-    // Convert to micro-USD conservatively for Product::verify_stop.
-    let (liq,mark)=if actual>0{((liq+99)/100,mark/100)}else{(liq/100,(mark+99)/100)};
+    // Risk prices can carry more than eight decimal places. Round directly
+    // to micro-USD away from the unsafe boundary, without changing receipt precision.
+    let liq=risk_price_micro(&p["liquidation_price"],actual>0).ok_or("missing liquidation price")?;
+    let mark=risk_price_micro(&p["mark_price"],actual<0).ok_or("missing mark price")?;
     // A second active order or an unverified bracket is not safe evidence.
     Ok(active.len()==1&&product.verify_stop(&active[0],actual,liq,mark))
 }
