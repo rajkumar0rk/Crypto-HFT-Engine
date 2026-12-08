@@ -106,6 +106,13 @@ def demo_execution(root,now):
         lanes=s["lanes"]
         if len(lanes)!=2: return empty
         accounting={a["asset"]:a for a in s.get("accounting",{}).get("assets",[])}
+        settlement={}
+        try:
+            a=json.loads((root/"data/demo-settlement.json").read_text())
+            if a["mode"]=="demo_wallet_posted_settlement" and 0<=now-a["updated_ns"]/1e9<=180:
+                settlement=a["assets"]
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
         out={}
         for asset,lane in zip(("BTC","ETH"),lanes):
             owned=lane["owned_lots"]
@@ -121,7 +128,10 @@ def demo_execution(root,now):
             if market not in ("operational","disrupted_cancel_only","disrupted_post_only","not_live","unknown"):market="unknown"
             at=lane.get("exchange_status_observed_ns",0)
             if type(at) is not int or not 0<=now-at/1e9<=20:market="unknown"
-            out[asset]=dict(exchange_trading_status=market,owned_lots=owned,pending=lane["pending"],halted=lane["halted"],entries=entries,closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
+            posted=settlement.get(asset,{})
+            posted_net=posted.get("posted_net_e8")
+            posted_verified=owned==0 and lane["pending"] is False and lane["halted"] is False and type(posted_net) is int and posted.get("closed_receipt_pairs")==count and posted.get("gross_e8")==a.get("gross_e8") and posted.get("reported_commission_e8")==a.get("reported_commission_e8")
+            out[asset]=dict(posted_net_usd=posted_net/1e8 if posted_verified else None,posted_funding_usd=posted.get("funding_e8",0)/1e8 if posted_verified else None,exchange_trading_status=market,owned_lots=owned,pending=lane["pending"],halted=lane["halted"],entries=entries,closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
         return dict(available=True,state=s["state"],write_armed=s.get("write_armed") is True,orders_enabled=s["orders_enabled"],lanes=out,ws_ready=s.get("private_ws_notification_transport_ready") is True,hybrid_verified=s.get("hybrid_order_baseline_verified") is True,updated_ms=int(heartbeat/1e6),snapshot_updated_ms=int(s["updated_ns"]/1e6),diagnostic=s.get("diagnostic"))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return empty

@@ -61,5 +61,20 @@ class DemoEntryCounts(unittest.TestCase):
             path.write_text(json.dumps(status))
             self.assertFalse(demo_execution(root,now)["available"])
 
+    def test_posted_net_requires_current_receipt_signature(self):
+        now=1800000000
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"data").mkdir()
+            p=root/"data/demo-execution-status.json"
+            s=dict(mode="demo_execution",state="ready_no_intent",orders_enabled=True,updated_ns=now*10**9,
+                lanes=[dict(owned_lots=0,pending=False,halted=False)]*2,
+                accounting={"assets":[dict(asset="BTC",closed_receipt_pairs=1,entry_receipt_retained=False,gross_e8=-202000000,reported_commission_e8=24959392)]})
+            p.write_text(json.dumps(s))
+            (root/"data/demo-settlement.json").write_text(json.dumps(dict(mode="demo_wallet_posted_settlement",updated_ns=now*10**9,
+                assets={"BTC":dict(closed_receipt_pairs=1,gross_e8=-202000000,reported_commission_e8=24959392,funding_e8=-4751845,posted_net_e8=-231711237)})))
+            self.assertEqual(demo_execution(root,now)["lanes"]["BTC"]["posted_net_usd"],-2.31711237)
+            s["accounting"]["assets"][0]["closed_receipt_pairs"]=2;p.write_text(json.dumps(s))
+            self.assertIsNone(demo_execution(root,now)["lanes"]["BTC"]["posted_net_usd"])
+
 if __name__=="__main__":
     unittest.main()
