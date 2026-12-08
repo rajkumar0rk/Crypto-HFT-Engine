@@ -1,0 +1,83 @@
+name: Restore stopped collector with expanded storage budget
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/collector-storage-recovery.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore read-only collector; preserve all data
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          bash -n deploy/vps/live.sh
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -d "$HOME/.local/share/crypto-hft-engine/data/native-paper"'
+          scp "${opts[@]}" deploy/vps/live.sh "$VPS_USER@$VPS_HOST:.local/share/crypto-hft-engine/bin/live.sh.storage-new"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'SH'
+          set -euo pipefail
+          umask 077
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-collector.service
+          if systemctl --user is-active --quiet "$unit"; then
+            echo "Collector already running; refusing disruptive restart"; exit 1
+          fi
+          test "$(systemctl --user show "$unit" -p Result --value)" = success
+          python3 - "$root/public/status.json" <<'PY'
+          import json,sys
+          s=json.load(open(sys.argv[1]))
+          assert s["state"]=="storage-limit"
+          print("PRE_RECOVERY",json.dumps({"events":s["events"],"anchor_ns":s["anchor_ns"],"state":s["state"]}))
+          PY
+          test -f "$root/data/native-paper/active"
+          test "$(df -Pk "$root"|awk 'NR==2{print $4}')" -ge 12582912
+          test "$(du -sk "$root/data"|awk '{print $1}')" -lt 15728640
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 262144
+          systemctl --user is-active --quiet crypto-hft-engine-worker.service
+          ! systemctl --user is-active --quiet crypto-hft-engine-leadlag-paper.service
+          backup="$root/backup-storage-recovery-$(date +%s)"
+          mkdir "$backup"
+          cp -a "$root/bin/live.sh" "$root/public/status.json" "$backup/"
+          bash -n "$root/bin/live.sh.storage-new"
+          chmod 700 "$root/bin/live.sh.storage-new"
+          mv "$root/bin/live.sh.storage-new" "$root/bin/live.sh"
+          systemctl --user reset-failed "$unit"
+          systemctl --user start "$unit"
+          for i in $(seq 1 24); do
+            sleep 3
+            if python3 - "$root/public/status.json" "$backup/status.json" <<'PY'
+          import json,sys,time
+          s,b=[json.load(open(p)) for p in sys.argv[1:]]
+          assert s["state"]=="running" and s["session"]!=b["session"] and s["anchor_ns"]==b["anchor_ns"] and s["events"]>=b["events"]
+          assert 0<=time.time()*1000-s["updated_ms"]<10000
+          n=s["native_leadlag"]; p=n["paper_shadow"]
+          assert p["authoritative"] and not p["journal_failed"] and not n["orders_enabled"]
+          assert all(x["fresh"] for x in n["assets"])
+          print("COLLECTOR_RECOVERED",json.dumps({"events":s["events"],"fresh":s["all_venues_fresh"],"paper":[{k:a.get(k) for k in ("asset","entries","closed")} for a in p["assets"]]}))
+          PY
+            then
+              systemctl --user start crypto-hft-engine-leadlag-dashboard.service
+              echo "COLLECTOR_STORAGE_RECOVERY_VERIFIED; archives preserved; Demo execution untouched"
+              exit 0
+            fi
+          done
+          echo "Collector startup/freshness not yet verified; inspect service logs; no data removed"
+          exit 1
+          SH
