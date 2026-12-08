@@ -24,6 +24,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -m py_compile leadlag/dashboard_export.py
+          python3 -m unittest discover -s leadlag -p test_dashboard_export.py
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
@@ -34,4 +35,4 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT" && test -d "$HOME/.local/share/crypto-hft-engine/public"'
           scp "${opts[@]}" leadlag/dashboard_export.py "$VPS_USER@$VPS_HOST:.local/share/crypto-hft-engine/bin/leadlag-dashboard-export.py.new"
           scp "${opts[@]}" deploy/vps/index.html "$VPS_USER@$VPS_HOST:.local/share/crypto-hft-engine/public/index.html.new"
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'set -eu; root="$HOME/.local/share/crypto-hft-engine"; p="$root/public"; chmod 700 "$root/bin/leadlag-dashboard-export.py.new"; mv "$root/bin/leadlag-dashboard-export.py.new" "$root/bin/leadlag-dashboard-export.py"; mv "$p/index.html.new" "$p/index.html"; systemctl --user start crypto-hft-engine-leadlag-dashboard.service; curl -fsS --max-time 5 http://127.0.0.1:18765/ >/dev/null; curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c "import json,sys;s=json.load(sys.stdin);assert len(s[\"strategies\"])==2 and \"demo\" in s;print(\"Demo dashboard verified: \"+str(s[\"demo\"][\"state\"]))"; echo "Dashboard refreshed; no trading services restarted"'
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'set -eu; root="$HOME/.local/share/crypto-hft-engine"; p="$root/public"; chmod 700 "$root/bin/leadlag-dashboard-export.py.new"; mv "$root/bin/leadlag-dashboard-export.py.new" "$root/bin/leadlag-dashboard-export.py"; mv "$p/index.html.new" "$p/index.html"; systemctl --user start crypto-hft-engine-leadlag-dashboard.service; curl -fsS --max-time 5 http://127.0.0.1:18765/ >/dev/null; curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c "import json,sys;s=json.load(sys.stdin);assert len(s[\"strategies\"])==2 and \"demo\" in s;print(\"Demo dashboard verified: \"+str(s[\"demo\"][\"state\"]));print(json.dumps({\"available\":s[\"demo\"][\"available\"],\"state\":s[\"demo\"][\"state\"],\"orders_enabled\":s[\"demo\"][\"orders_enabled\"],\"lanes\":s[\"demo\"][\"lanes\"]}))"; echo "Dashboard refreshed; no trading services restarted"'

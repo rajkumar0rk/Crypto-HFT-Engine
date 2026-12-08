@@ -1,0 +1,33 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from dashboard_export import demo_execution
+
+class DemoEntryCounts(unittest.TestCase):
+    def test_receipt_based_entries(self):
+        now=1800000000
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            (root/"data").mkdir()
+            path=root/"data/demo-execution-status.json"
+            lane=dict(owned_lots=0,pending=False,halted=False)
+            status=dict(mode="demo_execution",state="ready_no_intent",orders_enabled=True,
+                        updated_ns=now*10**9,lanes=[lane,lane],
+                        accounting={"assets":[
+                            dict(asset="BTC",closed_receipt_pairs=3,entry_receipt_retained=True),
+                            dict(asset="ETH",closed_receipt_pairs=0,entry_receipt_retained=False)]})
+            path.write_text(json.dumps(status))
+            report=demo_execution(root,now)
+            self.assertEqual(report["lanes"]["BTC"]["entries"],4)
+            self.assertEqual(report["lanes"]["ETH"]["entries"],0)
+            status["accounting"]["assets"][0]["entry_receipt_retained"]=False
+            path.write_text(json.dumps(status))
+            self.assertEqual(demo_execution(root,now)["lanes"]["BTC"]["entries"],3)
+            del status["accounting"]["assets"][0]["entry_receipt_retained"]
+            path.write_text(json.dumps(status))
+            self.assertIsNone(demo_execution(root,now)["lanes"]["BTC"]["entries"])
+            self.assertFalse(demo_execution(root,now+21)["available"])
+
+if __name__=="__main__":
+    unittest.main()

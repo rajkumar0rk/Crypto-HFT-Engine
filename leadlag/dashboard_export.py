@@ -102,8 +102,12 @@ def demo_execution(root,now):
             if type(owned) is not int or abs(owned)>5 or type(lane["pending"]) is not bool or type(lane["halted"]) is not bool:return empty
             a=accounting.get(asset,{})
             count=a.get("closed_receipt_pairs")
+            retained=a.get("entry_receipt_retained")
+            # Each verified entry is either in a closed receipt pair or still retained.
+            # An unresolved partial exit retains its original entry; never count it twice.
+            entries=count+int(retained) if type(count) is int and count>=0 and type(retained) is bool else None
             net=a.get("net_e8") if a.get("gst_complete") is True and a.get("funding_complete") is True else None
-            out[asset]=dict(owned_lots=owned,pending=lane["pending"],halted=lane["halted"],closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
+            out[asset]=dict(owned_lots=owned,pending=lane["pending"],halted=lane["halted"],entries=entries,closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
         return dict(available=True,state=s["state"],write_armed=s.get("write_armed") is True,orders_enabled=s["orders_enabled"],lanes=out,ws_ready=s.get("private_ws_notification_transport_ready") is True,hybrid_verified=s.get("hybrid_order_baseline_verified") is True,updated_ms=int(s["updated_ns"]/1e6))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return empty
