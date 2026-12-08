@@ -47,4 +47,46 @@ jobs:
                   print(file,json.dumps(out))
               except Exception as exc:print(file,type(exc).__name__)
           PY
+          # Local authenticated GET-only inspection, using the already installed
+          # Demo environment. No secrets, order IDs, or raw API payloads printed.
+          systemd-run --user --quiet --wait --pipe --collect -p "EnvironmentFile=$HOME/.config/crypto-hft-engine/demo.env" /usr/bin/python3 - "$root" <<'PY'
+          import json,sys,pathlib,time,os,hmac,hashlib,urllib.request,urllib.error,re
+          root=pathlib.Path(sys.argv[1]);d=root/"data/demo-execution-journal"
+          def get(path,query=""):
+              ts=str(int(time.time()))
+              sig=hmac.new(os.environ["DELTA_DEMO_API_SECRET"].encode(),("GET"+ts+path+query).encode(),hashlib.sha256).hexdigest()
+              req=urllib.request.Request("https://cdn-ind.testnet.deltaex.org"+path+query,headers={"api-key":os.environ["DELTA_DEMO_API_KEY"],"timestamp":ts,"signature":sig,"User-Agent":"crypto-hft-diagnostic","Accept":"application/json"})
+              try:
+                  with urllib.request.urlopen(req,timeout=5) as r:
+                      v=json.loads(r.read(1048576));return r.status,v
+              except urllib.error.HTTPError as e:return e.code,{}
+              except Exception:return 0,{}
+          def run():
+              if os.environ.get("DELTA_BASE_URL")!="https://cdn-ind.testnet.deltaex.org":return
+              recs=sorted(d.glob("*.state.json"))
+              if not recs:return
+              state=json.loads(recs[-1].read_text());account=int(os.environ["EXPECTED_DELTA_ACCOUNT_ID"])
+              if state["account"]!=account:return
+              for asset,lane in zip(("BTC","ETH"),state["state"]["demo"]):
+                  i=lane.get("pending")
+                  if not i:continue
+                  oid=i["id"];pid=i["product_id"]
+                  if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}",oid) or type(pid) is not int:continue
+                  audit=d/(oid+".submission.jsonl")
+                  events=[]
+                  if audit.is_file():
+                      events=[json.loads(line).get("event") for line in audit.read_text().splitlines()]
+                  allowed={"prepared","expired_before_post","acknowledged_not_fill","unknown_reconcile_before_any_retry"}
+                  print("PENDING_AUDIT",asset,json.dumps({"submission_exists":audit.is_file(),"events":[x if x in allowed else "other" for x in events],"before":i["before"],"size":i["size"],"reduce_only":i["reduce_only"]}))
+                  code,v=get("/v2/orders/client_order_id/"+oid);o=v.get("result") or {}
+                  print("ORDER_LOOKUP",asset,json.dumps({"http":code,"success":v.get("success") is True,"state":o.get("state") if o.get("state") in ("open","pending","closed","cancelled") else "unknown","size":o.get("size"),"unfilled_size":o.get("unfilled_size"),"account_match":str(o.get("user_id"))==str(account),"product_match":str(o.get("product_id"))==str(pid),"client_match":o.get("client_order_id")==oid,"reduce_only_match":o.get("reduce_only")==i["reduce_only"]}))
+                  code,v=get("/v2/positions","?product_id="+str(pid));r=v.get("result") or {}
+                  print("POSITION_LOOKUP",asset,json.dumps({"http":code,"size":r.get("size")}))
+                  code,v=get("/v2/positions/margined","?product_ids="+str(pid));rows=v.get("result") or []
+                  print("MARGIN_LOOKUP",asset,json.dumps({"http":code,"count":len(rows),"rows":[{"size":r.get("size"),"margin_mode":r.get("margin_mode"),"auto_topup":r.get("auto_topup"),"account_match":str(r.get("user_id"))==str(account),"product_match":str(r.get("product_id"))==str(pid),"has_mark":r.get("mark_price") is not None,"has_liquidation":r.get("liquidation_price") is not None} for r in rows]}))
+                  code,v=get("/v2/orders","?product_ids="+str(pid)+"&state=open,pending&page_size=50");rows=v.get("result") or []
+                  print("ACTIVE_LOOKUP",asset,json.dumps({"http":code,"count":len(rows),"rows":[{"size":r.get("size"),"state":r.get("state"),"reduce_only":r.get("reduce_only"),"stop_order_type":r.get("stop_order_type"),"stop_trigger_method":r.get("stop_trigger_method"),"account_match":str(r.get("user_id"))==str(account),"product_match":str(r.get("product_id"))==str(pid)} for r in rows]}))
+          try:run()
+          except Exception as e:print("PENDING_PROBE_ERROR",type(e).__name__)
+          PY
           SH
