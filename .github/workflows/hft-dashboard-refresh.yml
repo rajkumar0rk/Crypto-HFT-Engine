@@ -2,7 +2,7 @@ name: HFT dashboard static refresh
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/hft-dashboard-refresh.yml', 'leadlag/dashboard_export.py', 'deploy/vps/index.html', 'leadlag/demo_settlement.py', 'leadlag/test_demo_settlement.py', 'deploy/vps/demo-settlement.sh']
+    paths: ['.github/workflows/hft-dashboard-refresh.yml', 'leadlag/dashboard_export.py', 'deploy/vps/index.html', 'leadlag/demo_settlement.py', 'leadlag/test_demo_settlement.py', 'deploy/vps/demo-settlement.sh', 'deploy/vps/demo-btc-reporting-reset.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,6 +37,7 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT" && test -d "$HOME/.local/share/crypto-hft-engine/public"'
           scp "${opts[@]}" leadlag/demo_settlement.py "$VPS_USER@$VPS_HOST:.local/share/crypto-hft-engine/bin/demo-settlement.py.new"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s" < deploy/vps/demo-settlement.sh
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'umask 077; python3 - "$HOME/.local/share/crypto-hft-engine"' < deploy/vps/demo-btc-reporting-reset.py
           scp "${opts[@]}" leadlag/dashboard_export.py "$VPS_USER@$VPS_HOST:.local/share/crypto-hft-engine/bin/leadlag-dashboard-export.py.new"
           scp "${opts[@]}" deploy/vps/index.html "$VPS_USER@$VPS_HOST:.local/share/crypto-hft-engine/public/index.html.new"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'set -eu; root="$HOME/.local/share/crypto-hft-engine"; p="$root/public"; chmod 700 "$root/bin/leadlag-dashboard-export.py.new"; mv "$root/bin/leadlag-dashboard-export.py.new" "$root/bin/leadlag-dashboard-export.py"; mv "$p/index.html.new" "$p/index.html"; systemctl --user start crypto-hft-engine-leadlag-dashboard.service; curl -fsS --max-time 5 http://127.0.0.1:18765/ >/dev/null; curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c "import json,sys;s=json.load(sys.stdin);assert len(s[\"strategies\"])==2 and \"demo\" in s;print(\"Demo dashboard verified: \"+str(s[\"demo\"][\"state\"]));print(json.dumps({\"available\":s[\"demo\"][\"available\"],\"state\":s[\"demo\"][\"state\"],\"orders_enabled\":s[\"demo\"][\"orders_enabled\"],\"lanes\":s[\"demo\"][\"lanes\"]}))"; echo "Dashboard refreshed; no trading services restarted"'

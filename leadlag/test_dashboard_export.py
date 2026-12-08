@@ -76,5 +76,28 @@ class DemoEntryCounts(unittest.TestCase):
             s["accounting"]["assets"][0]["closed_receipt_pairs"]=2;p.write_text(json.dumps(s))
             self.assertIsNone(demo_execution(root,now)["lanes"]["BTC"]["posted_net_usd"])
 
+    def test_btc_reporting_baseline_preserves_lifetime_and_future_trades(self):
+        now=1800000000
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"data").mkdir()
+            p=root/"data/demo-execution-status.json"
+            s=dict(mode="demo_execution",state="ready_no_intent",orders_enabled=True,updated_ns=now*10**9,
+                lanes=[dict(owned_lots=0,pending=False,halted=False)]*2,
+                accounting={"assets":[dict(asset="BTC",closed_receipt_pairs=1,entry_receipt_retained=False,gross_e8=-202000000,reported_commission_e8=24959392),
+                dict(asset="ETH",closed_receipt_pairs=0,entry_receipt_retained=False,gross_e8=0,reported_commission_e8=0)]})
+            a=dict(closed_receipt_pairs=1,gross_e8=-202000000,reported_commission_e8=24959392,funding_e8=-4751845,posted_net_e8=-231711237)
+            settle=root/"data/demo-settlement.json"
+            p.write_text(json.dumps(s))
+            settle.write_text(json.dumps(dict(mode="demo_wallet_posted_settlement",updated_ns=now*10**9,assets={"BTC":a})))
+            (root/"data/demo-reporting-baseline.json").write_text(json.dumps(dict(mode="demo_reporting_baseline_v1",assets={"BTC":dict(a,reset_ns=now*10**9)})))
+            v=demo_execution(root,now)["lanes"]
+            self.assertEqual((v["BTC"]["entries"],v["BTC"]["closed"],v["BTC"]["posted_net_usd"],v["BTC"]["lifetime_closed"]),(0,0,0,1))
+            self.assertEqual(v["ETH"]["entries"],0)
+            a.update(closed_receipt_pairs=2,gross_e8=-102000000,reported_commission_e8=34959392,posted_net_e8=-141711237)
+            s["accounting"]["assets"][0].update(closed_receipt_pairs=2,gross_e8=-102000000,reported_commission_e8=34959392)
+            p.write_text(json.dumps(s));settle.write_text(json.dumps(dict(mode="demo_wallet_posted_settlement",updated_ns=now*10**9,assets={"BTC":a})))
+            v=demo_execution(root,now)["lanes"]["BTC"]
+            self.assertEqual((v["entries"],v["closed"],v["posted_net_usd"],v["lifetime_closed"]),(1,1,0.9,2))
+
 if __name__=="__main__":
     unittest.main()

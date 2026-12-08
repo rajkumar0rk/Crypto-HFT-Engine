@@ -105,7 +105,18 @@ impl Reader{
         check_snapshot_age(begin,end)?;
         Ok((actual,protected,isolated&&ten,end))
     }
-    pub(crate) async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{
+    async fn risk_pair(&self,ids:[u64;2],mq:&str,oq:&str)->R<([Value;2],[Value;2])>{
+        let (m,o)=tokio::try_join!(
+            async{self.transport.request(Method::GET,"/v2/positions/margined",mq,"").await.map_err(|_|"margined_position_request_failed")},
+            async{self.transport.request(Method::GET,"/v2/orders",oq,"").await.map_err(|_|"active_orders_request_failed")})?;
+        Ok((demo_reconcile::split_risk(&m,ids,self.account).map_err(|_|"position_protection_evidence_invalid")?,
+            demo_reconcile::split_risk(&o,ids,self.account).map_err(|_|"position_protection_evidence_invalid")?))
+    }
+    async fn positions_pair(&self)->R<[i32;2]>{
+        let (b,e)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth))?;
+        Ok([b,e])
+    }
+    pub(crate) async fn snapshot_pair(&self,flat_hint:bool)->R<(i64,[(i32,bool,bool,u64);2])>{
         let begin=crate::journal::utc_ns()?;
         let ids=[self.products[0].id,self.products[1].id];
         let lp=[format!("/v2/products/{}/orders/leverage",ids[0]),format!("/v2/products/{}/orders/leverage",ids[1])];
@@ -121,16 +132,24 @@ impl Reader{
                     async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed".into())},
                     self.product_status(Asset::Btc),self.product_status(Asset::Eth),
                     async{
-                        let (b,e)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth)).map_err(|_|"position_initial_failed")?;
-                        let (m,o)=tokio::try_join!(
-                            async{self.transport.request(Method::GET,"/v2/positions/margined",&mq,"").await.map_err(|_|"margined_position_request_failed")},
-                            async{self.transport.request(Method::GET,"/v2/orders",&oq,"").await.map_err(|_|"active_orders_request_failed")})?;
-                        let m=demo_reconcile::split_risk(&m,ids,self.account).map_err(|_|"position_protection_evidence_invalid")?;
-                        let o=demo_reconcile::split_risk(&o,ids,self.account).map_err(|_|"position_protection_evidence_invalid")?;
-                        let p0=demo_reconcile::protection(&m[0],&o[0],self.products[0],self.account,b).map_err(|_|"position_protection_evidence_invalid")?;
-                        let p1=demo_reconcile::protection(&m[1],&o[1],self.products[1],self.account,e).map_err(|_|"position_protection_evidence_invalid")?;
-                        let (b2,e2)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth)).map_err(|_|"position_final_failed")?;
-                        if (b,e)!=(b2,e2){return Err("position_changed_during_snapshot".into())}
+                        // A flat, fully reconciled journal can verify positions
+                        // and the empty risk/order snapshot concurrently. Any
+                        // unexpected position is rejected, never treated as flat.
+                        // For exposure or pending intents retain the full bracket.
+                        let (actual,(m,o))=if flat_hint{
+                            let (actual,risk)=tokio::try_join!(
+                                async{self.positions_pair().await.map_err(|_|"position_initial_failed".into())},
+                                self.risk_pair(ids,&mq,&oq))?;
+                            if actual!=[0,0]{return Err("flat_snapshot_unexpected_exposure".into())}
+                            (actual,risk)
+                        }else{
+                            let actual=self.positions_pair().await.map_err(|_|"position_initial_failed")?;
+                            (actual,self.risk_pair(ids,&mq,&oq).await?)
+                        };
+                        let p0=demo_reconcile::protection(&m[0],&o[0],self.products[0],self.account,actual[0]).map_err(|_|"position_protection_evidence_invalid")?;
+                        let p1=demo_reconcile::protection(&m[1],&o[1],self.products[1],self.account,actual[1]).map_err(|_|"position_protection_evidence_invalid")?;
+                        let final_positions=self.positions_pair().await.map_err(|_|"position_final_failed")?;
+                        if actual!=final_positions{return Err("position_changed_during_snapshot".into())}
                         let mut active=[None;2];
                         for i in 0..2{
                             let rows=o[i]["result"].as_array().ok_or("position_protection_evidence_invalid")?;
@@ -139,7 +158,7 @@ impl Reader{
                                 active[i]=Some(row["id"].as_u64().or_else(||row["id"].as_str()?.parse().ok()).filter(|id|*id>0).ok_or("position_protection_evidence_invalid")?);
                             }
                         }
-                        Ok::<_,Box<dyn std::error::Error>>(([b,e],[p0,p1],active))
+                        Ok::<_,Box<dyn std::error::Error>>((actual,[p0,p1],active))
                     })
             }).await.map_err(|_|"account_snapshot_expired")??;
         let ten0=read_leverage(&l0,ids[0]).map_err(|_|"leverage_evidence_invalid")?==10.0;

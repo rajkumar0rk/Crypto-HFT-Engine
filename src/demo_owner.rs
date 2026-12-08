@@ -29,7 +29,7 @@ trait Backend{
     fn market_operational(&self,_a:Asset,_now:u64)->bool{true}
     async fn available(&self)->R<i64>;
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>;
-    async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{
+    async fn snapshot_pair(&self,_flat_hint:bool)->R<(i64,[(i32,bool,bool,u64);2])>{
         let (available,btc,eth)=tokio::try_join!(self.available(),self.snapshot(Asset::Btc),self.snapshot(Asset::Eth))?;
         Ok((available,[btc,eth]))
     }
@@ -46,7 +46,7 @@ impl Backend for Exchange{
     }
     async fn available(&self)->R<i64>{self.reader.available_micro().await}
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{self.reader.snapshot(a).await}
-    async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{self.reader.snapshot_pair().await}
+    async fn snapshot_pair(&self,flat_hint:bool)->R<(i64,[(i32,bool,bool,u64);2])>{self.reader.snapshot_pair(flat_hint).await}
     async fn pending(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence(a,i,start).await}
     async fn pending_ack(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence_ack(a,i,start,ack).await}
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>{state.submit_persisted(a,p,&mut self.writer).await}
@@ -107,7 +107,8 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
             }
         }
         // Independent reads overlap; no concurrent writes or intent admission.
-        let (available,snapshots)=backend.snapshot_pair().await?;
+        let flat_hint=state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
+        let (available,snapshots)=backend.snapshot_pair(flat_hint).await?;
         let now=clock()?;
         for a in ASSETS{
             let (owned,protected,isolated,at)=snapshots[idx(a)];

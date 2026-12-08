@@ -41,6 +41,7 @@ fn reason(e:&dyn std::error::Error)->&'static str{
         "position_final_failed"=>"position_final_failed",
         "position_changed_during_snapshot"=>"position_changed_during_snapshot",
         "account_snapshot_expired"=>"account_snapshot_expired",
+        "flat_snapshot_unexpected_exposure"=>"flat_snapshot_unexpected_exposure",
         "invalid reconciliation identity"=>"invalid_reconciliation_identity",
         "invalid bounded fill time window"=>"invalid_bounded_fill_time_window",
         "reconcile_profile_request_failed"=>"reconcile_profile_request_failed",
@@ -166,6 +167,7 @@ async fn run(root:&Path)->R<()>{
     };
     let mut private=crypto_hft_engine::demo_private::start(owner.state().account_identity(),owner.state().product_ids());
     let mut backoff=5;
+    let mut timeout_streak=0u32;
     let health_path=root.join("data/demo-private-health.json");
     let mut last_health=std::time::Instant::now()-Duration::from_secs(60);
     let mut last_health_key=None;
@@ -204,8 +206,14 @@ async fn run(root:&Path)->R<()>{
         status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"rest_order_baseline_verified":rest_orders.is_some(),"hybrid_order_baseline_verified":hybrid_verified,"ws_order_state_matched":ws_order_state_matched,"ws_continuous_healthy_ms":healthy_ms,"ws_one_hour_soak_passed":healthy_ms>=3_600_000,"ws_heartbeat_timeouts":ws.heartbeat_timeouts,"ws_disconnects":ws.disconnects,"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
         println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={} hybrid_verified={} ws_order_match={} ws_healthy_ms={} ws_disconnects={} btc_market={} eth_market={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask,hybrid_verified,ws_order_state_matched,healthy_ms,ws.disconnects,market_state[0].0,market_state[1].0);
         if halted{return Ok(())}
-        if diagnostic==Some("account_snapshot_expired"){backoff=1}
-        else if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}
+        let exposure=owner.state().runtime().demo.iter().any(|l|l.pending.is_some()||l.owned!=0);
+        if diagnostic==Some("account_snapshot_expired"){
+            timeout_streak=timeout_streak.saturating_add(1);
+            backoff=if exposure{1}else{1u64<<timeout_streak.saturating_sub(1).min(3)};
+        }else{
+            timeout_streak=0;
+            if state=="cycle_error"{backoff=if exposure{2}else{(backoff*2).min(60)}}else{backoff=5}
+        }
         // Avoid hammering private REST on every quote. Pending intents and
         // open positions get priority, while a flat lane waits for a candidate
         // or a bounded safety refresh. WebSocket messages only wake checks.
@@ -225,7 +233,7 @@ async fn run(root:&Path)->R<()>{
         let min_delay=if pending{500}else{250};
         tokio::time::sleep(Duration::from_millis(min_delay)).await;
         if pending||owned{tokio::time::sleep(Duration::from_millis(500)).await;continue}
-        let deadline=std::time::Instant::now()+Duration::from_secs(4);
+        let deadline=std::time::Instant::now()+Duration::from_secs(10);
         loop{
             if std::time::Instant::now()>=deadline{break}
             let candidate=markets(root).iter().flatten().any(|m|m.signal.evaluate().for_position(None)!=Action::Hold);

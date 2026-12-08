@@ -113,6 +113,12 @@ def demo_execution(root,now):
                 settlement=a["assets"]
         except (OSError, ValueError, TypeError, KeyError):
             pass
+        baseline={}
+        try:
+            b=json.loads((root/"data/demo-reporting-baseline.json").read_text())
+            if b["mode"]=="demo_reporting_baseline_v1":baseline=b["assets"]
+        except FileNotFoundError:
+            pass
         out={}
         for asset,lane in zip(("BTC","ETH"),lanes):
             owned=lane["owned_lots"]
@@ -132,6 +138,17 @@ def demo_execution(root,now):
             posted_net=posted.get("posted_net_e8")
             posted_verified=owned==0 and lane["pending"] is False and lane["halted"] is False and type(posted_net) is int and posted.get("closed_receipt_pairs")==count and posted.get("gross_e8")==a.get("gross_e8") and posted.get("reported_commission_e8")==a.get("reported_commission_e8")
             out[asset]=dict(posted_net_usd=posted_net/1e8 if posted_verified else None,posted_funding_usd=posted.get("funding_e8",0)/1e8 if posted_verified else None,exchange_trading_status=market,owned_lots=owned,pending=lane["pending"],halted=lane["halted"],entries=entries,closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
+            base=baseline.get(asset)
+            if base is not None:
+                lane_out=out[asset]
+                # A reporting boundary never mutates actual ownership or journal.
+                # Fail closed on an incompatible baseline, never silently clamp.
+                n=base["closed_receipt_pairs"]
+                if type(n) is not int or n<0 or type(count) is not int or count<n or entries is None or entries<n:return empty
+                lane_out.update(lifetime_entries=entries,lifetime_closed=count,entries=entries-n,closed=count-n,
+                                reporting_since_ns=base["reset_ns"],net_usd=None)
+                lane_out["posted_net_usd"]=(posted_net-base["posted_net_e8"])/1e8 if posted_verified else None
+                lane_out["posted_funding_usd"]=(posted["funding_e8"]-base["funding_e8"])/1e8 if posted_verified else None
         return dict(available=True,state=s["state"],write_armed=s.get("write_armed") is True,orders_enabled=s["orders_enabled"],lanes=out,ws_ready=s.get("private_ws_notification_transport_ready") is True,hybrid_verified=s.get("hybrid_order_baseline_verified") is True,updated_ms=int(heartbeat/1e6),snapshot_updated_ms=int(s["updated_ns"]/1e6),diagnostic=s.get("diagnostic"))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return empty
