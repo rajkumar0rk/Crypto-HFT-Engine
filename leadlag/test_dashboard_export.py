@@ -34,6 +34,12 @@ class DemoEntryCounts(unittest.TestCase):
             path.write_text(json.dumps(status))
             self.assertTrue(demo_execution(root,now+21)["available"])
             self.assertFalse(demo_execution(root,now+21)["orders_enabled"])
+            status["state"]="waiting_for_exchange"
+            status["updated_ns"]=(now+21)*10**9
+            status["lanes"][0]["exchange_trading_status"]="disrupted_cancel_only"
+            status["lanes"][0]["exchange_status_observed_ns"]=(now+21)*10**9
+            path.write_text(json.dumps(status))
+            self.assertEqual(demo_execution(root,now+21)["lanes"]["BTC"]["exchange_trading_status"],"disrupted_cancel_only")
 
 if __name__=="__main__":
     unittest.main()

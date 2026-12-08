@@ -2,7 +2,7 @@
 //! Only called by an explicitly activated, single-owner runtime after
 //! recovery, account checks and margin reservations. CI uses mock transport.
 use crate::{demo_order::Prepared,leadlag::Asset,leadlag_execution::{Direction,Intent,Lane,LOTS},
-    execution::{Testnet,TESTNET,verify_product,read_leverage}};
+    execution::{Testnet,TESTNET,verify_product,verify_live_product_identity,read_leverage}};
 use reqwest::Method;
 use serde_json::{json,Value};
 use std::{fs::{File,OpenOptions},io::{Read,Write},path::Path};
@@ -88,7 +88,9 @@ pub struct DemoWriter{transport:Testnet,account:u64,products:[u64;2]}
 impl DemoWriter{
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,self.products)}
     /// Local runtime only. This method does not submit orders.
-    pub async fn connect()->R<Self>{
+    pub async fn connect()->R<Self>{Self::connect_impl(false).await}
+    pub(crate) async fn connect_recovery()->R<Self>{Self::connect_impl(true).await}
+    async fn connect_impl(recovery:bool)->R<Self>{
         if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo-only endpoint required".into())}
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo write gate closed".into())}
         let id=|key:&str|->R<u64>{std::env::var(key).ok().and_then(|x|x.parse::<u64>().ok()).filter(|n|*n>0).ok_or_else(||"invalid expected account identity".into())};
@@ -99,7 +101,8 @@ impl DemoWriter{
         let mut products=[0;2];
         for (index,(s,contract)) in [("BTCUSD",1000),("ETHUSD",10000)].into_iter().enumerate(){
             let p=transport.request(Method::GET,&format!("/v2/products/{s}"),"","").await.map_err(|_|"startup_writer_product_request_failed")?;
-            let pid=verify_product(p.get("result").ok_or("missing product")?,s,contract)?;
+            let v=p.get("result").ok_or("missing product")?;
+            let pid=if recovery{verify_live_product_identity(v,s,contract)?}else{verify_product(v,s,contract)?};
             let l=transport.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await.map_err(|_|"startup_writer_leverage_request_failed")?;
             if read_leverage(&l,pid)?!=10.0{return Err("10x Demo leverage not verified".into())}
             products[index]=pid;

@@ -43,10 +43,45 @@ fn verify_no_orders(v:&Value)->R<()>{
     if v.get("meta").and_then(|m|m.get("after")).is_some_and(|a|!a.is_null()&&a.as_str()!=Some("")){return Err("order pagination not verified".into());}
     Ok(())
 }
-pub(crate) fn verify_product(v:&Value,symbol:&str,contract:i64)->R<u64>{
-    if v.get("symbol").and_then(Value::as_str)!=Some(symbol)||v.get("trading_status").and_then(Value::as_str)!=Some("operational")
-       ||v.get("contract_value").and_then(number)!=Some(contract as f64/1_000_000.0){return Err("Demo product contract mismatch".into());}
+pub(crate) fn verify_product_identity(v:&Value,symbol:&str,contract:i64)->R<u64>{
+    if v.get("symbol").and_then(Value::as_str)!=Some(symbol)||
+       v.get("contract_value").and_then(number)!=Some(contract as f64/1_000_000.0){return Err("Demo product contract mismatch".into());}
     v.get("id").and_then(Value::as_u64).filter(|x|*x>0).ok_or_else(||"invalid product id".into())
+}
+pub(crate) fn demo_trading_status(v:&Value)->&'static str{
+    if v.get("state").and_then(Value::as_str)!=Some("live"){return "not_live"}
+    match v.get("trading_status").and_then(Value::as_str){
+        Some("operational")=>"operational",
+        Some("disrupted_cancel_only")=>"disrupted_cancel_only",
+        Some("disrupted_post_only")=>"disrupted_post_only",
+        _=>"unknown",
+    }
+}
+pub(crate) fn verify_live_product_identity(v:&Value,symbol:&str,contract:i64)->R<u64>{
+    let id=verify_product_identity(v,symbol,contract)?;
+    if !matches!(demo_trading_status(v),"operational"|"disrupted_cancel_only"|"disrupted_post_only"){return Err("Demo product status not verified".into())}
+    Ok(id)
+}
+pub(crate) fn verify_product(v:&Value,symbol:&str,contract:i64)->R<u64>{
+    let id=verify_product_identity(v,symbol,contract)?;
+    if v.get("trading_status").and_then(Value::as_str)!=Some("operational"){return Err("Demo product not operational".into())}
+    Ok(id)
+}
+#[cfg(test)]
+#[test]
+fn temporary_halt_is_not_a_contract_mismatch(){
+    let mut p=serde_json::json!({"id":12,"symbol":"BTCUSD","state":"live","trading_status":"disrupted_cancel_only","contract_value":"0.001"});
+    assert_eq!(verify_live_product_identity(&p,"BTCUSD",1000).unwrap(),12);
+    assert!(verify_product(&p,"BTCUSD",1000).is_err());
+    assert_eq!(demo_trading_status(&p),"disrupted_cancel_only");
+    p["trading_status"]=serde_json::json!("disrupted_post_only");
+    assert!(verify_live_product_identity(&p,"BTCUSD",1000).is_ok());
+    assert!(verify_product(&p,"BTCUSD",1000).is_err());
+    p["trading_status"]=serde_json::json!("operational");
+    assert!(verify_product(&p,"BTCUSD",1000).is_ok());
+    assert!(verify_live_product_identity(&p,"BTCUSD",10000).is_err());
+    p["state"]=serde_json::json!("expired");
+    assert!(verify_live_product_identity(&p,"BTCUSD",1000).is_err());
 }
 pub(crate) fn read_leverage(v:&Value,pid:u64)->R<f64>{
     let p=v.get("result").ok_or("missing leverage result")?;

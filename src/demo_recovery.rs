@@ -1,7 +1,7 @@
 //! M9 local read-only owner for Demo recovery. No POST, no cancel, no
 //! credentials in files or reports. Only an explicit operator invocation
 //! may query the authenticated Demo account. No production account endpoint.
-use crate::{execution::{Testnet,TESTNET,verify_product,read_leverage},
+use crate::{execution::{Testnet,TESTNET,verify_live_product_identity,demo_trading_status,read_leverage},
     demo_order::Product,demo_reconcile,leadlag::Asset,leadlag_store::DurableRuntime,
     leadlag_execution::Outcome};
 use reqwest::Method;
@@ -18,7 +18,7 @@ fn fixed(v:&Value,d:u32)->Option<i64>{
 }
 fn product(v:&Value,a:Asset)->R<Product>{
     let (symbol,contract)=if a==Asset::Btc{("BTCUSD",1000)}else{("ETHUSD",10000)};
-    let id=verify_product(v,symbol,contract)?;
+    let id=verify_live_product_identity(v,symbol,contract)?;
     if v.get("contract_type").and_then(Value::as_str)!=Some("perpetual_futures")||v.get("is_quanto").and_then(Value::as_bool)!=Some(false){return Err("unsupported Demo contract".into())}
     let tick_micro=v.get("tick_size").and_then(|x|fixed(x,6)).filter(|v|*v>0).ok_or("missing Demo tick")?;
     let maintenance_ppm=v.get("maintenance_margin").and_then(|x|fixed(x,4)).and_then(|x|u32::try_from(x).ok()).filter(|x|*x>0&&*x<100000).ok_or("invalid maintenance margin")?;
@@ -26,10 +26,21 @@ fn product(v:&Value,a:Asset)->R<Product>{
     let fee_gst_ppm=u32::try_from((fee*118+99)/100)?;
     Ok(Product{asset:a,id,tick_micro,maintenance_ppm,fee_gst_ppm})
 }
-pub struct Reader{transport:Testnet,account:u64,products:[Product;2],active_orders:std::cell::Cell<[Option<u64>;2]>}
+pub struct Reader{transport:Testnet,account:u64,products:[Product;2],active_orders:std::cell::Cell<[Option<u64>;2]>,market_state:std::cell::Cell<[(&'static str,u64);2]>}
 impl Reader{
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,[self.products[0].id,self.products[1].id])}
     pub(crate) fn active_order_ids(&self)->[Option<u64>;2]{self.active_orders.get()}
+    pub(crate) fn market_state(&self)->[(&'static str,u64);2]{self.market_state.get()}
+    async fn product_status(&self,a:Asset)->R<(&'static str,u64)>{
+        let begin=crate::journal::utc_ns()?;
+        let symbol=if a==Asset::Btc{"BTCUSD"}else{"ETHUSD"};
+        let reply=self.transport.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await.map_err(|_|"product_status_request_failed")?;
+        let v=result(&reply)?;
+        let p=product(v,a)?;
+        let old=self.products[index(a)];
+        if p.id!=old.id||p.tick_micro!=old.tick_micro||p.maintenance_ppm!=old.maintenance_ppm||p.fee_gst_ppm!=old.fee_gst_ppm{return Err("Demo product terms changed".into())}
+        Ok((demo_trading_status(v),begin))
+    }
     pub(crate) fn product_for(&self,a:Asset)->Product{self.products[index(a)]}
     pub(crate) async fn available_micro(&self)->R<i64>{
         let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|"wallet_request_failed")?;
@@ -55,7 +66,7 @@ impl Reader{
         let e=t.request(Method::GET,"/v2/products/ETHUSD","","").await.map_err(|_|"startup_reader_eth_product_request_failed")?;
         let products=[product(result(&b)?,Asset::Btc)?,product(result(&e)?,Asset::Eth)?];
         if products[0].id==products[1].id{return Err("product collision".into())}
-        Ok(Self{transport:t,account,products,active_orders:std::cell::Cell::new([None;2])})
+        Ok(Self{transport:t,account,products,active_orders:std::cell::Cell::new([None;2]),market_state:std::cell::Cell::new([("unknown",0);2])})
     }
     async fn position(&self,a:Asset)->R<i32>{
         let p=self.products[index(a)];
@@ -100,13 +111,15 @@ impl Reader{
         let lp=[format!("/v2/products/{}/orders/leverage",ids[0]),format!("/v2/products/{}/orders/leverage",ids[1])];
         let mq=format!("?product_ids={},{}",ids[0],ids[1]);
         let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
-        let (available,isolated,l0,l1,(actual,protected,active_orders))=tokio::time::timeout(
+        self.market_state.set([("unknown",0);2]);
+        let (available,isolated,l0,l1,m0,m1,(actual,protected,active_orders))=tokio::time::timeout(
             std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),async{
                 tokio::try_join!(
                     self.available_micro(),
                     async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
                     async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed".into())},
                     async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed".into())},
+                    self.product_status(Asset::Btc),self.product_status(Asset::Eth),
                     async{
                         let (b,e)=tokio::try_join!(self.position(Asset::Btc),self.position(Asset::Eth)).map_err(|_|"position_initial_failed")?;
                         let (m,o)=tokio::try_join!(
@@ -134,6 +147,7 @@ impl Reader{
         let end=crate::journal::utc_ns()?;
         check_snapshot_age(begin,end)?;
         self.active_orders.set(active_orders);
+        self.market_state.set([m0,m1]);
         Ok((available,[(actual[0],protected[0],isolated&&ten0,begin),(actual[1],protected[1],isolated&&ten1,begin)]))
     }
     /// Explicit local recovery of an existing journal. No new intents,

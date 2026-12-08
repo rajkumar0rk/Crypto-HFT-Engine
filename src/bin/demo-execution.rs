@@ -102,6 +102,10 @@ fn reason(e:&dyn std::error::Error)->&'static str{
         "account profile is not isolated"=>"account_profile_is_not_isolated",
         "isolated margin not verified by Demo profile"=>"isolated_margin_not_verified_by_demo_profile",
         "Demo product contract mismatch"=>"demo_product_contract_mismatch",
+        "Demo product status not verified"=>"demo_product_status_not_verified",
+        "Demo product not operational"=>"demo_product_not_operational",
+        "Demo product terms changed"=>"demo_product_terms_changed",
+        "product_status_request_failed"=>"product_status_request_failed",
         "invalid product id"=>"invalid_product_id",
         "unsupported Demo contract"=>"unsupported_demo_contract",
         "missing Demo tick"=>"missing_demo_tick",
@@ -176,6 +180,7 @@ async fn run(root:&Path)->R<()>{
             Ok(Cycle::Halted)=>("halted",false,true),
             Ok(Cycle::WaitingForRecovery)=>("waiting_for_recovery",false,false),
             Ok(Cycle::WaitingForMarket)=>("waiting_for_market",false,false),
+            Ok(Cycle::WaitingForExchange)=>("waiting_for_exchange",false,false),
             Ok(Cycle::UnknownRetained)=>("unknown_reconcile",false,false),
             Ok(Cycle::SubmittedNotFill)=>("submitted_not_fill",false,false),
             Ok(Cycle::Reconciled)=>("reconciled",false,false),
@@ -184,7 +189,7 @@ async fn run(root:&Path)->R<()>{
         };
         let ws=*private.borrow_and_update();
         let now_ms=status::unix_ms();
-        let rest_orders=if matches!(state,"ready_no_intent"|"waiting_for_market")&&cycle_ms<2000{owner.verified_active_orders()}else{None};
+        let rest_orders=if matches!(state,"ready_no_intent"|"waiting_for_market"|"waiting_for_exchange")&&cycle_ms<2000{owner.verified_active_orders()}else{None};
         let hybrid_verified=rest_orders.is_some()&&ws_before.same_account_epoch(&ws,now_ms);
         let ws_order_state_matched=hybrid_verified&&rest_orders.is_some_and(|ids|ws.order_match(ids));
         let healthy_ms=ws.healthy_ms(now_ms);
@@ -194,9 +199,10 @@ async fn run(root:&Path)->R<()>{
             status::durable_write(&health_path,report.to_string().as_bytes())?;
             last_health=std::time::Instant::now();last_health_key=Some(health_key);
         }
-        let lanes=owner.state().runtime().demo.iter().map(|l|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted})).collect::<Vec<_>>();
+        let market_state=owner.market_state();
+        let lanes=owner.state().runtime().demo.iter().enumerate().map(|(i,l)|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted,"exchange_trading_status":market_state[i].0,"exchange_status_observed_ns":market_state[i].1})).collect::<Vec<_>>();
         status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"cycle_ms":cycle_ms,"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"rest_order_baseline_verified":rest_orders.is_some(),"hybrid_order_baseline_verified":hybrid_verified,"ws_order_state_matched":ws_order_state_matched,"ws_continuous_healthy_ms":healthy_ms,"ws_one_hour_soak_passed":healthy_ms>=3_600_000,"ws_heartbeat_timeouts":ws.heartbeat_timeouts,"ws_disconnects":ws.disconnects,"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
-        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={} hybrid_verified={} ws_order_match={} ws_healthy_ms={} ws_disconnects={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask,hybrid_verified,ws_order_state_matched,healthy_ms,ws.disconnects);
+        println!("DEMO_EXECUTION state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={} hybrid_verified={} ws_order_match={} ws_healthy_ms={} ws_disconnects={} btc_market={} eth_market={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask,hybrid_verified,ws_order_state_matched,healthy_ms,ws.disconnects,market_state[0].0,market_state[1].0);
         if halted{return Ok(())}
         if diagnostic==Some("account_snapshot_expired"){backoff=1}
         else if state=="cycle_error"{backoff=(backoff*2).min(60)}else{backoff=5}

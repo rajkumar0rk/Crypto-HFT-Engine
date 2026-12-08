@@ -21,11 +21,12 @@ fn usable(m:Market,a:Asset,now:u64)->bool{
     m.demo.mark_micro>0&&m.demo.mark_at<=now&&now-m.demo.mark_at<=MAX_AGE_NS
 }
 #[derive(Debug,PartialEq,Eq)]
-pub enum Cycle{WaitingForRecovery,WaitingForMarket,Halted,NoIntent,Reconciled,SubmittedNotFill,UnknownRetained}
+pub enum Cycle{WaitingForRecovery,WaitingForMarket,WaitingForExchange,Halted,NoIntent,Reconciled,SubmittedNotFill,UnknownRetained}
 // Real and simulated transports run the exact same owner state machine.
 // Mock implementations are confined to unit tests, never a runtime option.
 trait Backend{
     fn product(&self,a:Asset)->crate::demo_order::Product;
+    fn market_operational(&self,_a:Asset,_now:u64)->bool{true}
     async fn available(&self)->R<i64>;
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>;
     async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{
@@ -39,6 +40,10 @@ trait Backend{
 struct Exchange{reader:Reader,writer:DemoWriter}
 impl Backend for Exchange{
     fn product(&self,a:Asset)->crate::demo_order::Product{self.reader.product_for(a)}
+    fn market_operational(&self,a:Asset,now:u64)->bool{
+        let (status,at)=self.reader.market_state()[idx(a)];
+        status=="operational"&&at>0&&at<=now&&now-at<=MAX_AGE_NS
+    }
     async fn available(&self)->R<i64>{self.reader.available_micro().await}
     async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{self.reader.snapshot(a).await}
     async fn snapshot_pair(&self)->R<(i64,[(i32,bool,bool,u64);2])>{self.reader.snapshot_pair().await}
@@ -52,7 +57,7 @@ impl Owner{
     // be used. No deployment workflow calls this method.
     pub async fn connect(dir:&Path)->R<Self>{
         let reader=Reader::connect().await?;
-        let writer=DemoWriter::connect().await?;
+        let writer=DemoWriter::connect_recovery().await?;
         let (account,products)=reader.identity();
         if writer.identity()!=(account,products){return Err("Demo reader/writer identity mismatch".into())}
         let state=DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
@@ -65,6 +70,7 @@ impl Owner{
         Ok(Self{state,backend:Exchange{reader,writer}})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
+    pub fn market_state(&self)->[(&'static str,u64);2]{self.backend.reader.market_state()}
     // Only expose an active-order baseline when both lanes have just passed
     // recovery checks and neither has submitted an unresolved intent.
     pub fn verified_active_orders(&self)->Option<[Option<u64>;2]>{
@@ -117,8 +123,11 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         let markets=markets();
         let now=clock()?;
         let mut fresh=false;
+        let mut tradable=false;
         for a in ASSETS{
             let i=idx(a);if state.runtime().demo[i].pending.is_some(){continue}
+            if !backend.market_operational(a,now){state.shared_signal(a,None,None,now)?;continue}
+            tradable=true;
             let Some(m)=markets[i].filter(|m|usable(*m,a,now))else{
                 state.shared_signal(a,None,None,now)?;continue
             };
@@ -138,7 +147,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
             }
         }
         if let Some(e)=pending_error{return Err(e)}
-        Ok(if unresolved{Cycle::UnknownRetained}else if fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
+        Ok(if unresolved{Cycle::UnknownRetained}else if !tradable{Cycle::WaitingForExchange}else if fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -149,8 +158,9 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         let delta=q(p,p+100_000,t);let b=q(p+150_000_000,p+151_000_000,t);
         Market{signal:Signal::new(a,b,delta,t).unwrap(),demo:DemoQuote{quote:delta,mark_micro:p,mark_at:t}}
     }
-    struct Mock{now:u64,owned:[i32;2],calls:u32,terminal:Option<crate::demo_reconcile::Evidence>,unknown:bool}
+    struct Mock{now:u64,owned:[i32;2],calls:u32,terminal:Option<crate::demo_reconcile::Evidence>,unknown:bool,operational:bool}
     impl Backend for Mock{
+        fn market_operational(&self,_:Asset,_:u64)->bool{self.operational}
         fn product(&self,a:Asset)->Product{Product{asset:a,id:if a==Asset::Btc{12}else{13},tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590}}
         async fn available(&self)->R<i64>{Ok(100_000_000)}
         async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{let owned=self.owned[idx(a)];Ok((owned,owned!=0,true,self.now))}
@@ -173,7 +183,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
     #[tokio::test]async fn actual_owner_state_machine_mock_lost_ack_restart_and_exit(){
         let d=std::env::temp_dir().join(format!("m9-cycle-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));std::fs::create_dir(&d).unwrap();
         #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();}
-        let t=10_000_000_000;let a=Asset::Btc;let mut b=Mock{now:t,owned:[0;2],calls:0,terminal:None,unknown:true};
+        let t=10_000_000_000;let a=Asset::Btc;let mut b=Mock{now:t,owned:[0;2],calls:0,terminal:None,unknown:true,operational:true};
         let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         assert_eq!(run_cycle(&mut s,&mut b,|| [Some(market(a,t)),None],"entry",||Ok(t)).await.unwrap(),Cycle::UnknownRetained);
         assert_eq!(b.calls,1);assert!(s.runtime().demo[0].pending.is_some());assert_eq!(s.runtime().demo[0].owned,0);
@@ -193,7 +203,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         let d=std::env::temp_dir().join(format!("m9-isolation-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
         std::fs::create_dir(&d).unwrap();
         #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();}
-        let t=10_000_000_000;let mut b=Mock{now:t,owned:[0;2],calls:0,terminal:None,unknown:true};
+        let t=10_000_000_000;let mut b=Mock{now:t,owned:[0;2],calls:0,terminal:None,unknown:true,operational:true};
         let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         run_cycle(&mut s,&mut b,||[Some(market(Asset::Btc,t)),None],"entry-btc",||Ok(t)).await.unwrap();
         b.terminal=None;
@@ -204,6 +214,23 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         assert_eq!(run_cycle(&mut s,&mut b,||[None,Some(market(Asset::Eth,t))],"entry-eth",||Ok(t)).await.unwrap(),Cycle::UnknownRetained);
         assert_eq!(b.calls,2);assert!(s.runtime().demo[0].pending.is_some());assert!(s.runtime().demo[1].pending.is_some());
         assert!(s.runtime().wallet.reserved()>0);
+        drop(s);std::fs::remove_dir_all(d).unwrap();
+    }
+    #[tokio::test]async fn temporary_exchange_halt_keeps_reconciliation_but_blocks_new_orders(){
+        let d=std::env::temp_dir().join(format!("m9-halt-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        std::fs::create_dir(&d).unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let t=10_000_000_000;let mut b=Mock{now:t,owned:[0;2],calls:0,terminal:None,unknown:false,operational:true};
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert_eq!(run_cycle(&mut s,&mut b,||[Some(market(Asset::Btc,t)),None],"entry",||Ok(t)).await.unwrap(),Cycle::SubmittedNotFill);
+        b.operational=false;
+        assert_eq!(run_cycle(&mut s,&mut b,||[None,None],"reconcile",||Ok(t)).await.unwrap(),Cycle::Reconciled);
+        assert_eq!(s.runtime().demo[0].owned,5);
+        assert_eq!(run_cycle(&mut s,&mut b,||[None,Some(market(Asset::Eth,t))],"halted",||Ok(t)).await.unwrap(),Cycle::WaitingForExchange);
+        assert_eq!(b.calls,1);
+        b.operational=true;
+        assert_eq!(run_cycle(&mut s,&mut b,||[None,Some(market(Asset::Eth,t))],"resumed",||Ok(t)).await.unwrap(),Cycle::SubmittedNotFill);
+        assert_eq!(b.calls,2);
         drop(s);std::fs::remove_dir_all(d).unwrap();
     }
     #[test]fn stale_demo_quote_blocks_even_fresh_production_signal(){

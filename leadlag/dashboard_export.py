@@ -91,7 +91,7 @@ def demo_execution(root,now):
         age=now-heartbeat/1e9
         if s["mode"]!="demo_execution" or not 0<=age<=20:
             return dict(empty,state="stale")
-        states={"connecting","ready_no_intent","waiting_for_market","waiting_for_recovery","unknown_reconcile","submitted_not_fill","reconciled","cycle_error","halted"}
+        states={"connecting","ready_no_intent","waiting_for_market","waiting_for_exchange","waiting_for_recovery","unknown_reconcile","submitted_not_fill","reconciled","cycle_error","halted"}
         if s["state"] not in states or not isinstance(s["orders_enabled"],bool):
             return empty
         lanes=s["lanes"]
@@ -108,7 +108,11 @@ def demo_execution(root,now):
             # An unresolved partial exit retains its original entry; never count it twice.
             entries=count+int(retained) if type(count) is int and count>=0 and type(retained) is bool else None
             net=a.get("net_e8") if a.get("gst_complete") is True and a.get("funding_complete") is True else None
-            out[asset]=dict(owned_lots=owned,pending=lane["pending"],halted=lane["halted"],entries=entries,closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
+            market=lane.get("exchange_trading_status","unknown")
+            if market not in ("operational","disrupted_cancel_only","disrupted_post_only","not_live","unknown"):market="unknown"
+            at=lane.get("exchange_status_observed_ns",0)
+            if type(at) is not int or not 0<=now-at/1e9<=20:market="unknown"
+            out[asset]=dict(exchange_trading_status=market,owned_lots=owned,pending=lane["pending"],halted=lane["halted"],entries=entries,closed=count if type(count) is int and count>=0 else None,net_usd=net/1e8 if type(net) is int else None)
         return dict(available=True,state=s["state"],write_armed=s.get("write_armed") is True,orders_enabled=s["orders_enabled"],lanes=out,ws_ready=s.get("private_ws_notification_transport_ready") is True,hybrid_verified=s.get("hybrid_order_baseline_verified") is True,updated_ms=int(heartbeat/1e6),snapshot_updated_ms=int(s["updated_ns"]/1e6),diagnostic=s.get("diagnostic"))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return empty
