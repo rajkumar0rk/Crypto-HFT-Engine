@@ -32,7 +32,7 @@ jobs:
           root="$HOME/.local/share/crypto-hft-engine"
           unit=crypto-hft-engine-demo-execution.service
           systemctl --user show "$unit" -p ActiveState -p SubState -p Result -p MainPID -p ExecMainCode -p ExecMainStatus -p NRestarts -p MemoryCurrent -p MemoryMax
-          journalctl --user -u "$unit" -n 80 --no-pager -o cat | grep -E '^DEMO_EXECUTION( state=|_FAILED)' | tail -20 || true
+          journalctl --user -u "$unit" -n 80 --no-pager -o cat | grep -E '^DEMO_EXECUTION( state=|_FAILED|_STARTUP)' | tail -20 || true
           python3 - "$root" <<'PY'
           import json,sys,pathlib,time
           root=pathlib.Path(sys.argv[1])
@@ -70,6 +70,18 @@ jobs:
               if not recs:return
               state=json.loads(recs[-1].read_text());account=int(os.environ["EXPECTED_DELTA_ACCOUNT_ID"])
               if state["account"]!=account:return
+              # Verify startup endpoints without changing the account or opening the journal for writing.
+              for path in ("/v2/profile","/v2/users/trading_preferences","/v2/products/BTCUSD","/v2/products/ETHUSD"):
+                  code,v=get(path);result=v.get("result") or {}
+                  report={"http":code,"success":v.get("success") is True}
+                  if path=="/v2/profile":report["account_match"]=str(result.get("id",result.get("user_id")))==str(account)
+                  if path.endswith("trading_preferences"):report["margin_mode"]=result.get("margin_mode")
+                  if "/products/" in path:
+                      pid=result.get("id");report["product_match"]=pid in state["products"];report["operational"]=result.get("trading_status")=="operational"
+                      if type(pid) is int and pid>0:
+                          lc,lv=get(f"/v2/products/{pid}/orders/leverage");lr=lv.get("result") or {};report["leverage_http"]=lc;report["leverage"]=lr.get("leverage")
+                  print("STARTUP_GET",path,json.dumps(report))
+              print("JOURNAL_SUMMARY",json.dumps({"records":len(recs),"sequence_contiguous":all(p.name==f"{j:020}.state.json" for j,p in enumerate(recs)),"last_kind":state.get("event",{}).get("kind"),"lanes":[{"owned":l["owned"],"pending":l["pending"] is not None,"halted":l["halted"]} for l in state["state"]["demo"]]}))
               from decimal import Decimal, InvalidOperation
               code,v=get("/v2/wallet/balances");rows=v.get("result") or []
               usd=[r for r in rows if r.get("asset_symbol")=="USD"]

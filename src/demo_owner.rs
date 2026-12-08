@@ -55,7 +55,13 @@ impl Owner{
         let writer=DemoWriter::connect().await?;
         let (account,products)=reader.identity();
         if writer.identity()!=(account,products){return Err("Demo reader/writer identity mismatch".into())}
-        let state=DurableRuntime::open(dir,account,products)?;
+        let state=DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
+            match e.kind(){
+                std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),
+                std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),
+                _=>e.into(),
+            }
+        })?;
         Ok(Self{state,backend:Exchange{reader,writer}})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}

@@ -86,6 +86,55 @@ fn reason(e:&dyn std::error::Error)->&'static str{
         "invalid real-time position"=>"invalid_real_time_position",
         "missing pending intent record"=>"missing_pending_intent_record",
         "missing admission time"=>"missing_admission_time",
+        "startup_reader_profile_request_failed"=>"startup_reader_profile_request_failed",
+        "startup_reader_btc_product_request_failed"=>"startup_reader_btc_product_request_failed",
+        "startup_reader_eth_product_request_failed"=>"startup_reader_eth_product_request_failed",
+        "startup_writer_profile_request_failed"=>"startup_writer_profile_request_failed",
+        "startup_writer_product_request_failed"=>"startup_writer_product_request_failed",
+        "startup_writer_leverage_request_failed"=>"startup_writer_leverage_request_failed",
+        "startup_journal_locked"=>"startup_journal_locked",
+        "startup_journal_permission_denied"=>"startup_journal_permission_denied",
+        "Demo-only arm required"=>"demo_only_arm_required",
+        "explicit Demo endpoint required"=>"explicit_demo_endpoint_required",
+        "invalid expected account identity"=>"invalid_expected_account_identity",
+        "account isolation mismatch"=>"account_isolation_mismatch",
+        "account identity collision"=>"account_identity_collision",
+        "account profile is not isolated"=>"account_profile_is_not_isolated",
+        "isolated margin not verified by Demo profile"=>"isolated_margin_not_verified_by_demo_profile",
+        "Demo product contract mismatch"=>"demo_product_contract_mismatch",
+        "invalid product id"=>"invalid_product_id",
+        "unsupported Demo contract"=>"unsupported_demo_contract",
+        "missing Demo tick"=>"missing_demo_tick",
+        "invalid maintenance margin"=>"invalid_maintenance_margin",
+        "invalid commission rate"=>"invalid_commission_rate",
+        "10x Demo leverage not verified"=>"10x_demo_leverage_not_verified",
+        "leverage product identity mismatch"=>"leverage_product_identity_mismatch",
+        "invalid leverage response"=>"invalid_leverage_response",
+        "Demo reader/writer identity mismatch"=>"demo_reader_writer_identity_mismatch",
+        "invalid state identity"=>"invalid_state_identity",
+        "private state directory must exist"=>"private_state_directory_must_exist",
+        "state directory must be private"=>"state_directory_must_be_private",
+        "journal sequence gap"=>"journal_sequence_gap",
+        "journal identity/version mismatch"=>"journal_identity_version_mismatch",
+        "pending journal missing or inconsistent"=>"pending_journal_missing_or_inconsistent",
+        "orphan intent/submission; manual read-only reconciliation required"=>"orphan_intent_submission_manual_read_only_reconciliation_required",
+        "state invariant failed"=>"state_invariant_failed",
+        "pending intent invariant failed"=>"pending_intent_invariant_failed",
+        "unknown accounting asset"=>"unknown_accounting_asset",
+        "accounting replay mismatch"=>"accounting_replay_mismatch",
+        "duplicate or unmatched accounting evidence"=>"duplicate_or_unmatched_accounting_evidence",
+        "unexpected journal file; do not reset state"=>"unexpected_journal_file_do_not_reset_state",
+        "record size limit"=>"record_size_limit",
+        "invalid journal filename"=>"invalid_journal_filename",
+        "invalid sequence"=>"invalid_sequence",
+        "noncanonical sequence"=>"noncanonical_sequence",
+        "invalid intent filename"=>"invalid_intent_filename",
+        "invalid submission filename"=>"invalid_submission_filename",
+        "non-file in private journal"=>"non_file_in_private_journal",
+        "execution status read failed"=>"execution_status_read_failed",
+        "missing accounting order side"=>"missing_accounting_order_side",
+        "invalid paper position"=>"invalid_paper_position",
+        "journal write failed; stop and recover"=>"journal_write_failed_stop_and_recover",
         _=>"other_reconciliation_or_journal_error",
     }
 }
@@ -93,7 +142,24 @@ async fn run(root:&Path)->R<()>{
     if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET)||std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo-only arm required".into())}
     let out=root.join("data/demo-execution-status.json");
     status::atomic_write(&out,&json!({"mode":"demo_execution","state":"connecting","orders_enabled":false,"updated_ns":journal::utc_ns()?}).to_string())?;
-    let mut owner=Owner::connect(&root.join("data/demo-execution-journal")).await?;
+    // Retry only the six explicit GET-only startup transport failures.
+    // Journal, identity and leverage failures remain fail-closed.
+    let mut startup_backoff=2;
+    let mut owner=loop{
+        match Owner::connect(&root.join("data/demo-execution-journal")).await{
+            Ok(owner)=>break owner,
+            Err(e)=>{
+                let diagnostic=reason(e.as_ref());
+                let retry=matches!(diagnostic,"startup_reader_profile_request_failed"|"startup_reader_btc_product_request_failed"|"startup_reader_eth_product_request_failed"|"startup_writer_profile_request_failed"|"startup_writer_product_request_failed"|"startup_writer_leverage_request_failed");
+                let state=if retry{"startup_retry"}else{"startup_failed"};
+                eprintln!("DEMO_EXECUTION_STARTUP state={state} diagnostic={diagnostic}");
+                status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":false,"diagnostic":diagnostic,"updated_ns":journal::utc_ns()?}).to_string())?;
+                if !retry{return Err(e)}
+                tokio::time::sleep(Duration::from_secs(startup_backoff)).await;
+                startup_backoff=(startup_backoff*2).min(10);
+            }
+        }
+    };
     let mut private=crypto_hft_engine::demo_private::start(owner.state().account_identity(),owner.state().product_ids());
     let mut backoff=5;
     let health_path=root.join("data/demo-private-health.json");
@@ -171,7 +237,7 @@ async fn main(){
     if a.len()==2&&a[1]=="--help"{println!("demo-execution ROOT: explicitly armed Delta India Demo only");return}
     if a.len()!=2{std::process::exit(2)}
     if rustls::crypto::CryptoProvider::get_default().is_none()&&rustls::crypto::ring::default_provider().install_default().is_err(){std::process::exit(1)}
-    if run(Path::new(&a[1])).await.is_err(){eprintln!("DEMO_EXECUTION_FAILED; inspect readiness and journal locally");std::process::exit(1)}
+    if let Err(e)=run(Path::new(&a[1])).await{eprintln!("DEMO_EXECUTION_FAILED diagnostic={}",reason(e.as_ref()));std::process::exit(1)}
 }
 #[cfg(test)]mod tests{
     use super::*;

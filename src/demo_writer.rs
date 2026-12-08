@@ -95,12 +95,12 @@ impl DemoWriter{
         let account=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
         if account==main||account==other||main==other{return Err("account identity collision".into())}
         let transport=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
-        if !transport.isolated_profile(account).await?{return Err("isolated margin not verified by Demo profile".into())}
+        if !transport.isolated_profile(account).await.map_err(|_|"startup_writer_profile_request_failed")?{return Err("isolated margin not verified by Demo profile".into())}
         let mut products=[0;2];
         for (index,(s,contract)) in [("BTCUSD",1000),("ETHUSD",10000)].into_iter().enumerate(){
-            let p=transport.request(Method::GET,&format!("/v2/products/{s}"),"","").await?;
+            let p=transport.request(Method::GET,&format!("/v2/products/{s}"),"","").await.map_err(|_|"startup_writer_product_request_failed")?;
             let pid=verify_product(p.get("result").ok_or("missing product")?,s,contract)?;
-            let l=transport.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await?;
+            let l=transport.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await.map_err(|_|"startup_writer_leverage_request_failed")?;
             if read_leverage(&l,pid)?!=10.0{return Err("10x Demo leverage not verified".into())}
             products[index]=pid;
         }

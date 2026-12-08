@@ -50,9 +50,9 @@ impl Reader{
         let account=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
         if account==main||account==other||main==other{return Err("account isolation mismatch".into())}
         let t=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
-        if !t.isolated_profile(account).await?{return Err("account profile is not isolated".into())}
-        let b=t.request(Method::GET,"/v2/products/BTCUSD","","").await?;
-        let e=t.request(Method::GET,"/v2/products/ETHUSD","","").await?;
+        if !t.isolated_profile(account).await.map_err(|_|"startup_reader_profile_request_failed")?{return Err("account profile is not isolated".into())}
+        let b=t.request(Method::GET,"/v2/products/BTCUSD","","").await.map_err(|_|"startup_reader_btc_product_request_failed")?;
+        let e=t.request(Method::GET,"/v2/products/ETHUSD","","").await.map_err(|_|"startup_reader_eth_product_request_failed")?;
         let products=[product(result(&b)?,Asset::Btc)?,product(result(&e)?,Asset::Eth)?];
         if products[0].id==products[1].id{return Err("product collision".into())}
         Ok(Self{transport:t,account,products,active_orders:std::cell::Cell::new([None;2])})
