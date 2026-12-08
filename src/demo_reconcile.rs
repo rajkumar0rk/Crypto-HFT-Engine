@@ -161,15 +161,15 @@ pub(crate) async fn reconcile_ack(t:&Testnet,account:u64,product:Product,i:&Inte
     if start_us==0||start_us>=now/1000||now/1000-start_us>86_400_000_000{return Err("invalid bounded fill time window".into())}
     let path=format!("/v2/products/{}/orders/leverage",product.id);
     let (isolated,l,v)=tokio::try_join!(
-        async{t.isolated_profile(account).await.map_err(|_|"reconcile_profile_request_failed".into())},
-        async{t.request(Method::GET,&path,"","").await.map_err(|_|"reconcile_leverage_request_failed".into())},
+        async{t.isolated_profile(account).await.map_err(|_|"reconcile_profile_request_failed")},
+        async{t.request(Method::GET,&path,"","").await.map_err(|_|"reconcile_leverage_request_failed")},
         async{
             // The Demo client-order-ID endpoint can return HTTP 400 even
             // after an acknowledged order. Use the durable exchange ID.
             match ack{
-                Some(id) if id>0=>t.request(Method::GET,&format!("/v2/orders/{id}"),"","").await.map_err(|_|"reconcile_exchange_id_lookup_failed".into()),
-                Some(_)=>Err("reconcile_invalid_ack".into()),
-                None=>t.reconcile(&i.id).await.map_err(|_|"reconcile_client_id_lookup_failed".into()),
+                Some(id) if id>0=>t.request(Method::GET,&format!("/v2/orders/{id}"),"","").await.map_err(|_|"reconcile_exchange_id_lookup_failed"),
+                Some(_)=>Err("reconcile_invalid_ack"),
+                None=>t.reconcile(&i.id).await.map_err(|_|"reconcile_client_id_lookup_failed"),
             }
         })?;
     if !isolated{return Err("account profile margin mode not verified".into())}
