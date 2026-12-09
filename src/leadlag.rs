@@ -3,9 +3,9 @@ use crate::{Quote,Side,Venue};
 use std::time::Instant;
 pub const MAX_AGE_NS:u64=2_000_000_000;
 pub const MAX_SKEW_NS:u64=1_000_000_000;
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Asset{Btc,Eth}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub enum Asset{Btc,Eth}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Action{Hold,OpenLong,OpenShort,CloseLong,CloseShort}
-#[derive(Clone,Copy,Debug,PartialEq,Eq)] pub struct Signal{pub asset:Asset,pub binance:Quote,pub delta:Quote,pub observed_ns:u64}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub struct Signal{pub asset:Asset,pub binance:Quote,pub delta:Quote,pub observed_ns:u64}
 fn valid(q:Quote,now:u64)->bool{
     q.bid>0&&q.ask>=q.bid&&q.bid_size>0&&q.ask_size>0&&
     q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=MAX_AGE_NS
@@ -169,8 +169,12 @@ impl Observer{
             self.last[i]=d.map(|d|d.signal);
             self.valid_pairs[i]+=u64::from(d.is_some());
             self.shadow.on_quote(asset,v,q,now);
-        }else{self.shadow.observe(source,received,b"",now);}
+        }else{self.shadow.observe(source,received,b"",now);for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}self.last=[None;2];}
         self.hist.add(begin.elapsed().as_nanos().min(u64::MAX as u128)as u64);
+    }
+    pub fn live_signals(&self,now:u64)->[Option<Signal>;2]{
+        if !self.shadow.authoritative(){return [None;2]}
+        self.last.map(|s|s.and_then(|s|Signal::new(s.asset,s.binance,s.delta,now)))
     }
     pub fn report(&self,now:u64)->serde_json::Value{
         let rows=[Asset::Btc,Asset::Eth].into_iter().enumerate().map(|(i,asset)|{

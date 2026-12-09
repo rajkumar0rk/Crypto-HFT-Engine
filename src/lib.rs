@@ -20,6 +20,7 @@ pub mod leadlag_paper;
 pub mod demo_order;
 pub mod demo_market;
 pub mod demo_handoff;
+pub mod signal_ipc;
 pub mod leadlag_runtime;
 pub mod leadlag_store;
 pub mod leadlag_native_paper;

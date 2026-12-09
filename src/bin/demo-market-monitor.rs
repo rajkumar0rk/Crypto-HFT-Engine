@@ -12,9 +12,10 @@ fn publish(f:&Feed,p:&Path,production:Option<&Path>,connected:bool)->R<()>{
 }
 async fn run(path:&Path,production:Option<&Path>)->R<()>{
     if rustls::crypto::CryptoProvider::get_default().is_none(){rustls::crypto::ring::default_provider().install_default().map_err(|_|"TLS provider")?;}
+    let mut ipc=crypto_hft_engine::signal_ipc::Publisher::new(path.parent().ok_or("missing market directory")?)?;
     let mut f=Feed::default();let mut backoff=5;
     loop{
-        f.gap();publish(&f,path,production,false)?;
+        f.gap();ipc.demo([None;2],journal::utc_ns()?);publish(&f,path,production,false)?;
         let cfg=WebSocketConfig::default().max_message_size(Some(65536)).max_frame_size(Some(65536));
         let opened=tokio::time::timeout(Duration::from_secs(10),connect_async_with_config(DEMO_PUBLIC,Some(cfg),true)).await;
         if let Ok(Ok((mut ws,_)))=opened{
@@ -24,7 +25,7 @@ async fn run(path:&Path,production:Option<&Path>)->R<()>{
                 loop{
                     tokio::select!{
                         m=ws.next()=>match m{
-                            Some(Ok(Message::Text(raw)))=>{seen=std::time::Instant::now();f.ingest(raw.as_bytes(),journal::utc_ns()?);}
+                            Some(Ok(Message::Text(raw)))=>{seen=std::time::Instant::now();let now=journal::utc_ns()?;f.ingest(raw.as_bytes(),now);ipc.demo([crypto_hft_engine::leadlag::Asset::Btc,crypto_hft_engine::leadlag::Asset::Eth].map(|a|f.quote(a,now)),now);}
                             Some(Ok(Message::Ping(p)))=>{if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))){break}}
                             Some(Ok(Message::Close(_)))|Some(Err(_))|None=>break,
                             _=>{}
@@ -41,13 +42,14 @@ async fn run(path:&Path,production:Option<&Path>)->R<()>{
                                 if last_fresh.iter().all(|t|t.elapsed()<Duration::from_secs(2)){backoff=5;}
                             }
                             if last_fresh.iter().any(|t|t.elapsed()>Duration::from_secs(30)){break}
+                            ipc.demo([crypto_hft_engine::leadlag::Asset::Btc,crypto_hft_engine::leadlag::Asset::Eth].map(|a|f.quote(a,now)),now);
                             publish(&f,path,production,true)?;
                         }
                     }
                 }
             }
         }
-        f.gap();publish(&f,path,production,false)?;
+        f.gap();ipc.demo([None;2],journal::utc_ns()?);publish(&f,path,production,false)?;
         // Respect public endpoint rate limits even during a prolonged outage.
         tokio::time::sleep(Duration::from_secs(backoff)).await;backoff=(backoff*2).min(300);
     }

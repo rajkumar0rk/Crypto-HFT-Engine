@@ -32,7 +32,7 @@ fn num(v:&Value)->Option<i64>{v.as_i64().or_else(||v.as_str()?.parse().ok())}
 fn price(v:&Value)->Option<i64>{crate::fixed(v.as_str()?,6)}
 #[derive(Clone,Copy,Debug)]
 pub struct Product{pub asset:Asset,pub id:u64,pub tick_micro:i64,pub maintenance_ppm:u32,pub fee_gst_ppm:u32}
-#[derive(Clone,Copy,Debug)]
+#[derive(Clone,Copy,Debug,serde::Serialize,serde::Deserialize)]
 pub struct DemoQuote{pub quote:Quote,pub mark_micro:i64,pub mark_at:u64}
 #[derive(Clone,Debug)]
 pub struct Prepared{pub intent:Intent,pub body:Value,pub limit_micro:i64,pub stop_micro:Option<i64>,pub valid_until_ns:u64,pub reserve_micro:i64}

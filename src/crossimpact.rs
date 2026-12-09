@@ -266,7 +266,7 @@ pub fn load_model(path:&Path)->R<Model>{
     Ok(m)
 }
 #[derive(Default,Serialize,Deserialize)]
-pub struct Live{features:Features,model:Option<Model>,trial:Option<(Trial,i8)>,metrics:Metrics,halted:bool,#[serde(default)] kind:Kind,#[serde(default)] evaluations:u64,#[serde(default)] max_abs_forecast_bps:f64}
+pub struct Live{features:Features,model:Option<Model>,trial:Option<(Trial,i8)>,metrics:Metrics,halted:bool,#[serde(default)] kind:Kind,#[serde(default)] evaluations:u64,#[serde(default)] max_abs_forecast_bps:f64,#[serde(default)] halt_reason:Option<String>}
 impl Live{
     pub fn new(kind:Kind)->Self{Self{kind,features:Features{kind,..Features::default()},..Self::default()}}
     pub fn kind(&self)->Kind{self.kind}
@@ -281,7 +281,7 @@ impl Live{
         let utc=anchor.checked_add(at).ok_or("candidate clock overflow")?;
         if matches!(d,Decoded::Gap(_)){
             self.features.clear();
-            if let Some((t,s))=self.trial.take(){let r=t.finish(utc,None,"feed_gap");self.metrics.record(&r,s,false);if t.entry.is_some(){self.halted=true;}}
+            if let Some((t,s))=self.trial.take(){let r=t.finish(utc,None,"feed_gap");self.metrics.record(&r,s,false);if t.entry.is_some(){self.halted=true;self.halt_reason=Some(r.reason.clone());}}
             return Ok(());
         }
         if let Decoded::DeltaTrade(t)=d{self.features.trade(utc,t);return Ok(());}
@@ -290,14 +290,14 @@ impl Live{
         let Decoded::Quote(v,q)=d else{return Ok(());};
         let q=Quote{received_ns:utc,..*q};
         if !self.features.update(*v,q){
-            if let Some((t,s))=self.trial.take(){let r=t.finish(utc,None,"quote_regression");self.metrics.record(&r,s,false);if t.entry.is_some(){self.halted=true;}}return Ok(());
+            if let Some((t,s))=self.trial.take(){let r=t.finish(utc,None,"quote_regression");self.metrics.record(&r,s,false);if t.entry.is_some(){self.halted=true;self.halt_reason=Some(r.reason.clone());}}return Ok(());
         }
         if *v!=Venue::Delta{return Ok(());}
         if let Some((t,s))=&mut self.trial{
             if let Some(r)=t.advance(q){
                 self.metrics.observe(&r);self.metrics.record(&r,*s,false);
                 self.trial=None;
-                if self.metrics.unresolved>0||self.metrics.max_dd>=10.0||self.metrics.net<= -10.0{self.halted=true;}
+                if self.metrics.unresolved>0||self.metrics.max_dd>=10.0||self.metrics.net<= -10.0{self.halted=true;self.halt_reason=Some(if self.metrics.unresolved>0{r.reason.clone()}else if self.metrics.max_dd>=10.0{"drawdown_limit".into()}else{"loss_limit".into()});}
             }
         }
         let Some(x)=self.features.sample(utc)else{return Ok(());};
@@ -309,7 +309,7 @@ impl Live{
         Ok(())
     }
     pub fn report(&self)->Value{
-        json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.model.is_some(){"experimental-paper"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.is_some()})
+        json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.model.is_some(){"experimental-paper"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"halt_reason":if self.halted{self.halt_reason.as_deref().or(Some(if self.metrics.unresolved>0{"legacy_unresolved_trade"}else{"legacy_risk_halt"}))}else{None},"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.is_some()})
     }
 }
 struct Samples{features:Features,pending:VecDeque<Trial>,out:BufWriter<File>,first:u64,last:u64,rows:u64}

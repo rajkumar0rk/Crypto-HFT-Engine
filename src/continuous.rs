@@ -255,6 +255,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     let (tx,mut rx)=mpsc::channel(QUEUE);let mut tasks=spawn_sources(start.clone(),tx);
     let paper_dir=data.join("native-paper");
     let mut leadlag=if paper_dir.exists(){crate::leadlag::Observer::open_paper(&paper_dir)?}else{crate::leadlag::Observer::default()};
+    let mut ipc=crate::signal_ipc::Publisher::new(data)?;
     let mut terms_refresh=0u64;
     let mut last_sample=0u64;
     let mut tick=tokio::time::interval(Duration::from_secs(2));
@@ -281,6 +282,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
                     }
                 }
                 leadlag.refresh_paper_activation();
+                let utc=anchor.saturating_add(now);ipc.production(leadlag.live_signals(utc),utc);
                 snapshot["native_leadlag"]=leadlag.report(anchor.saturating_add(now));
                 snapshot["raw_tick_recording"]=record_raw.into();
                 let now_ms=status::unix_ms();
@@ -293,12 +295,15 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
             f=rx.recv()=>{
                 let Some(mut f)=f else{break Err("raw source queue closed".into());};
                 f.at=f.at.saturating_add(offset);
-                leadlag.observe(f.source,anchor.saturating_add(f.at),&f.bytes,anchor.saturating_add(offset.saturating_add(feed::ns(&start))));
+                let utc=anchor.saturating_add(offset.saturating_add(feed::ns(&start)));
+                leadlag.observe(f.source,anchor.saturating_add(f.at),&f.bytes,utc);
+                if f.source<=1{ipc.production(leadlag.live_signals(utc),utc);}
                 if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){break Err(e);}
                 if record_raw{if let Err(e)=send(&disk_tx,Item::Frame(f)).await{break Err(e);}}
             }
         }
     };
+    ipc.production([None;2],journal::utc_ns()?);
     tasks.abort_all();while tasks.join_next().await.is_some(){}
     let mut outcome=result;
     if outcome.is_ok(){
