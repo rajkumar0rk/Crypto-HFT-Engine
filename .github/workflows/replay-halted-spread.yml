@@ -1,0 +1,62 @@
+name: Verify historical Spread 60s recovery from 294 archived segments
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/replay-halted-spread.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-spread-forensic-replay
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Build checksum-enabled forensic replay
+        run: |
+          cargo test --features testnet-execution
+          cargo build --release --features testnet-execution --bin crypto-hft-engine
+          mkdir package
+          cp target/release/crypto-hft-engine package/
+          (cd package && sha256sum crypto-hft-engine > SHA256SUMS)
+          tar -czf spread-replay.tar.gz -C package .
+      - name: Run bounded read-only historical replay
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/data/native-paper/active"'
+          scp "${opts[@]}" spread-replay.tar.gz "$VPS_USER@$VPS_HOST:.hft-spread-replay-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" <<'SH'
+          set -euo pipefail
+          umask 077
+          run="$1";commit="$2"
+          [[ "$run" =~ ^[0-9]+$ && "$commit" =~ ^[a-f0-9]{40}$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          stage=$(mktemp -d "$HOME/.hft-spread-replay-XXXXXX")
+          trap 'rm -rf "$stage";rm -f "$HOME/.hft-spread-replay-$run.tar.gz"' EXIT
+          tar -xzf "$HOME/.hft-spread-replay-$run.tar.gz" -C "$stage"
+          (cd "$stage" && sha256sum -c SHA256SUMS)
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 262144
+          mkdir -p "$root/research"
+          # Preserve evidence and old ledger; the replay must match the
+          # complete legacy metrics exactly, with each archive checksum.
+          systemd-run --user --wait --pipe --collect -p CPUQuota=30% -p MemoryMax=160M -p Nice=15 -p RuntimeMaxSec=1800 "$stage/crypto-hft-engine" forensic-spread "$root/data" "$root/research/spread-recovery-$run.json"
+          test -s "$root/research/spread-recovery-$run.json"
+          echo "EXACT_HISTORICAL_EVIDENCE_READY; no checkpoint or active service changed"
+          SH
