@@ -19,6 +19,8 @@ const FEE:f64=0.00059; // per taker side including GST
 const SLIP:f64=0.00005; // per side
 const BUFFER_BPS:f64=1.0;
 const VERSION:u32=1;
+const MIN_PAPER_TRADES:u64=20;
+fn paper_evidence(train:u64,labels:u64,m:&Metrics)->bool{train>=200&&labels>=100&&m.trades>=MIN_PAPER_TRADES&&m.unresolved==0&&m.net>0.0&&m.stress>0.0&&m.max_dd<10.0}
 const NAME:&str="cross-impact-ols-1s";
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
 pub enum Kind{#[default] CrossImpact,OrderFlow,TradeFlow,MultiDepth,Spread,Sweep,Vacuum,Momentum,Reversion,Breakout}
@@ -256,9 +258,11 @@ impl Metrics{
     fn passes(&self)->bool{self.trades>=100&&self.unresolved==0&&self.net>0.0&&self.stress>0.0&&self.max_dd<10.0&&self.valid_days()>=3&&self.days.values().filter(|d|d.trades>0).all(|d|d.net>0.0&&d.stress>0.0)}
 }
 #[derive(Clone,Serialize,Deserialize)]
-pub struct Model{version:u32,coefficients:[f64;N],first:u64,split:u64,last:u64,train_samples:u64,train_days:u64,normal:Metrics,approved:bool,#[serde(default)] kind:Kind,#[serde(default)] test_labels:u64,#[serde(default)] paper_eligible:bool}
+pub struct Model{version:u32,coefficients:[f64;N],first:u64,split:u64,last:u64,train_samples:u64,train_days:u64,normal:Metrics,approved:bool,#[serde(default)] kind:Kind,#[serde(default)] test_labels:u64,#[serde(default)] paper_eligible:bool,#[serde(default,skip_serializing_if="Option::is_none")] selected_hold_ns:Option<u64>}
 impl Model{
-    fn valid(&self)->bool{self.version==VERSION&&self.paper_eligible&&self.coefficients.iter().all(|x|x.is_finite())&&self.first<self.split&&self.split<self.last&&self.train_samples>=200&&self.test_labels>=100&&self.normal.unresolved==0&&self.normal.net>=0.0&&self.normal.stress>=0.0&&self.normal.max_dd<10.0}
+    fn qualified(&self)->bool{self.valid()&&paper_evidence(self.train_samples,self.test_labels,&self.normal)}
+    fn hold(&self)->u64{self.selected_hold_ns.unwrap_or(self.kind.hold())}
+    fn valid(&self)->bool{self.version==VERSION&&self.selected_hold_ns.is_none_or(|h|matches!(h/SEC,1|5|15|30|60|120|300)&&h%SEC==0)&&self.paper_eligible&&self.coefficients.iter().all(|x|x.is_finite())&&self.first<self.split&&self.split<self.last&&self.train_samples>=200&&self.test_labels>=100&&self.normal.unresolved==0&&self.normal.net>=0.0&&self.normal.stress>=0.0&&self.normal.max_dd<10.0}
 }
 pub fn load_model(path:&Path)->R<Model>{
     let m:Model=serde_json::from_reader(File::open(path)?)?;
@@ -275,7 +279,13 @@ impl Live{
         if let Some(old)=&self.model{if old.last!=m.last{return Err("model replacement requires explicit migration".into());}return Ok(());}
         self.model=Some(m);Ok(())
     }
-    pub fn enabled(&self)->bool{self.model.is_some()&&!self.halted}
+    pub(crate) fn install_validated_revision(&mut self,m:Model)->R<bool>{
+        if !m.qualified()||m.kind!=self.kind||m.selected_hold_ns.is_none(){return Err("unqualified research revision".into())}
+        if self.halted||self.recovery_pending||self.trial.is_some()||self.metrics.unresolved!=0{return Ok(false)}
+        if self.model.as_ref().is_some_and(|old|old.last>m.last||old.qualified()){return Ok(false)}
+        self.model=Some(m);self.features.clear();Ok(true)
+    }
+    pub fn enabled(&self)->bool{self.model.as_ref().is_some_and(|m|m.qualified())&&!self.halted}
     // Existing positions are never discarded during a gap. Cancel only an
     // unfilled simulated entry, clear feature history and forbid new entries
     // until the retained position has an executable exit.
@@ -342,7 +352,8 @@ impl Live{
         let m=self.model.as_ref().unwrap();
         if self.halted||self.trial.is_some()||utc<=self.metrics.busy_until||utc<=m.last{return Ok(());}
         self.evaluations+=1;self.max_abs_forecast_bps=self.max_abs_forecast_bps.max(predict(&m.coefficients,&x).abs());
-        let t=Trial::for_kind(utc,x,q,self.kind);let side=side_kind(&m.coefficients,&t,false,self.kind);
+        if !m.qualified(){return Ok(());}
+        let t=Trial{hold_ns:m.hold(),..Trial::for_kind(utc,x,q,self.kind)};let side=side_kind(&m.coefficients,&t,false,self.kind);
         if side!=0&&q.ask as f64*1.0007*1e-9<=100.0+self.metrics.net{self.trial=Some((t,side));}
         Ok(())
     }
@@ -379,7 +390,7 @@ impl Live{
         Ok(())
     }
     pub fn report(&self)->Value{
-        json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.recovery_pending{"recovering_exit"}else if self.model.is_some(){"experimental-paper"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"recovery_pending":self.recovery_pending,"recovered_exits":self.recovered_exits,"recovery_exit_price_observed":self.recovery_exit.is_some(),"halt_reason":if self.recovery_pending{self.halt_reason.as_deref()}else if self.halted{self.halt_reason.as_deref().or(Some(if self.metrics.unresolved>0{"legacy_unresolved_trade"}else{"legacy_risk_halt"}))}else{None},"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.is_some()})
+        json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.recovery_pending{"recovering_exit"}else if self.model.as_ref().is_some_and(|m|m.qualified()){"experimental-paper"}else if self.model.is_some(){"research-only-unqualified"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"recovery_pending":self.recovery_pending,"recovered_exits":self.recovered_exits,"recovery_exit_price_observed":self.recovery_exit.is_some(),"halt_reason":if self.recovery_pending{self.halt_reason.as_deref()}else if self.halted{self.halt_reason.as_deref().or(Some(if self.metrics.unresolved>0{"legacy_unresolved_trade"}else{"legacy_risk_halt"}))}else{None},"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.as_ref().is_some_and(|m|m.qualified()),"model_installed":self.model.is_some(),"selected_hold_seconds":self.model.as_ref().map(|m|m.hold()/SEC),"historical_trade_count":self.metrics.trades})
     }
 }
 // Read-only forensic replay: reconstruct the exact legacy halt from the
@@ -647,17 +658,21 @@ pub fn research(data:&Path,output:&Path,kind:Kind)->R<()>{
             Ok(())
         })?;
         let train_days=training_days.values().filter(|(a,b)|b-a>=6*3600*SEC).count()as u64;
-        let mut m=Model{version:VERSION,coefficients:coeff,first,split,last,train_samples:train,train_days,normal,approved:false,kind,test_labels:valid,paper_eligible:false};
+        let mut m=Model{version:VERSION,coefficients:coeff,first,split,last,train_samples:train,train_days,normal,approved:false,kind,test_labels:valid,paper_eligible:false,selected_hold_ns:None};
         m.approved=last-first>=7*DAY&&train>=10000&&train_days>=3&&m.normal.passes();
-        m.paper_eligible=train>=200&&valid>=100&&m.normal.unresolved==0&&m.normal.net>=0.0&&m.normal.stress>=0.0&&m.normal.max_dd<10.0;
+        m.paper_eligible=paper_evidence(train,valid,&m.normal);
         let denom=if valid>0{sy2-sy*sy/valid as f64}else{0.0};
-        let report=json!({"strategy":kind.name(),"research_source":kind.source(),"hold_seconds":kind.hold()/SEC,"lookback_ms":kind.window()/MS,"method":"chronological 60/40 train/holdout; one frozen model, no parameter search","coverage_seconds":(last-first)/SEC,"segments":files,"raw_frames":frames,"samples":n,"test_labels":valid,"test_r2":if denom>0.0{Some(1.0-sse/denom)}else{None},"model":m,"scalper_offer_sensitivity":promo,"activation":"initial paper eligibility, not profitability approval","paper_gate":{"min_training_labels":200,"min_holdout_labels":100,"no_unresolved":true,"nonnegative_normal_and_double_slippage":true,"zero_trades_allowed_for_exploration":true},"reliability_gate":{"span_days":7,"training_days_with_6h":3,"holdout_profitable_days_with_6h":3,"closed_trades":100,"positive_normal_fee_and_double_slippage":true,"unresolved_trades":0},"limitations":["Research adaptations, not exact published model reproductions","public data only; simulated fills","funding-boundary exposures flagged incomplete","Scalper Offer is conditional and not required for approval"]});
+        let report=json!({"strategy":kind.name(),"research_source":kind.source(),"hold_seconds":kind.hold()/SEC,"lookback_ms":kind.window()/MS,"method":"chronological 60/40 train/holdout; one frozen model, no parameter search","coverage_seconds":(last-first)/SEC,"segments":files,"raw_frames":frames,"samples":n,"test_labels":valid,"test_r2":if denom>0.0{Some(1.0-sse/denom)}else{None},"model":m,"scalper_offer_sensitivity":promo,"activation":"initial paper eligibility, not profitability approval","paper_gate":{"min_training_labels":200,"min_holdout_labels":100,"no_unresolved":true,"positive_normal_and_double_slippage":true,"minimum_closed_trades":MIN_PAPER_TRADES,"zero_trades_allowed_for_exploration":false},"reliability_gate":{"span_days":7,"training_days_with_6h":3,"holdout_profitable_days_with_6h":3,"closed_trades":100,"positive_normal_fee_and_double_slippage":true,"unresolved_trades":0},"limitations":["Research adaptations, not exact published model reproductions","public data only; simulated fills","funding-boundary exposures flagged incomplete","Scalper Offer is conditional and not required for approval"]});
         status::durable_write(output,serde_json::to_string_pretty(&report)?.as_bytes())?;
         println!("CROSSIMPACT_RESEARCH {}",serde_json::to_string(&report)?);
         Ok(())
     })();
     let _=fs::remove_file(tmp);result
 }
+#[cfg(feature="testnet-execution")]
+mod grid;
+#[cfg(feature="testnet-execution")]
+pub use grid::research_grid;
 #[cfg(test)]mod tests{
     use super::*;
     fn q(at:u64,mid:i64)->Quote{Quote{bid:mid-100000,ask:mid+100000,bid_size:2*SIZE_SCALE,ask_size:2*SIZE_SCALE,exchange_ns:at,received_ns:at,sequence:0}}
@@ -677,7 +692,7 @@ pub fn research(data:&Path,output:&Path,kind:Kind)->R<()>{
     }
     fn open_trial(at:u64)->Live{
         let mut live=Live::new(Kind::Spread);
-        live.model=Some(Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:200,train_days:0,normal:Metrics::default(),approved:false,kind:Kind::Spread,test_labels:100,paper_eligible:true});
+        live.model=Some(Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:200,train_days:0,normal:Metrics::default(),approved:false,kind:Kind::Spread,test_labels:100,paper_eligible:true,selected_hold_ns:None});
         let mut t=Trial::for_kind(at,[0.0;N],q(at,50_000_000_000),Kind::Spread);
         t.entry=Some(q(at+LATENCY,50_000_000_000));live.trial=Some((t,1));live
     }
@@ -699,9 +714,13 @@ pub fn research(data:&Path,output:&Path,kind:Kind)->R<()>{
         assert!(live.halted);assert_eq!(live.metrics.unresolved,1);assert_eq!(live.metrics.trades,0);assert!(live.recovery_exit.is_some());
         assert_eq!(live.metrics.net,0.0);
     }
-    #[test]fn no_approval_without_real_holdout(){let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:100000,train_days:4,normal:Metrics::default(),approved:true,kind:Kind::CrossImpact,test_labels:0,paper_eligible:false};assert!(!m.valid());}
+    #[test]fn no_approval_without_real_holdout(){let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:100000,train_days:4,normal:Metrics::default(),approved:true,kind:Kind::CrossImpact,test_labels:0,paper_eligible:false,selected_hold_ns:None};assert!(!m.valid());}
+    #[test]fn zero_trade_holdout_is_not_new_paper_evidence(){
+        assert!(!paper_evidence(1000,500,&Metrics::default()));
+        let mut m=Metrics{trades:20,net:1.0,stress:0.1,..Metrics::default()};assert!(paper_evidence(1000,500,&m));m.unresolved=1;assert!(!paper_evidence(1000,500,&m));
+    }
     #[test]fn initial_gate_does_not_require_seven_days(){
-        let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:200,train_days:0,normal:Metrics::default(),approved:false,kind:Kind::CrossImpact,test_labels:100,paper_eligible:true};
+        let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:200,train_days:0,normal:Metrics::default(),approved:false,kind:Kind::CrossImpact,test_labels:100,paper_eligible:true,selected_hold_ns:None};
         assert!(m.valid());assert!(!m.approved);
     }
     #[test]fn price_forecast_must_cover_cost(){let t=Trial::new(SEC,[1.0;N],q(SEC,50_000_000_000));let mut b=[0.0;N];b[0]=5.0;assert_eq!(side_kind(&b,&t,false,Kind::CrossImpact),0);b[0]=20.0;assert_eq!(side_kind(&b,&t,false,Kind::CrossImpact),1);}
