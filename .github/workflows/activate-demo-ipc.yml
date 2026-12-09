@@ -1,0 +1,89 @@
+name: Activate installed Demo IPC execution (one-time approved restart)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/activate-demo-ipc.yml']
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Restart existing Demo owner and verify runtime
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'SH'
+          set -euo pipefail
+          umask 077
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-demo-execution.service
+          expected=3f7909af1639c6ffd904deac37c95348bc6a918c
+          test "$(cat "$root/DEMO_EXECUTION_COMMIT")" = "$expected"
+          test "$(cat "$root/DEPLOYED_COMMIT")" = "$expected"
+          systemctl --user is-active --quiet crypto-hft-engine-collector.service
+          systemctl --user is-active --quiet crypto-hft-engine-demo-market-monitor.service
+          systemctl --user is-active --quiet "$unit"
+          old=$(systemctl --user show "$unit" -p MainPID --value)
+          test "$old" -gt 0
+          # Never activate a disabled account or alter credentials/arming flags.
+          # Check existing running Demo process only; do not print environment.
+          python3 - "$root" "$old" <<'PY'
+          import json,sys,time,pathlib
+          root=pathlib.Path(sys.argv[1]);pid=sys.argv[2]
+          env=dict(x.split(b"=",1) for x in pathlib.Path("/proc",pid,"environ").read_bytes().split(b"\0") if b"=" in x)
+          assert env.get(b"DELTA_BASE_URL")==b"https://cdn-ind.testnet.deltaex.org"
+          assert env.get(b"HFT_DEMO_WRITE")==b"YES"
+          s=json.loads((root/"data/demo-execution-status.json").read_text())
+          assert s["mode"]=="demo_execution" and s["write_armed"] is True
+          assert 0<=time.time_ns()-s.get("status_heartbeat_ns",s["updated_ns"])<=30_000_000_000
+          assert len(s["lanes"])==2 and all(x["owned_lots"]==0 and not x["pending"] and not x["halted"] for x in s["lanes"]), "restart requires flat reconciled lanes"
+          p=json.loads((root/"public/status.json").read_text())
+          assert p["state"]=="running" and p["native_leadlag"]["paper_shadow"]["authoritative"]
+          print("DEMO_RESTART_PREFLIGHT_OK",s["state"])
+          PY
+          # Do not repeat a restart if the expected executable is already running.
+          if cmp -s "/proc/$old/exe" "$root/bin/demo-execution"; then
+            echo "DEMO_BINARY_ALREADY_RUNNING"
+          else
+            systemctl --user restart "$unit"
+          fi
+          ok=0
+          for i in $(seq 1 35); do
+            sleep 2
+            pid=$(systemctl --user show "$unit" -p MainPID --value)
+            if [ "$pid" -gt 0 ] && cmp -s "/proc/$pid/exe" "$root/bin/demo-execution" && python3 - "$root" <<'PY'
+          import json,sys,time,pathlib
+          root=pathlib.Path(sys.argv[1])
+          s=json.loads((root/"data/demo-execution-status.json").read_text())
+          assert s.get("signal_transport")=="unix_datagram" and s.get("write_armed") is True
+          assert 0<=time.time_ns()-s["updated_ns"]<=15_000_000_000
+          a=s["signal_ipc_age_ms"];assert len(a)==2 and all(type(x) is int and 0<=x<=500 for x in a)
+          assert s.get("private_ws_authenticated") is True
+          assert s["state"] in ("idle_monitoring","ready_no_intent","submitted_not_fill","reconciled")
+          assert all(not x["halted"] for x in s["lanes"])
+          print("DEMO_IPC_RUNTIME_VERIFIED",json.dumps({k:s.get(k) for k in ("state","orders_enabled","signal_transport","signal_ipc_age_ms","cycle_ms","diagnostic","private_ws_authenticated","lanes")}))
+          PY
+            then ok=1;break;fi
+          done
+          systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p Result
+          journalctl --user -u "$unit" -n 8 --no-pager -o cat | grep -E '^DEMO_EXECUTION( state=|_STARTUP|_FAILED)' || true
+          test "$ok" = 1
+          echo "DEMO_IPC_ACTIVATION_VERIFIED; no journal reset or credential changes"
+          SH
