@@ -126,5 +126,26 @@ jobs:
               for line in f.open(errors="replace"):
                   if line.startswith("DEMO_SIGNAL_AUDIT before="):audit[line.strip()[:220]]+=1
           print("SIGNAL_DECISIONS",json.dumps(audit.most_common(30)))
+          # Only accepted receipt-derived price, time, quantity and accounting.
+          # Do not emit account identifiers, client IDs or raw private responses.
+          open_legs={};closed={a:[] for a in ("BTC","ETH")}
+          for f in sorted((p/"data/demo-execution-journal").glob("*.state.json")):
+              ev=json.loads(f.read_text()).get("event",{})
+              if ev.get("kind")!="exchange_reconcile" or not ev.get("accounting_accepted") or not ev.get("accounting_leg"):continue
+              a=("BTC","ETH")[ev["asset"]];leg=ev["accounting_leg"];e=ev["evidence"];fills=e["fills"]
+              times=[datetime.datetime.fromisoformat(x["created_at"].replace("Z","+00:00")).timestamp() for x in fills]
+              row={"at":min(times),"end":max(times),"side":leg["side"],"price":leg["price_times_lots_e8"]/leg["lots"]/1e8,"lots":leg["lots"]}
+              if not e["order"]["reduce_only"]:open_legs[a]=row;continue
+              old=open_legs.pop(a,None);c=ev.get("closed_accounting")
+              if old is None or not c:continue
+              x=dict(entry_at=old["at"],exit_at=row["end"],side=old["side"],entry=old["price"],exit=row["price"],lots=row["lots"],gross=c["gross_e8"]/1e8,commission=c["reported_commission_e8"]/1e8,net_before_extra_costs=(c["gross_e8"]-c["reported_commission_e8"])/1e8)
+              if x["entry_at"]>=since:closed[a].append(x)
+          for a,rows in closed.items():
+              print("DEMO_SAME_WINDOW",a,json.dumps({"closed":len(rows),"wins":sum(x["net_before_extra_costs"]>0 for x in rows),"gross":sum(x["gross"] for x in rows),"commission":sum(x["commission"] for x in rows),"net_before_extra_costs":sum(x["net_before_extra_costs"] for x in rows),"trades":rows[-30:]}))
+              for x in rows:
+                  match=min((r for r in paper[a] if r["side"]==(1 if x["side"]=="Buy" else -1)),key=lambda r:abs(r["entry_at"]-x["entry_at"]),default=None)
+                  if match and abs(match["entry_at"]-x["entry_at"])<=20:
+                      print("NEARBY_PAPER_DEMO",a,json.dumps({"paper":match,"demo":x,"entry_time_difference_s":x["entry_at"]-match["entry_at"]}))
+
           PY
           SH
