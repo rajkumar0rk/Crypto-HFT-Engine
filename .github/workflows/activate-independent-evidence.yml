@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
-      - name: Build and test Demo-only service
+      - name: Build and test corrected Demo-only service
         run: |
           cargo test --features testnet-execution
           cargo build --release --features testnet-execution --bin demo-execution

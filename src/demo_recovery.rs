@@ -145,9 +145,9 @@ impl Reader{
         let begin=crate::journal::utc_ns()?;
         let lp=self.products.map(|p|format!("/v2/products/{}/orders/leverage",p.id));
         let (isolated,l0,l1)=tokio::try_join!(
-            async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
-            async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed".into())},
-            async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed".into())})?;
+            async{self.preferences().await.map_err(|_|"isolated_profile_failed")},
+            async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed")},
+            async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed")})?;
         let verified=[isolated&&read_leverage(&l0,self.products[0].id)?==10.0,isolated&&read_leverage(&l1,self.products[1].id)?==10.0];
         if !verified.iter().all(|v|*v){return Err("account_configuration_not_verified".into())}
         check_snapshot_age(begin,crate::journal::utc_ns()?)?;
