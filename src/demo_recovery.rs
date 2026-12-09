@@ -28,13 +28,14 @@ fn product(v:&Value,a:Asset)->R<Product>{
 }
 pub struct Reader{transport:Testnet,account:u64,products:[Product;2],active_orders:std::cell::Cell<[Option<u64>;2]>,market_state:std::cell::Cell<[(&'static str,u64);2]>}
 impl Reader{
+    pub(crate) fn latency_report(&self)->Value{self.transport.latency_report()}
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,[self.products[0].id,self.products[1].id])}
     pub(crate) fn active_order_ids(&self)->[Option<u64>;2]{self.active_orders.get()}
     pub(crate) fn market_state(&self)->[(&'static str,u64);2]{self.market_state.get()}
-    async fn product_status(&self,a:Asset)->R<(&'static str,u64)>{
+    async fn product_status(&self,a:Asset,transport:&Testnet)->R<(&'static str,u64)>{
         let begin=crate::journal::utc_ns()?;
         let symbol=if a==Asset::Btc{"BTCUSD"}else{"ETHUSD"};
-        let reply=self.transport.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await.map_err(|_|"product_status_request_failed")?;
+        let reply=transport.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await.map_err(|_|"product_status_request_failed")?;
         let v=result(&reply)?;
         let p=product(v,a)?;
         let old=self.products[index(a)];
@@ -138,7 +139,8 @@ impl Reader{
         check_snapshot_age(begin,crate::journal::utc_ns()?)?;
         Ok(())
     }
-    pub(crate) async fn snapshot_pair(&self,flat_hint:bool)->R<(i64,[(i32,bool,bool,u64);2])>{
+    pub(crate) async fn snapshot_pair(&self,flat_hint:bool)->R<(i64,[(i32,bool,bool,u64);2])>{self.snapshot_pair_with_transport(flat_hint,&self.transport).await}
+    pub(crate) async fn snapshot_pair_with_transport(&self,flat_hint:bool,market_transport:&Testnet)->R<(i64,[(i32,bool,bool,u64);2])>{
         let begin=crate::journal::utc_ns()?;
         let ids=[self.products[0].id,self.products[1].id];
         let lp=[format!("/v2/products/{}/orders/leverage",ids[0]),format!("/v2/products/{}/orders/leverage",ids[1])];
@@ -152,7 +154,7 @@ impl Reader{
                     async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
                     async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed".into())},
                     async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed".into())},
-                    self.product_status(Asset::Btc),self.product_status(Asset::Eth),
+                    self.product_status(Asset::Btc,market_transport),self.product_status(Asset::Eth,market_transport),
                     async{
                         // A flat, fully reconciled journal can verify positions
                         // and the empty risk/order snapshot concurrently. Any

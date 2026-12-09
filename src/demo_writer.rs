@@ -95,6 +95,8 @@ async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pi
 }
 pub struct DemoWriter{transport:Testnet,account:u64,products:[u64;2]}
 impl DemoWriter{
+    pub(crate) fn market_transport(&self)->&Testnet{&self.transport}
+    pub(crate) fn latency_report(&self)->Value{self.transport.latency_report()}
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,self.products)}
     /// Local runtime only. This method does not submit orders.
     pub async fn connect()->R<Self>{Self::connect_impl(false).await}

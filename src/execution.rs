@@ -93,7 +93,7 @@ pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<S
     if !id_valid(id)||fixed(price,6).filter(|p|*p>0).is_none(){return Err("invalid id or limit price".into());}
     Ok(json!({"product_symbol":"BTCUSD","size":1,"side":if side==Side::Long{"buy"}else{"sell"},"order_type":"limit_order","limit_price":price,"time_in_force":if post_only{"gtc"}else{"ioc"},"post_only":post_only,"reduce_only":reduce_only,"client_order_id":id}).to_string())
 }
-pub struct Testnet{client:Client,key:String,secret:String}
+pub struct Testnet{client:Client,key:String,secret:String,latency:crate::demo_latency::HttpMetrics}
 impl Testnet{
     pub fn from_env()->R<Self>{
         let key=std::env::var("HFT_TESTNET_API_KEY")?;
@@ -104,7 +104,7 @@ impl Testnet{
     pub(crate) fn new(key:String,secret:String)->R<Self>{
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
         let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(16).tcp_nodelay(true).build()?;
-        Ok(Self{client,key,secret})
+        Ok(Self{client,key,secret,latency:Default::default()})
     }
     /// Read-only account identity and margin mode from the matched profile.
     pub(crate) async fn isolated_profile(&self,expected:u64)->R<bool>{
@@ -196,6 +196,13 @@ impl Testnet{
         Ok(json!({"result":if set_leverage{"DEMO_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":true,"operator_must_confirm_isolated":false,"orders_submitted":0}))
     }
     pub(crate) async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
+        let sample=self.latency.begin(&method,path);
+        let result=self.request_once(method,path,query,body).await;
+        sample.finish(result.is_ok());
+        result
+    }
+    pub(crate) fn latency_report(&self)->Value{self.latency.report()}
+    async fn request_once(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
         let sig=sign(self.secret.as_bytes(),method.as_str(),&ts,path,query,body);
         let mut response=self.client.request(method,format!("{TESTNET}{path}{query}")).header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("User-Agent","crypto-hft-testnet").header("Content-Type","application/json").header("Accept","application/json").body(body.to_owned()).send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;

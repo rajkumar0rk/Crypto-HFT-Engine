@@ -11,7 +11,7 @@ use tokio::{sync::watch,task::JoinHandle};
 use serde_json::{json,Value};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ASSETS:[Asset;2]=[Asset::Btc,Asset::Eth];
-const MIN_POST_BUDGET:u64=100_000_000;
+use crate::demo_latency::{Window,admission_budget};
 const REFRESH:Duration=Duration::from_millis(1500);
 const RETRY:Duration=Duration::from_millis(500);
 fn retry_delay(failures:u32,urgent:bool)->Duration{
@@ -73,6 +73,7 @@ struct Metrics{
     candidates:[u64;2],price_rejected:[u64;2],prepared:[u64;2],acknowledged:[u64;2],
     not_sent:[u64;2],reconciled:[u64;2],reconcile_error:[u64;2],cache_admission:[u64;2],
     signal_to_prepare_ms:[u64;2],persist_ms:[u64;2],post_ack_ms:[u64;2],reconcile_ms:[u64;2],
+    snapshot_latency:Window,prepare_latency:[Window;2],persist_latency:[Window;2],post_latency:[Window;2],reconcile_latency:[Window;2],budget_rejected:[u64;2],
 }
 pub struct FastOwner{
     state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,
@@ -102,7 +103,7 @@ impl FastOwner{
     pub fn report(&self)->Value{
         let m=&self.metrics;
         json!({"architecture":"independent_network_lanes_single_durable_coordinator",
-            "background_snapshot":true,"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
+            "background_snapshot":true,"latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
             "snapshot_refresh_min_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
@@ -110,7 +111,7 @@ impl FastOwner{
             "assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
                 "prepared":m.prepared[i],"acknowledged":m.acknowledged[i],"not_sent":m.not_sent[i],"reconciled":m.reconciled[i],
                 "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
-                "last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
+                "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":admission_budget(&m.persist_latency[i],&m.post_latency[i])/1_000_000,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})})})
     }
     fn invalidate(&mut self){
@@ -121,12 +122,12 @@ impl FastOwner{
     }
     fn launch_snapshot(&mut self,private:&watch::Receiver<Status>){
         if self.refresh.is_some()||Instant::now()<self.next_refresh{return}
-        let reader=self.reader.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
+        let reader=self.reader.clone();let writer=self.writer.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
         let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
         self.last_refresh_start=Instant::now();
         self.next_refresh=self.last_refresh_start+REFRESH;
         self.refresh=Some(tokio::task::spawn_local(async move{
-            let (available,lanes)=reader.snapshot_pair(flat).await?;
+            let (available,lanes)=reader.snapshot_pair_with_transport(flat,writer.market_transport()).await?;
             let finished=crate::journal::utc_ns()?;
             if epoch(*ws.borrow())!=ep{return Err("account_epoch_changed".into())}
             Ok(Snapshot{available,lanes,market:reader.market_state(),orders:reader.active_order_ids(),epoch:ep,generation,finished})
@@ -149,6 +150,7 @@ impl FastOwner{
             if self.posts[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
                 let (start,h)=self.posts[i].take().unwrap();let result=h.await?;
                 self.metrics.post_ack_ms[i]=start.elapsed().as_millis() as u64;
+                if matches!(result,Ok(Submission::Acknowledged{..})){self.metrics.post_latency[i].push(self.metrics.post_ack_ms[i]);}
                 if matches!(result,Ok(Submission::Acknowledged{..})){submitted=true;self.metrics.acknowledged[i]+=1;}
                 if self.state.clear_proven_unsent(a)?{self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();}
                 self.retry[i]=Instant::now();
@@ -159,7 +161,7 @@ impl FastOwner{
                 self.metrics.reconcile_ms[i]=start.elapsed().as_millis() as u64;
                 match result{
                     Ok(e)=>match self.state.reconcile_verified(a,&e,crate::journal::utc_ns()?)?{
-                        Outcome::Reconciled=>{self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
+                        Outcome::Reconciled=>{self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
                         Outcome::Wait=>{},
                         _=>{self.invalidate();return Ok(Cycle::Halted)}
                     },
@@ -182,7 +184,7 @@ impl FastOwner{
             match h.await?{
                 Ok(s)=>{
                     self.metrics.last_snapshot_ms=s.finished.saturating_sub(s.lanes[0].3)/1_000_000;
-                    self.metrics.snapshot_success+=1;self.last_snapshot_error=None;self.failures=0;
+                    self.metrics.snapshot_latency.push(self.metrics.last_snapshot_ms);self.metrics.snapshot_success+=1;self.last_snapshot_error=None;self.failures=0;
                     if s.valid(crate::journal::utc_ns()?,epoch(*private.borrow()),self.generation){self.cache=Some(s);}
                 },
                 Err(e)=>{
@@ -245,11 +247,14 @@ impl FastOwner{
             let deadline=s.deadline().min(m.signal.binance.exchange_ns.saturating_add(MAX_AGE_NS)).min(m.signal.delta.exchange_ns.saturating_add(MAX_AGE_NS)).min(market_at_ns.saturating_add(MAX_AGE_NS));
             self.state.shared_signal(a,Some(m.signal.binance),Some(m.signal.delta),now)?;
             let persist=Instant::now();
-            let Some(p)=self.state.prepare_bounded(a,evidence,now,&id,deadline,MIN_POST_BUDGET)?else{continue};
+            let budget=if entry(decision){admission_budget(&self.metrics.persist_latency[i],&self.metrics.post_latency[i])}else{100_000_000};
+            if now.saturating_add(budget)>deadline.min(preview.valid_until_ns){self.metrics.budget_rejected[i]+=1;continue}
+            let Some(p)=self.state.prepare_bounded(a,evidence,now,&id,deadline,budget)?else{continue};
             let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
             self.metrics.prepared[i]+=1;self.metrics.cache_admission[i]+=1;
             self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(self.candidate_since[i])/1_000_000;
             self.metrics.persist_ms[i]=persist.elapsed().as_millis() as u64;
+            self.metrics.persist_latency[i].push(self.metrics.persist_ms[i]);self.metrics.prepare_latency[i].push(self.metrics.signal_to_prepare_ms[i]);
             let writer=self.writer.clone();let latest=latest.clone();let ws=private.clone();let ep=s.epoch;
             self.posts[i]=Some((Instant::now(),tokio::task::spawn_local(async move{
                 let guard=||{
