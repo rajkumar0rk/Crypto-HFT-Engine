@@ -86,12 +86,17 @@ impl Owner{
     /// all orders are resolved, and no fresh entry candidate exists. A periodic
     /// full check and every private-account notification still force the full
     /// path. The idle result never supplies order-admission evidence.
-    pub async fn scheduled_cycle(&mut self,markets:impl Fn()->[Option<Market>;2],id:&str,force_full:bool)->R<Cycle>{
+    pub async fn scheduled_cycle(&mut self,markets:impl Fn()->[Option<Market>;2],id:&str,force_full:bool,wake:impl std::future::Future<Output=()>)->R<Cycle>{
         let now=crate::journal::utc_ns()?;
         let current=markets();
         if !force_full&&idle_eligible(&self.state,current,now){
             self.state.invalidate_recovery();
-            self.backend.reader.idle_flat_snapshot().await?;
+            // Cancelling only the GET-only idle probe is safe. Never cancel an
+            // admission or a pending reconciliation to chase a new signal.
+            tokio::select!{
+                r=self.backend.reader.idle_flat_snapshot()=>r?,
+                _=wake=>return run_cycle(&mut self.state,&mut self.backend,markets,id,crate::journal::utc_ns).await,
+            }
             // Do not consume a candidate using the idle snapshot. The next
             // iteration runs the full verification and reloads fresh quotes.
             let now=crate::journal::utc_ns()?;

@@ -20,7 +20,8 @@ impl Publisher{
     fn publish(&mut self,payload:Payload,now:u64,changed:bool){
         if !changed&&now.saturating_sub(self.last_ns)<REFRESH_NS{return}
         self.last_ns=now;
-        if let Ok(v)=serde_json::to_vec(&Packet{sent_ns:now,payload}){
+        let Ok(sent_ns)=crate::journal::utc_ns()else{return};
+        if let Ok(v)=serde_json::to_vec(&Packet{sent_ns,payload}){
             if v.len()<=MAX_PACKET{let _=self.socket.send_to(&v,&self.target);}
         }
     }

@@ -1,0 +1,45 @@
+name: Deploy real-time signal IPC publishers
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/collector-signal-ipc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Test and build checkpoint-only collector
+        run: |
+          cargo test
+          cargo build --release --bin crypto-hft-engine --bin demo-market-monitor
+          bash -n deploy/vps/live.sh
+          mkdir package
+          cp target/release/crypto-hft-engine target/release/demo-market-monitor deploy/vps/live.sh package/
+          (cd package && sha256sum crypto-hft-engine demo-market-monitor live.sh > SHA256SUMS)
+          tar -czf collector.tar.gz -C package .
+      - name: Cut over collector without changing Demo service or deleting history
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/data/native-paper/active"'
+          scp "${opts[@]}" collector.tar.gz "$VPS_USER@$VPS_HOST:.hft-checkpoint-only-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" < deploy/vps/collector-signal-ipc.sh

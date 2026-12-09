@@ -183,7 +183,12 @@ async fn run(root:&Path)->R<()>{
         let force_full=last_full_check.elapsed()>=Duration::from_secs(60)||last_account_epoch!=Some(epoch);
         let before=markets(&ipc.latest.borrow());
         let candidate_before=before.map(|m|m.map(|m|m.signal.evaluate().flat));
-        let result=owner.scheduled_cycle(||markets(&ipc.latest.borrow()),&id,force_full).await;
+        let mut wake_rx=ipc.latest.clone();
+        let wake=async move{loop{
+            if markets(&wake_rx.borrow()).iter().flatten().any(|m|m.signal.evaluate().flat!=Action::Hold){return}
+            if wake_rx.changed().await.is_err(){std::future::pending::<()>().await;}
+        }};
+        let result=owner.scheduled_cycle(||markets(&ipc.latest.borrow()),&id,force_full,wake).await;
         let after=markets(&ipc.latest.borrow());
         let candidate_after=after.map(|m|m.map(|m|m.signal.evaluate().flat));
         if candidate_before.iter().chain(candidate_after.iter()).any(|a|a.is_some_and(|a|a!=Action::Hold)){
