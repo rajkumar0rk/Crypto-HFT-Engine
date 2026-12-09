@@ -212,10 +212,18 @@ pub(crate) async fn reconcile_ack(t:&Testnet,account:u64,product:Product,i:&Inte
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
     let(e,oid)=order(&v,i,account,product.asset)?;
     if ack.is_some_and(|id|id!=oid){return Err("reconcile_ack_id_mismatch".into())}
-    let f=all(t,"/v2/fills",&format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,now/1000)).await.map_err(|_|"reconcile_fills_request_failed")?;
-    let receipts=fills(&f,i,&e,oid,product.asset)?;
+    // Terminal order is already verified. Fetch receipts and the first
+    // real-time position concurrently; keep the second position read after
+    // the margin/protection checks. Use the post-order clock for the fill
+    // window so a just-completed fill is not excluded by the earlier clock.
+    let end_us=crate::journal::utc_ns()?/1000;
+    let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
     let q=format!("?product_id={}",product.id);
-    let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_position_request_failed")?)?;
+    let (f,p)=tokio::try_join!(
+        async{all(t,"/v2/fills",&fq).await.map_err(|_|"reconcile_fills_request_failed")},
+        async{t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_position_request_failed")})?;
+    let receipts=fills(&f,i,&e,oid,product.asset)?;
+    let actual=position(&p)?;
     let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
     if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
     let margin_query=format!("?product_ids={}",product.id);

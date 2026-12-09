@@ -14,6 +14,11 @@ const ASSETS:[Asset;2]=[Asset::Btc,Asset::Eth];
 const MIN_POST_BUDGET:u64=100_000_000;
 const REFRESH:Duration=Duration::from_millis(1500);
 const RETRY:Duration=Duration::from_millis(500);
+fn retry_delay(failures:u32,urgent:bool)->Duration{
+    // Keep the bounded background polling cadence for fresh signals or
+    // owned exposure; exponential delay is useful only when completely idle.
+    if urgent{REFRESH}else{Duration::from_secs(1u64<<failures.min(3))}
+}
 type Epoch=(u64,u64,u64,bool,bool);
 fn epoch(s:Status)->Epoch{(s.notifications,s.reconnects,s.gaps,s.authenticated,s.fresh_transport(crate::status::unix_ms()))}
 fn pos(l:&Lane)->Option<Side>{l.position()}
@@ -74,7 +79,7 @@ pub struct FastOwner{
     cache:Option<Snapshot>,refresh:Option<JoinHandle<R<Snapshot>>>,
     posts:[Option<(Instant,JoinHandle<R<Submission>>)>;2],
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
-    retry:[Instant;2],next_refresh:Instant,failures:u32,generation:u64,last_epoch:Option<Epoch>,
+    retry:[Instant;2],next_refresh:Instant,last_refresh_start:Instant,failures:u32,generation:u64,last_epoch:Option<Epoch>,
     last_snapshot_error:Option<String>,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],price_rejected_episode:[bool;2],
 }
 impl FastOwner{
@@ -82,7 +87,7 @@ impl FastOwner{
         let old=Owner::connect(dir).await?;
         let now=Instant::now();
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
-            cache:None,refresh:None,posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:now,
+            cache:None,refresh:None,posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:now,last_refresh_start:now-REFRESH,
             failures:0,generation:0,last_epoch:None,last_snapshot_error:None,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
@@ -118,7 +123,8 @@ impl FastOwner{
         if self.refresh.is_some()||Instant::now()<self.next_refresh{return}
         let reader=self.reader.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
         let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
-        self.next_refresh=Instant::now()+REFRESH;
+        self.last_refresh_start=Instant::now();
+        self.next_refresh=self.last_refresh_start+REFRESH;
         self.refresh=Some(tokio::task::spawn_local(async move{
             let (available,lanes)=reader.snapshot_pair(flat).await?;
             let finished=crate::journal::utc_ns()?;
@@ -182,7 +188,7 @@ impl FastOwner{
                 Err(e)=>{
                     self.cache=None;self.state.invalidate_recovery();
                     if e.to_string()=="account_epoch_changed"{self.metrics.snapshot_invalidated+=1;}
-                    else{self.metrics.snapshot_failure+=1;self.last_snapshot_error=Some(e.to_string());self.failures=self.failures.saturating_add(1);self.next_refresh=Instant::now()+Duration::from_secs(1u64<<self.failures.min(3));}
+                    else{self.metrics.snapshot_failure+=1;self.last_snapshot_error=Some(e.to_string());self.failures=self.failures.saturating_add(1);let urgent=self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some());self.next_refresh=Instant::now()+retry_delay(self.failures,urgent);}
                 }
             }
         }
@@ -192,6 +198,11 @@ impl FastOwner{
             self.last_actions[i]=next;
         }
         let Some(s)=self.cache.filter(|s|s.valid(now,epoch(*private.borrow()),self.generation))else{
+            // A newly observed actionable signal must not wait through an
+            // idle error backoff. Never extend expired evidence or exceed
+            // the configured minimum interval between request batches.
+            let urgent=self.last_actions.iter().any(|a|*a!=Action::Hold)||self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some());
+            if urgent&&self.last_refresh_start.elapsed()>=REFRESH{self.next_refresh=self.next_refresh.min(Instant::now());}
             self.launch_snapshot(private);
             return Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else{Cycle::WaitingForRecovery})
         };
@@ -264,6 +275,10 @@ impl FastOwner{
 #[cfg(test)]mod tests{
     use super::*;
     fn q(bid:i64,ask:i64,t:u64)->crate::Quote{crate::Quote{bid,ask,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1}}
+    #[test]fn urgent_retry_is_bounded_and_does_not_inherit_idle_backoff(){
+        assert_eq!(retry_delay(10,false),Duration::from_secs(8));
+        assert_eq!(retry_delay(10,true),REFRESH);
+    }
     #[test]fn snapshot_never_extends_age_or_survives_account_change(){
         let t=10_000_000_000;let ep=(1,2,0,true,true);
         let s=Snapshot{available:100_000_000,lanes:[(0,false,true,t);2],market:[("operational",t);2],orders:[None;2],epoch:ep,generation:5,finished:t+100};
