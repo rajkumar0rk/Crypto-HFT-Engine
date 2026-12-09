@@ -107,7 +107,7 @@ pub struct FastOwner{
     posts:[Option<(Instant,JoinHandle<R<Submission>>)>;2],
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
     retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
-    last_snapshot_error:Option<String>,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],price_rejected_episode:[bool;2],
+    last_snapshot_error:Option<String>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],price_rejected_episode:[bool;2],
 }
 impl FastOwner{
     pub async fn connect(dir:&Path)->R<Self>{
@@ -115,7 +115,7 @@ impl FastOwner{
         let now=Instant::now();
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
             cache:None,parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
-            failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
+            failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
     pub fn product(&self,a:Asset)->Product{self.reader.product_for(a)}
@@ -129,7 +129,7 @@ impl FastOwner{
     pub fn report(&self)->Value{
         let m=&self.metrics;
         json!({"architecture":"independent_network_lanes_single_durable_coordinator",
-            "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some()})).collect::<Vec<_>>(),"snapshot_ready_transitions":m.snapshot_ready_transitions,"latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
+            "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some()})).collect::<Vec<_>>(),"snapshot_ready_transitions":m.snapshot_ready_transitions,"evidence_ready_fraction":if self.observed_ns>0{Some(self.ready_ns as f64/self.observed_ns as f64)}else{None},"snapshot_counter_semantics":"successful evidence compositions versus failed individual groups; use per-group rates for failure comparisons","latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
             "snapshot_refresh_min_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
@@ -249,6 +249,9 @@ impl FastOwner{
             if !was_ready{self.metrics.snapshot_ready_transitions+=1;}
             self.last_snapshot_error=None;
         }else{self.state.invalidate_recovery();}
+        let tick=Instant::now();let elapsed=tick.duration_since(self.last_ready_sample).as_nanos().min(u64::MAX as u128) as u64;
+        self.observed_ns=self.observed_ns.saturating_add(elapsed);if self.previous_ready{self.ready_ns=self.ready_ns.saturating_add(elapsed);}
+        self.previous_ready=self.cache.is_some();self.last_ready_sample=tick;
         let now=crate::journal::utc_ns()?;let markets=market_at(&latest.borrow(),now);
         for a in ASSETS{let i=index(a);let next=markets[i].map(|m|action(m,&self.state.runtime().demo[i])).unwrap_or(Action::Hold);
             if next!=self.last_actions[i]{self.price_rejected_episode[i]=false;self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;if next!=Action::Hold{self.metrics.candidates[i]+=1;}}

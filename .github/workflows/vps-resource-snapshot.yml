@@ -135,6 +135,8 @@ jobs:
           v=json.loads((p/"data/demo-execution-status.json").read_text())
           print("CONCURRENT_RUNTIME_NOW",json.dumps({k:v.get(k) for k in ("state","diagnostic","orders_enabled","private_ws_authenticated","execution_pipeline","latency_paper_shadow","lanes","accounting")}))
           print("CONCURRENT_STATUS_AGE_SECONDS",round((time.time_ns()-v["updated_ns"])/1e9,3))
+          ep=v.get("execution_pipeline",{})
+          print("EVIDENCE_GROUP_HEALTH",json.dumps({"ready_fraction":ep.get("evidence_ready_fraction"),"groups":ep.get("evidence_groups"),"assets":[{k:a.get(k) for k in ("asset","candidates","blocked_by_account_recovery","blocked_by_market_evidence","executable_price_rejections","freshness_budget_rejections","prepared","acknowledged","reconciled")} for a in ep.get("assets",[])]}))
           import re
           cycles=collections.Counter()
           errors=collections.Counter()
