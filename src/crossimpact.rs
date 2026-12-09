@@ -716,6 +716,15 @@ pub use grid::research_grid;
         assert_eq!(live.metrics.net,0.0);
     }
     #[test]fn no_approval_without_real_holdout(){let m=Model{version:VERSION,coefficients:[0.0;N],first:1,split:2,last:3,train_samples:100000,train_days:4,normal:Metrics::default(),approved:true,kind:Kind::CrossImpact,test_labels:0,paper_eligible:false,selected_hold_ns:None};assert!(!m.valid());}
+    #[test]fn revision_preserves_existing_account_and_can_restart(){
+        let mut l=open_trial(SEC);l.trial=None;l.metrics.trades=32;l.metrics.net=-1.589701589;
+        let old=l.model.clone().unwrap();assert!(!old.qualified());assert!(!l.enabled());
+        let mut m=old.clone();m.last=10;m.normal.trades=20;m.normal.net=2.0;m.normal.stress=1.0;m.selected_hold_ns=Some(120*SEC);
+        assert!(l.install_validated_revision(m.clone()).unwrap());assert!(l.enabled());assert!(l.has_validated_revision());
+        assert_eq!(l.metrics.trades,32);assert_eq!(l.metrics.net,-1.589701589);
+        let mut l:Live=serde_json::from_slice(&serde_json::to_vec(&l).unwrap()).unwrap();
+        assert!(!l.install_validated_revision(m).unwrap());assert_eq!(l.metrics.trades,32);assert!(l.enabled());
+    }
     #[test]fn zero_trade_holdout_is_not_new_paper_evidence(){
         assert!(!paper_evidence(1000,500,&Metrics::default()));
         let mut m=Metrics{trades:20,net:1.0,stress:0.1,..Metrics::default()};assert!(paper_evidence(1000,500,&m));m.unresolved=1;assert!(!paper_evidence(1000,500,&m));
