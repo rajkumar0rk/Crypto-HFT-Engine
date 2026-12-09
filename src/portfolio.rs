@@ -15,6 +15,10 @@ pub struct Portfolio{
     #[serde(default)] research_revision:u64,
     #[serde(default)] candidate:Option<crate::crossimpact::Live>,
     #[serde(default)] additional:Vec<crate::crossimpact::Live>,
+    #[serde(default)] forward:Vec<crate::crossimpact::Forward>,
+    #[serde(default)] forward_depth_ok:u64,
+    #[serde(default)] forward_depth_invalid:u64,
+    #[serde(default)] forward_last_depth:u64,
     #[serde(default)] depth:crate::depth::Book,
     #[serde(default)] toxicity:crate::toxicity::Toxicity,
     lanes:Vec<Lane>,anchor:u64,quotes:[u64;3],last_quote:[Option<u64>;3],frames:[u64;4],gaps:[u64;4],events:u64,at:u64,eval:Hist,ingress:Hist
@@ -30,12 +34,12 @@ impl Portfolio{
         }
         let p=PaperConfig{capital_micro:p.capital_micro.checked_mul(2).ok_or("capital overflow")?,maker_fee_ppm:Some(236),..p};
         lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,missing_funding:0,estimated_funding:0,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
-        Ok(Self{funding:FundingClock::default(),retired:false,research_revision:0,candidate:None,additional:vec![],depth:crate::depth::Book::default(),toxicity:crate::toxicity::Toxicity::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
+        Ok(Self{funding:FundingClock::default(),retired:false,research_revision:0,candidate:None,additional:vec![],forward:vec![],forward_depth_ok:0,forward_depth_invalid:0,forward_last_depth:0,depth:crate::depth::Book::default(),toxicity:crate::toxicity::Toxicity::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8],now:u64)->R<()>{
         if at<self.at{return Err("non-monotonic portfolio input".into());}
         let start=Instant::now();
-        let decoded=if self.additional.iter().any(|c|c.enabled()&&c.kind().needs_depth()){crate::rawpaper::decode_depth(source,at,data,&mut self.depth)?}else{crate::rawpaper::decode(source,at,data)?};
+        let decoded=if !self.forward.is_empty()||self.additional.iter().any(|c|c.enabled()&&c.kind().needs_depth()){crate::rawpaper::decode_depth(source,at,data,&mut self.depth)?}else{crate::rawpaper::decode(source,at,data)?};
         self.settle_before(at)?;
         self.at=at;self.events+=1;
         if data.is_empty(){self.gaps[source as usize]+=1;}else{self.frames[source as usize]+=1;}
@@ -57,6 +61,10 @@ impl Portfolio{
         for c in self.candidate.iter_mut().chain(self.additional.iter_mut()){
             let before=c.recovery_marker();c.apply(self.anchor,at,&decoded)?;
             if before!=c.recovery_marker(){self.research_revision=self.research_revision.saturating_add(1);}
+        }
+        if !self.forward.is_empty(){
+            match &decoded{Decoded::Depth(Some(_))=>{self.forward_depth_ok+=1;self.forward_last_depth=at;},Decoded::Depth(None)=>{self.forward_depth_invalid+=1;self.forward_last_depth=0;},Decoded::Gap(0)=>self.forward_last_depth=0,_=>{}}
+            for f in &mut self.forward{let before=f.marker();f.apply(self.anchor,at,&decoded)?;if before!=f.marker(){self.research_revision=self.research_revision.saturating_add(1);}}
         }
         if self.retired{self.toxicity.apply(at,&decoded);}
         self.eval.add(start.elapsed().as_nanos().min(u64::MAX as u128)as u64);
@@ -113,6 +121,21 @@ impl Portfolio{
             self.candidate=Some(crate::crossimpact::Live::default());
         }
     }
+    pub fn enable_forward(&mut self){
+        for kind in crate::crossimpact::Kind::ALL{if !self.forward.iter().any(|f|f.kind()==kind){self.forward.push(crate::crossimpact::Forward::new(kind));}}
+        for f in &mut self.forward{f.reset_market();}
+        self.depth.reset();self.forward_last_depth=0;
+    }
+    pub fn checkpoint_json(&self,raw:bool)->R<String>{
+        if raw||self.forward.is_empty(){return Ok(serde_json::to_string(self)?)}
+        let mut v=serde_json::to_value(self)?;
+        // Preserve all order/position/ledger state; exclude rolling books and
+        // feature history. Restart always performs explicit gap/warmup.
+        v["depth"]=serde_json::to_value(crate::depth::Book::default())?;
+        for key in ["candidate"]{if let Some(c)=v[key].as_object_mut(){c.remove("features");let kind=c.get("kind").cloned().unwrap_or(json!("CrossImpact"));c.insert("features".into(),json!({"history":[[],[],[]],"last_sample":null,"kind":kind}));}}
+        if let Some(a)=v["additional"].as_array_mut(){for c in a{let kind=c["kind"].clone();c["features"]=json!({"history":[[],[],[]],"last_sample":null,"kind":kind});}}
+        Ok(serde_json::to_string(&v)?)
+    }
     pub fn load_candidate(&mut self,data:&std::path::Path)->R<()>{
         if !self.retired{return Ok(());}
         if self.candidate.is_none(){self.candidate=Some(crate::crossimpact::Live::new(crate::crossimpact::Kind::CrossImpact));}
@@ -152,8 +175,9 @@ impl Portfolio{
         let retired_count=if self.retired{rows.len()}else{0};
         let retired_rows=if self.retired{rows.clone()}else{vec![]};
         let rows=if self.retired{self.candidate.iter().chain(self.additional.iter()).map(|c|c.report()).collect()}else{rows};
+        let forward=self.forward.iter().flat_map(|f|f.report(self.anchor.saturating_add(now))).collect::<Vec<_>>();
         let age=self.last_quote.map(|v|v.map(|t|now.saturating_sub(t)/1_000_000));
-        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows,"retired_configurations":retired_count,"retired_strategies":retired_rows,"active_paper_configurations":if self.retired{self.candidate.iter().chain(self.additional.iter()).filter(|c|c.enabled()).count()}else{21},"research_validation_required":self.retired,"toxicity_monitor":self.toxicity.report(now),"pending_research":[{"strategy":"inventory-aware-market-making","reason":"inventory skew, multi-order maker queue/cancel and adverse-selection validation required"},{"strategy":"cross-asset-lead-lag","reason":"synchronized ETH feeds and validation required"},{"strategy":"spot-futures-basis-arbitrage","reason":"executable spot quote, cash/borrow and two-leg fills required"},{"strategy":"funding-rate-arbitrage","reason":"verified funding settlements and simultaneous two-leg execution required"}]})
+        json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows,"forward_strategies":forward,"forward_mode":!self.forward.is_empty(),"forward_market_data_persisted":false,"forward_active_configurations":self.forward.iter().map(|f|f.active()).sum::<usize>(),"forward_depth":{"valid":self.forward_depth_ok,"invalid":self.forward_depth_invalid,"age_ms":if self.forward_last_depth>0{Some(now.saturating_sub(self.forward_last_depth)/1_000_000)}else{None}},"retired_configurations":retired_count,"retired_strategies":retired_rows,"active_paper_configurations":if self.retired{self.candidate.iter().chain(self.additional.iter()).filter(|c|c.enabled()).count()}else{21},"research_validation_required":self.retired,"toxicity_monitor":self.toxicity.report(now),"pending_research":[{"strategy":"inventory-aware-market-making","reason":"inventory skew, multi-order maker queue/cancel and adverse-selection validation required"},{"strategy":"cross-asset-lead-lag","reason":"synchronized ETH feeds and validation required"},{"strategy":"spot-futures-basis-arbitrage","reason":"executable spot quote, cash/borrow and two-leg fills required"},{"strategy":"funding-rate-arbitrage","reason":"verified funding settlements and simultaneous two-leg execution required"}]})
     }
 }
 #[cfg(test)]mod tests{

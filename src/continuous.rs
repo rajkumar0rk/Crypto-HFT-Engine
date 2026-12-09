@@ -182,6 +182,25 @@ fn writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,root:PathBuf,status_path:Path
 // No raw frames are sent to this writer. Native Lead-Lag paper state and
 // Demo order state have independent durable event journals; research portfolio
 // counters and indicators recover from the last checkpoint plus an explicit gap.
+fn persist_forward_receipts(data:&Path,serialized:&str)->io::Result<()>{
+    let v:serde_json::Value=serde_json::from_str(serialized).map_err(io::Error::other)?;
+    let Some(families)=v["forward"].as_array()else{return Ok(())};
+    if families.is_empty(){return Ok(())}
+    let dir=data.join("forward-trades");fs::create_dir_all(&dir)?;
+    for f in families{
+        let kind=f["kind"].as_str().filter(|x|x.bytes().all(|b|b.is_ascii_alphabetic())).ok_or_else(||io::Error::other("invalid forward family"))?;
+        for a in f["accounts"].as_array().ok_or_else(||io::Error::other("missing forward accounts"))?{
+            let r=&a["last_receipt"];if r.is_null(){continue}
+            let mode=a["mode"].as_str().filter(|x|matches!(*x,"Taker"|"MakerEntry")).ok_or_else(||io::Error::other("invalid forward mode"))?;
+            let seq=r["seq"].as_u64().filter(|n|*n>0).ok_or_else(||io::Error::other("invalid forward receipt sequence"))?;
+            let path=dir.join(format!("{kind}-{mode}-{seq:012}.json"));
+            let body=serde_json::json!({"strategy":kind,"mode":mode,"trade":r});
+            if path.exists(){let old:serde_json::Value=serde_json::from_reader(File::open(&path)?).map_err(io::Error::other)?;if old!=body{return Err(io::Error::other("forward receipt collision"));}}
+            else{status::durable_write(&path,body.to_string().as_bytes())?;}
+        }
+    }
+    Ok(())
+}
 fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,status_path:PathBuf,budget:u64,stop:Arc<AtomicBool>)->io::Result<u64>{
     let mut last_capacity=Instant::now();
     while let Some(item)=rx.blocking_recv(){
@@ -190,6 +209,7 @@ fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,st
                 let checkpoint=format!("{{\"version\":{},\"run\":{},\"index\":0,\"offset\":0,\"portfolio\":{}}}",CHECKPOINT_ONLY_VERSION,
                     serde_json::to_string(&run).map_err(io::Error::other)?,serialized);
                 status::durable_write(&data.join("portfolio-checkpoint.json"),checkpoint.as_bytes())?;
+                persist_forward_receipts(&data,&serialized)?;
                 status::atomic_write(&status_path,&body)?;
                 if last_capacity.elapsed()>=Duration::from_secs(60){
                     if !capacity(&data,budget)?{stop.store(true,Ordering::Release);}
@@ -199,6 +219,7 @@ fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,st
             Item::DurableResearch(serialized,ack)=>{
                 let checkpoint=format!("{{\"version\":{},\"run\":{},\"index\":0,\"offset\":0,\"portfolio\":{}}}",CHECKPOINT_ONLY_VERSION,serde_json::to_string(&run).map_err(io::Error::other)?,serialized);
                 status::durable_write(&data.join("portfolio-checkpoint.json"),checkpoint.as_bytes())?;
+                persist_forward_receipts(&data,&serialized)?;
                 let _=ack.send(());
             }
             Item::Frame(_)=>return Err(io::Error::other("raw frame sent to checkpoint-only writer")),
@@ -246,6 +267,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     portfolio.enable_funding(offset);
     if std::env::var("HFT_RETIRE_EXPERIMENTS").as_deref()==Ok("1"){portfolio.retire_experiments(offset);}
     portfolio.load_candidate(data)?;
+    if !record_raw&&std::env::var("HFT_FORWARD_PAPER").as_deref()==Ok("1"){portfolio.enable_forward();}
     let run=format!("live-{boot}");
     let root=data.join("live").join(&run);
     if record_raw{fs::create_dir_all(&root)?;File::open(root.parent().unwrap())?.sync_all()?;File::open(data)?.sync_all()?;}
@@ -257,7 +279,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
         std::thread::spawn(move||if record_raw{writer(disk_rx,data,root,path,anchor,rotate_secs*1_000_000_000,budget,stop)}else{checkpoint_only_writer(disk_rx,data,run,path,budget,stop)})};
     let mut initial=portfolio.snapshot(&run,"recovering",offset);
     initial["raw_tick_recording"]=record_raw.into();
-    send(&disk_tx,Item::Status(initial.to_string(),serde_json::to_string(&portfolio)?)).await?;
+    send(&disk_tx,Item::Status(initial.to_string(),portfolio.checkpoint_json(record_raw)?)).await?;
     let (tx,mut rx)=mpsc::channel(QUEUE);let mut tasks=spawn_sources(start.clone(),tx);
     let paper_dir=data.join("native-paper");
     let mut leadlag=if paper_dir.exists(){crate::leadlag::Observer::open_paper(&paper_dir)?}else{crate::leadlag::Observer::default()};
@@ -296,7 +318,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
                     if let Err(e)=record_signal_sample(data,&snapshot,now_ms){eprintln!("signal sample storage unavailable: {}",e.kind());}
                     last_sample=now_ms;
                 }
-                if let Err(e)=send(&disk_tx,Item::Status(snapshot.to_string(),serde_json::to_string(&portfolio)?)).await{break Err(e);}
+                if let Err(e)=send(&disk_tx,Item::Status(snapshot.to_string(),portfolio.checkpoint_json(record_raw)?)).await{break Err(e);}
             }
             f=rx.recv()=>{
                 let Some(mut f)=f else{break Err("raw source queue closed".into());};
@@ -308,7 +330,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
                 if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){break Err(e);}
                 if !record_raw&&revision!=portfolio.research_revision(){
                     let (ack,done)=tokio::sync::oneshot::channel();
-                    if let Err(e)=send(&disk_tx,Item::DurableResearch(serde_json::to_string(&portfolio)?,ack)).await{break Err(e);}
+                    if let Err(e)=send(&disk_tx,Item::DurableResearch(portfolio.checkpoint_json(record_raw)?,ack)).await{break Err(e);}
                     if !matches!(tokio::time::timeout(Duration::from_secs(5),done).await,Ok(Ok(()))){break Err("research transition checkpoint failed".into());}
                 }
                 if record_raw{if let Err(e)=send(&disk_tx,Item::Frame(f)).await{break Err(e);}}
@@ -331,7 +353,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     let mut final_status=portfolio.snapshot(&run,state,offset.saturating_add(feed::ns(&start)));
     final_status["raw_tick_recording"]=record_raw.into();
     final_status["native_leadlag"]=leadlag.report(anchor.saturating_add(offset.saturating_add(feed::ns(&start))));
-    let _=send(&disk_tx,Item::Status(final_status.to_string(),serde_json::to_string(&portfolio)?)).await;
+    let _=send(&disk_tx,Item::Status(final_status.to_string(),portfolio.checkpoint_json(record_raw)?)).await;
     let _=send(&disk_tx,Item::Finish).await;drop(disk_tx);
     let segments=disk.join().map_err(|_|"journal writer panic")??;
     if record_raw{status::atomic_write(&root.join("final-status.json"),&final_status.to_string())?;}
