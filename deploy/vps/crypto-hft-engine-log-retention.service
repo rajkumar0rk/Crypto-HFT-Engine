@@ -1,0 +1,10 @@
+[Unit]
+Description=Rotate HFT application diagnostic logs (7 days)
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 %h/.local/share/crypto-hft-engine/bin/rotate-application-logs.py %h/.local/share/crypto-hft-engine/logs
+Nice=15
+CPUQuota=10%
+MemoryMax=48M
+UMask=0077
+NoNewPrivileges=yes

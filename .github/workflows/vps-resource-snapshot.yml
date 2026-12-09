@@ -54,7 +54,7 @@ jobs:
           root="$HOME/.local/share/crypto-hft-engine"
           echo COLLECTOR_FAILURE
           systemctl --user show crypto-hft-engine-collector.service -p Result -p ExecMainCode -p ExecMainStatus -p ExecMainStartTimestamp -p ExecMainExitTimestamp
-          journalctl --user -u crypto-hft-engine-collector.service -n 70 --no-pager -o cat | cut -c1-500
+          if [[ -f "$root/logs/crypto-hft-engine-collector.log" ]]; then tail -70 "$root/logs/crypto-hft-engine-collector.log" | cut -c1-500; else journalctl --user -u crypto-hft-engine-collector.service -n 70 --no-pager -o cat | cut -c1-500; fi
           echo COLLECTOR_CGROUP
           cg=$(systemctl --user show crypto-hft-engine-collector.service -p ControlGroup --value)
           if [ -n "$cg" ]; then cat "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || true; fi

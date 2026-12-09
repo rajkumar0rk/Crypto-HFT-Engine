@@ -156,4 +156,4 @@ def export(root):
     os.replace(tmp,target)
     return data
 if __name__=="__main__":
-    root=Path(sys.argv[1]);print(json.dumps(export(root),allow_nan=False))
+    root=Path(sys.argv[1]);s=export(root);print("DASHBOARD_EXPORT",json.dumps({"updated_ms":s["updated_ms"],"paper_history_counts":s.get("paper_history_counts"),"demo_state":s["demo"]["state"]}))

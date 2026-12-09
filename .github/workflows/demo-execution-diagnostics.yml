@@ -32,8 +32,25 @@ jobs:
           root="$HOME/.local/share/crypto-hft-engine"
           unit=crypto-hft-engine-demo-execution.service
           systemctl --user show "$unit" -p ActiveState -p SubState -p Result -p MainPID -p ExecMainCode -p ExecMainStatus -p NRestarts -p MemoryCurrent -p MemoryMax
-          journalctl --user -u "$unit" -n 80 --no-pager -o cat | grep -E '^DEMO_EXECUTION( state=|_FAILED|_STARTUP)' | tail -20 || true
-          journalctl --user -u "$unit" --since "10 minutes ago" --no-pager -o cat | python3 -c 'import collections,re,sys,json; rows=[x for x in sys.stdin if x.startswith("DEMO_EXECUTION state=")]; counts=collections.Counter(re.search(r"diagnostic=(\S+)",x).group(1) for x in rows if re.search(r"diagnostic=(\S+)",x)); print("RECENT_CYCLES",json.dumps({"total":len(rows),"diagnostics":counts}))'
+          if [[ -f "$root/logs/crypto-hft-engine-demo-execution.log" ]]; then
+            tail -80 "$root/logs/crypto-hft-engine-demo-execution.log" | grep -E '^DEMO_EXECUTION( (state|logged_ns)=|_FAILED|_STARTUP)' | tail -20 || true
+          else
+            journalctl --user -u "$unit" -n 80 --no-pager -o cat | grep -E '^DEMO_EXECUTION( state=|_FAILED|_STARTUP)' | tail -20 || true
+          fi
+          if [[ -f "$root/logs/crypto-hft-engine-demo-execution.log" ]]; then
+            python3 - "$root/logs" <<'PY'
+          import pathlib,sys,time,re,collections,json
+          p=pathlib.Path(sys.argv[1]);cut=time.time_ns()-600_000_000_000;counts=collections.Counter()
+          for f in p.glob("crypto-hft-engine-demo-execution.log*"):
+              if not f.is_file() or f.stat().st_mtime<time.time()-3600:continue
+              for line in f.open(errors="replace"):
+                  m=re.search(r"^DEMO_EXECUTION logged_ns=(\d+).* diagnostic=(\S+)",line)
+                  if m and int(m[1])>=cut:counts[m[2]]+=1
+          print("RECENT_CYCLES",json.dumps({"total":sum(counts.values()),"diagnostics":counts}))
+          PY
+          else
+            journalctl --user -u "$unit" --since "10 minutes ago" --no-pager -o cat | python3 -c 'import collections,re,sys,json; rows=[x for x in sys.stdin if x.startswith("DEMO_EXECUTION state=")]; counts=collections.Counter(re.search(r"diagnostic=(\S+)",x).group(1) for x in rows if re.search(r"diagnostic=(\S+)",x)); print("RECENT_CYCLES",json.dumps({"total":len(rows),"diagnostics":counts}))'
+          fi
           python3 - "$root" <<'PY'
           import json,sys,pathlib,time
           root=pathlib.Path(sys.argv[1])
