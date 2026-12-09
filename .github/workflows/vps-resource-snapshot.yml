@@ -129,6 +129,20 @@ jobs:
           v=json.loads((p/"data/demo-execution-status.json").read_text())
           print("CONCURRENT_RUNTIME_NOW",json.dumps({k:v.get(k) for k in ("state","diagnostic","orders_enabled","private_ws_authenticated","execution_pipeline","latency_paper_shadow","lanes","accounting")}))
           print("CONCURRENT_STATUS_AGE_SECONDS",round((time.time_ns()-v["updated_ns"])/1e9,3))
+          import re
+          cycles=collections.Counter()
+          errors=collections.Counter()
+          for f in (p/"logs").glob("crypto-hft-engine-demo-execution.log*"):
+              if not f.is_file() or f.stat().st_mtime<time.time()-14400:continue
+              for line in f.open(errors="replace"):
+                  m=re.search(r"^DEMO_EXECUTION logged_ns=(\d+) state=(\S+).*?diagnostic=(\S+)",line)
+                  if m and int(m[1])>=time.time_ns()-14400_000_000_000:
+                      cycles[m[2]]+=1
+                      if m[3]!="none":errors[m[3]]+=1
+          print("CONCURRENT_STATUS_DIAGNOSTICS",json.dumps({"last_four_hours_status_samples":cycles,"diagnostic_samples":errors}))
+          spread=next(x for x in cp["additional"] if x["kind"]=="Spread")
+          print("SPREAD_CURRENT",json.dumps({"closed":spread["metrics"]["trades"],"unresolved":spread["metrics"]["unresolved"],"net":spread["metrics"]["net"],"halted":spread["halted"],"recovered_exits":spread.get("recovered_exits",0)}))
+
           # Only accepted receipt-derived price, time, quantity and accounting.
           # Do not emit account identifiers, client IDs or raw private responses.
           open_legs={};closed={a:[] for a in ("BTC","ETH")}
