@@ -1,0 +1,60 @@
+name: Read-only historical paper recovery evidence
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/paper-recovery-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Inspect checkpoint and archive evidence
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'SH'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          python3 - "$root" <<'PY'
+          import pathlib,json,sys,datetime
+          root=pathlib.Path(sys.argv[1])
+          def spread(cp):
+              return next((c for c in cp["portfolio"].get("additional",[]) if c.get("kind")=="Spread"),None)
+          cp=json.loads((root/"data/portfolio-checkpoint.json").read_text());s=spread(cp)
+          m=s["metrics"];end=m["busy_until"]
+          print("HALT_EVIDENCE",json.dumps({"halt_utc":datetime.datetime.fromtimestamp(end/1e9,datetime.timezone.utc).isoformat(),"busy_until_ns":end,"trades":m["trades"],"unresolved":m["unresolved"],"net":m["net"],"trial_present":s["trial"] is not None}))
+          for p in sorted(root.glob("backup*/portfolio-checkpoint.json")):
+              try:c=json.loads(p.read_text());v=spread(c)
+              except (OSError,ValueError,KeyError):continue
+              if v is None:continue
+              a=v["metrics"];t=v.get("trial")
+              print("BACKUP_EVIDENCE",json.dumps({"backup":p.parent.name,"version":c["version"],"run":c["run"],"index":c["index"],"offset":c["offset"],"trades":a["trades"],"unresolved":a["unresolved"],"net":a["net"],"trial_present":t is not None,"entry_present":bool(t and t[0]["entry"]),"checkpoint_utc":datetime.datetime.fromtimestamp((c["portfolio"]["anchor"]+c["portfolio"]["at"])/1e9,datetime.timezone.utc).isoformat()}))
+          # Run directory names contain wall-clock start timestamps. Report
+          # coverage bounds and the nearest archive runs, not any raw payload.
+          runs=[]
+          for p in (root/"data/live").glob("live-*"):
+              try:start=int(p.name.removeprefix("live-"))
+              except ValueError:continue
+              segments=list(p.glob("*.done"))+list(p.glob("*.ready"))+list(p.glob("*.partial"))
+              if not segments:continue
+              last=max(x.stat().st_mtime_ns for x in segments)
+              runs.append((start,last,len(segments),p.name))
+          for start,last,n,name in sorted(runs,key=lambda x:abs(x[0]-end))[:5]:
+              print("ARCHIVE_RUN",json.dumps({"name":name,"start_ns":start,"last_segment_mtime_ns":last,"segments":n,"halt_inside_approximate_range":start<=end<=last}))
+          PY
+          SH
