@@ -196,9 +196,20 @@ impl Testnet{
         Ok(json!({"result":if set_leverage{"DEMO_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":true,"operator_must_confirm_isolated":false,"orders_submitted":0}))
     }
     pub(crate) async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
+        let started=std::time::Instant::now();
         let sample=self.latency.begin(&method,path);
-        let result=self.request_once(method,path,query,body).await;
+        let result=self.request_once(method.clone(),path,query,body).await;
         sample.finish(result.is_ok());
+        // Only retry a rapidly failed read, never a POST, HTTP rejection,
+        // rate-limit response or slow request. The caller's original
+        // snapshot deadline still bounds both attempts.
+        if method==Method::GET&&started.elapsed()<Duration::from_millis(150)&&result.as_ref().err().is_some_and(|e|matches!(e.to_string().as_str(),"testnet transport failure; order outcome may be unknown"|"testnet response interrupted")){
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let sample=self.latency.begin(&method,path);
+            let result=self.request_once(method,path,query,body).await;
+            sample.finish(result.is_ok());
+            return result
+        }
         result
     }
     pub(crate) fn latency_report(&self)->Value{self.latency.report()}

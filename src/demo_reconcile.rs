@@ -212,28 +212,31 @@ pub(crate) async fn reconcile_ack(t:&Testnet,account:u64,product:Product,i:&Inte
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
     let(e,oid)=order(&v,i,account,product.asset)?;
     if ack.is_some_and(|id|id!=oid){return Err("reconcile_ack_id_mismatch".into())}
-    // Terminal order is already verified. Fetch receipts and the first
-    // real-time position concurrently; keep the second position read after
-    // the margin/protection checks. Use the post-order clock for the fill
-    // window so a just-completed fill is not excluded by the earlier clock.
+    // Keep the complete position -> protection -> position bracket, but
+    // perform independent receipt pagination and wallet verification in
+    // parallel with it. No partial receipt or unchecked position may pass.
     let end_us=crate::journal::utc_ns()?/1000;
     let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
     let q=format!("?product_id={}",product.id);
-    let (f,p)=tokio::try_join!(
-        async{all(t,"/v2/fills",&fq).await.map_err(|_|"reconcile_fills_request_failed")},
-        async{t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_position_request_failed")})?;
-    let receipts=fills(&f,i,&e,oid,product.asset)?;
-    let actual=position(&p)?;
-    let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
-    if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
     let margin_query=format!("?product_ids={}",product.id);
     let order_query=format!("?product_ids={}&state=open,pending&page_size=100",product.id);
-    let (margined,orders,w)=tokio::try_join!(
-        async{t.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|"reconcile_margin_request_failed")},
-        async{t.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|"reconcile_active_orders_request_failed")},
-        async{t.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|"reconcile_wallet_request_failed")})?;
-    let protected=protection(&margined,&orders,product,account,actual)?;
+    let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
+    let (f,w,(actual,protected))=tokio::try_join!(
+        async{all(t,"/v2/fills",&fq).await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_fills_request_failed"))},
+        async{t.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_wallet_request_failed"))},
+        async{
+            let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_position_request_failed")?)?;
+            if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
+            let (margined,orders)=tokio::try_join!(
+                async{t.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|"reconcile_margin_request_failed")},
+                async{t.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|"reconcile_active_orders_request_failed")})?;
+            let protected=protection(&margined,&orders,product,account,actual)?;
+            Ok::<_,Box<dyn std::error::Error>>((actual,protected))
+        })?;
+    let receipts=fills(&f,i,&e,oid,product.asset)?;
     let available=wallet(&w,account)?;
+    // Keep a final independently observed position after the receipts and
+    // wallet have arrived, so long fill pagination cannot age out the bracket.
     let checked=position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_final_position_request_failed")?)?;
     if checked!=actual{return Err("position changed during reconciliation".into())}
     Ok(Evidence{order:e,exchange_order_id:oid,fills:receipts,actual_lots:actual,protection_verified:protected,isolated_verified:true,available_e8:available,observed_ns:crate::journal::utc_ns()?})
