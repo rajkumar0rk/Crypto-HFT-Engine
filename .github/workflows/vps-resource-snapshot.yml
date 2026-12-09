@@ -107,5 +107,24 @@ jobs:
                   except ValueError:continue
                   submissions[str(v.get("event","unknown"))]+=1
           print("DEMO_SUBMISSION_COUNTS",json.dumps(submissions))
+          import sqlite3,datetime
+          since=1796776378
+          paper={a:[] for a in ("BTC","ETH")}
+          with sqlite3.connect((p/"data/paper-history-index.sqlite3").resolve().as_uri()+"?mode=ro",uri=True,timeout=2) as db:
+              for asset,payload in db.execute("SELECT asset,payload FROM trades WHERE exit_at>=? ORDER BY exit_at",(since,)):
+                  x=json.loads(payload)
+                  if x["entry_at"]>=since:
+                      paper[asset].append({k:x.get(k) for k in ("entry_at","exit_at","side","entry","exit","net_usd","gross_usd","fees_usd","funding_usd")})
+          for a,rows in paper.items():
+              print("PAPER_SAME_WINDOW",a,json.dumps({"closed":len(rows),"wins":sum((x["net_usd"] or 0)>0 for x in rows),"known_net":sum(x["net_usd"] or 0 for x in rows),"unknown":sum(x["net_usd"] is None for x in rows),"gross":sum(x["gross_usd"] or 0 for x in rows),"fees":sum(x["fees_usd"] or 0 for x in rows),"trades":rows[-30:]}))
+          settlement=json.loads((p/"data/demo-settlement.json").read_text())
+          print("DEMO_SETTLED_TOTALS",json.dumps({a:{k:v.get(k) for k in ("closed_receipt_pairs","gross_e8","reported_commission_e8","funding_e8","posted_gst_e8","posted_net_e8")} for a,v in settlement.get("assets",{}).items()}))
+          print("DEMO_SETTLEMENT_AGE_SECONDS",round(time.time()-settlement["updated_ns"]/1e9,1))
+          audit=collections.Counter()
+          for f in (p/"logs").glob("crypto-hft-engine-demo-execution.log*"):
+              if not f.is_file():continue
+              for line in f.open(errors="replace"):
+                  if line.startswith("DEMO_SIGNAL_AUDIT before="):audit[line.strip()[:220]]+=1
+          print("SIGNAL_DECISIONS",json.dumps(audit.most_common(30)))
           PY
           SH
