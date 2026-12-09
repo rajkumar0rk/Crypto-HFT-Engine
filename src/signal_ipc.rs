@@ -105,7 +105,8 @@ impl Drop for Receiver{fn drop(&mut self){self.task.abort();let _=fs::remove_fil
         tx.production([Some(s),None],t);
         tokio::time::timeout(std::time::Duration::from_secs(1),rx.latest.changed()).await.unwrap().unwrap();
         assert_eq!(rx.latest.borrow().signals(crate::journal::utc_ns().unwrap())[0],Some(s));
-        assert!(rx.latest.borrow().signals(t+HEARTBEAT_NS+1)[0].is_none());
+        let sent=rx.latest.borrow().prod_ns;
+        assert!(rx.latest.borrow().signals(sent+HEARTBEAT_NS+1)[0].is_none());
         tx.production([None;2],crate::journal::utc_ns().unwrap());
         tokio::time::timeout(std::time::Duration::from_secs(1),rx.latest.changed()).await.unwrap().unwrap();
         assert!(rx.latest.borrow().signals(crate::journal::utc_ns().unwrap())[0].is_none());

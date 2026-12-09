@@ -2,7 +2,7 @@ name: Deploy real-time signal IPC publishers
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/collector-signal-ipc.yml']
+    paths: ['.github/workflows/collector-signal-ipc.yml', 'src/signal_ipc.rs', 'deploy/vps/collector-signal-ipc.sh']
   workflow_dispatch:
 permissions:
   contents: read
