@@ -75,7 +75,7 @@ pub struct FastOwner{
     posts:[Option<(Instant,JoinHandle<R<Submission>>)>;2],
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
     retry:[Instant;2],next_refresh:Instant,failures:u32,generation:u64,last_epoch:Option<Epoch>,
-    last_snapshot_error:Option<String>,metrics:Metrics,last_actions:[Action;2],
+    last_snapshot_error:Option<String>,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],price_rejected_episode:[bool;2],
 }
 impl FastOwner{
     pub async fn connect(dir:&Path)->R<Self>{
@@ -83,7 +83,7 @@ impl FastOwner{
         let now=Instant::now();
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
             cache:None,refresh:None,posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:now,
-            failures:0,generation:0,last_epoch:None,last_snapshot_error:None,metrics:Metrics::default(),last_actions:[Action::Hold;2]})
+            failures:0,generation:0,last_epoch:None,last_snapshot_error:None,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
     pub fn product(&self,a:Asset)->Product{self.reader.product_for(a)}
@@ -188,7 +188,7 @@ impl FastOwner{
         }
         let now=crate::journal::utc_ns()?;let markets=market_at(&latest.borrow(),now);
         for a in ASSETS{let i=index(a);let next=markets[i].map(|m|action(m,&self.state.runtime().demo[i])).unwrap_or(Action::Hold);
-            if next!=self.last_actions[i]&&next!=Action::Hold{self.metrics.candidates[i]+=1;}
+            if next!=self.last_actions[i]{self.price_rejected_episode[i]=false;self.candidate_since[i]=now;if next!=Action::Hold{self.metrics.candidates[i]+=1;}}
             self.last_actions[i]=next;
         }
         let Some(s)=self.cache.filter(|s|s.valid(now,epoch(*private.borrow()),self.generation))else{
@@ -229,7 +229,7 @@ impl FastOwner{
             if !price_guard(m,decision,product,preview.limit_micro,now){
                 // Count rejected evaluations once per distinct executable
                 // quote, rather than treating every timer tick as a trade.
-                self.metrics.price_rejected[i]+=1;continue
+                if !self.price_rejected_episode[i]{self.metrics.price_rejected[i]+=1;self.price_rejected_episode[i]=true;}continue
             }
             let deadline=s.deadline().min(m.signal.binance.exchange_ns.saturating_add(MAX_AGE_NS)).min(m.signal.delta.exchange_ns.saturating_add(MAX_AGE_NS)).min(market_at_ns.saturating_add(MAX_AGE_NS));
             self.state.shared_signal(a,Some(m.signal.binance),Some(m.signal.delta),now)?;
@@ -237,7 +237,7 @@ impl FastOwner{
             let Some(p)=self.state.prepare_bounded(a,evidence,now,&id,deadline,MIN_POST_BUDGET)?else{continue};
             let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
             self.metrics.prepared[i]+=1;self.metrics.cache_admission[i]+=1;
-            self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(m.signal.observed_ns)/1_000_000;
+            self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(self.candidate_since[i])/1_000_000;
             self.metrics.persist_ms[i]=persist.elapsed().as_millis() as u64;
             let writer=self.writer.clone();let latest=latest.clone();let ws=private.clone();let ep=s.epoch;
             self.posts[i]=Some((Instant::now(),tokio::task::spawn_local(async move{
@@ -253,7 +253,7 @@ impl FastOwner{
                 };
                 writer.submit_with_guard(a,&p,&lane,&dir,guard).await
             })));
-            println!("DEMO_STAGE asset={} stage=prepared signal_age_ms={} persist_ms={} snapshot_age_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],now.saturating_sub(at)/1_000_000);
+            println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={} snapshot_age_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],now.saturating_sub(at)/1_000_000);
             launched=true;
         }
         if launched{self.invalidate();}

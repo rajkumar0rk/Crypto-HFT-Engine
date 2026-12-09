@@ -37,6 +37,8 @@ pub mod demo_owner;
 #[cfg(feature="testnet-execution")]
 pub mod fast_demo_owner;
 #[cfg(feature="testnet-execution")]
+pub mod demo_latency_shadow;
+#[cfg(feature="testnet-execution")]
 pub mod demo_private;
 #[cfg(feature="testnet-execution")]
 pub mod execution;

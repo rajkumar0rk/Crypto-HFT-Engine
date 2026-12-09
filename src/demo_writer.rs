@@ -174,6 +174,16 @@ impl DemoWriter{
             std::fs::remove_dir_all(d).unwrap();
         }
     }
+    #[tokio::test]async fn guard_rejection_proves_no_post(){
+        let (p,mut l)=fixture(Asset::Btc);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
+        let mut m=Mock{calls:0,response:Some(ack(Asset::Btc,l.product_id))};
+        assert!(submit_guarded(&mut m,Asset::Btc,42,12,&p,&l,&d,||Ok(1),||false).await.is_err());
+        assert_eq!(m.calls,0);
+        let rows=std::fs::read_to_string(d.join("test-1.submission.jsonl")).unwrap();
+        let last:Value=serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"],"expired_before_post");
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[tokio::test]async fn timeout_and_foreign_ack_remain_unknown(){
         for response in [None,Some(ack(Asset::Btc,13))]{
             let (p,mut l)=fixture(Asset::Btc);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
