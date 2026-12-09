@@ -265,7 +265,7 @@ pub fn load_model(path:&Path)->R<Model>{
     if !m.valid(){return Err("model has not passed initial paper eligibility gate".into());}
     Ok(m)
 }
-#[derive(Default,Serialize,Deserialize)]
+#[derive(Clone,Default,Serialize,Deserialize)]
 pub struct Live{features:Features,model:Option<Model>,trial:Option<(Trial,i8)>,metrics:Metrics,halted:bool,#[serde(default)] kind:Kind,#[serde(default)] evaluations:u64,#[serde(default)] max_abs_forecast_bps:f64,#[serde(default)] halt_reason:Option<String>,#[serde(default)] recovery_pending:bool,#[serde(default)] recovery_exit:Option<Row>,#[serde(default)] recovered_exits:u64}
 impl Live{
     pub fn new(kind:Kind)->Self{Self{kind,features:Features{kind,..Features::default()},..Self::default()}}
@@ -402,14 +402,20 @@ impl Live{
            e.exit.exchange_ns>e.exit.received_ns||e.exit.received_ns-e.exit.exchange_ns>2*SEC||
            e.exit.bid<=0||e.exit.ask<e.exit.bid||e.exit.bid_size<SIZE_SCALE||e.exit.ask_size<SIZE_SCALE||
            entry.received_ns/(8*3600*SEC)!=e.exit.received_ns/(8*3600*SEC){return Err("historical exit evidence not fully accounted".into())}
-        self.metrics=e.pre_metrics;self.trial=Some(e.trial);self.halted=false;self.recovery_pending=true;self.features.clear();
-        self.recover_exit(e.exit);
-        if self.trial.is_some()||self.metrics.unresolved!=0{return Err("historical recovery did not close".into())}
+        let old_trades=self.metrics.trades;
+        let mut next=self.clone();
+        next.metrics=e.pre_metrics;next.trial=Some(e.trial);next.halted=false;next.recovery_pending=true;next.features.clear();
+        next.recover_exit(e.exit);
+        if next.trial.is_some()||next.metrics.unresolved!=0||next.metrics.trades!=old_trades+1{return Err("historical recovery did not close with complete accounting".into())}
+        *self=next;
         eprintln!("Historical paper exit reconstructed from verified archives; original halt audit retained");
         Ok(true)
     }
     pub(crate) fn restore_historical(&mut self,data:&Path)->R<bool>{self.import_recovery(&data.join("spread-recovery-evidence.json"))}
 }
+#[cfg(not(feature="testnet-execution"))]
+pub fn forensic_spread(_data:&Path,_output:&Path)->R<()>{Err("forensic replay requires checksum-enabled build".into())}
+#[cfg(feature="testnet-execution")]
 pub fn forensic_spread(data:&Path,output:&Path)->R<()>{
     let cp:Value=serde_json::from_reader(File::open(data.join("portfolio-checkpoint.json"))?)?;
     let old:Live=serde_json::from_value(cp["portfolio"]["additional"].as_array().ok_or("missing research lanes")?.iter().find(|v|v["kind"]=="Spread").ok_or("missing Spread lane")?.clone())?;
@@ -419,9 +425,10 @@ pub fn forensic_spread(data:&Path,output:&Path)->R<()>{
     let model=load_model(&model_path)?;
     let installed=fs::metadata(&model_path)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
     let model_last=model.last;
+    if old.model.as_ref().map(serde_json::to_vec).transpose()?!=Some(serde_json::to_vec(&model)?){return Err("frozen model differs from halted checkpoint".into())}
     let mut replay=Live::new(Kind::Spread);replay.install(model)?;
     let files=segments(data)?.into_iter().filter(|(run,_,_)|run.strip_prefix("live-").and_then(|x|x.parse::<u64>().ok()).is_some_and(|x|x>=installed&&x<=halt)).collect::<Vec<_>>();
-    if files.is_empty()||files.len()>180{return Err("complete replay range missing or exceeds bounded forensic budget".into())}
+    if files.is_empty()||files.len()>320{return Err("complete replay range missing or exceeds bounded forensic budget".into())}
     eprintln!("FORENSIC_START model_installed_ns={installed} halt_ns={halt} segments={}",files.len());
     let mut prev=None::<(String,u64)>;let mut last=0u64;let mut found=None::<(Metrics,(Trial,i8))>;let mut exit=None;
     for (run,index,path) in files{
@@ -442,13 +449,14 @@ pub fn forensic_spread(data:&Path,output:&Path)->R<()>{
         let mut head=[0u8;16];r.read_exact(&mut head)?;
         if &head[..8]!=b"HFTRAW01"{return Err("invalid archive header".into())}
         let anchor=u64::from_le_bytes(head[8..].try_into()?);
+        let mut digest=ring::digest::Context::new(&ring::digest::SHA256);digest.update(&head);
         let mut bytes=Vec::new();
         loop{
             let mut h=[0u8;13];if r.read(&mut h[..1])?==0{break}r.read_exact(&mut h[1..])?;
             let source=h[0];let at=u64::from_le_bytes(h[1..9].try_into()?);let utc=anchor.checked_add(at).ok_or("archive clock overflow")?;
             let len=u32::from_le_bytes(h[9..].try_into()?) as usize;
             if source>3||len>512*1024||utc<last{return Err("invalid archive sequence".into())}
-            bytes.resize(len,0);r.read_exact(&mut bytes)?;last=utc;
+            bytes.resize(len,0);r.read_exact(&mut bytes)?;last=utc;digest.update(&h);digest.update(&bytes);
             if let Some((_,(trial,_)))=&found{
                 if exit.is_none()&&source==0&&relevant(source,&bytes){
                     if let Decoded::Quote(Venue::Delta,q)=rawpaper::decode(source,at,&bytes)?{
@@ -464,6 +472,10 @@ pub fn forensic_spread(data:&Path,output:&Path)->R<()>{
             }
         }
         drop(r);if !child.wait()?.success(){return Err("archive decompression failed".into())}
+        let hash=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let expected=fs::read_to_string(path.join("raw.sha256"))?;
+        if expected.split_whitespace().next()!=Some(hash.as_str()){return Err("historical archive checksum mismatch".into())}
+        if index%25==0{eprintln!("FORENSIC_VERIFIED_SEGMENT {run} {index}");}
         if found.is_some()&&exit.is_some(){break}
     }
     let (pre_metrics,trial)=found.ok_or("historical halt evidence unavailable")?;
