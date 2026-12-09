@@ -434,12 +434,36 @@ pub fn forensic_spread(data:&Path,output:&Path)->R<()>{
     for (run,index,path) in files{
         let boot=run.strip_prefix("live-").ok_or("run name")?.parse::<u64>()?;
         if prev.as_ref().is_none_or(|(r,_)|r!=&run){
+            // The live collector deserializes its durable checkpoint at each
+            // restart. Reproduce the serialization boundary instead of
+            // carrying uninterrupted in-memory floating-point state.
+            if let Some((prior,_))=&prev{
+                let final_status=data.join("live").join(prior).join("final-status.json");
+                let saved=if final_status.is_file(){
+                    let v:Value=serde_json::from_reader(File::open(final_status)?)?;
+                    v["strategies"].as_array().and_then(|rows|rows.iter().find(|r|r["strategy"]=="statistical-spread-60s")).cloned()
+                }else{None};
+                eprintln!("FORENSIC_RUN_BOUNDARY run={prior} next_boot={boot} replay_metrics={} saved_final_report={}",
+                    serde_json::to_string(&replay.metrics)?,serde_json::to_string(&saved)?);
+                replay=serde_json::from_slice(&serde_json::to_vec(&replay)?)?;
+            }
             if index!=0{return Err("missing initial archived segment".into())}
             if boot==halt{
                 let t=replay.trial.clone().filter(|(t,_)|t.entry.is_some()).ok_or("replay did not reconstruct open trade at restart")?;
                 let pre=replay.metrics.clone();
                 replay.legacy_apply(0,boot,&Decoded::Gap(0))?;
-                if serde_json::to_vec(&replay.metrics)?!=serde_json::to_vec(&old.metrics)?{return Err("legacy replay metrics do not exactly match checkpoint".into())}
+                if serde_json::to_vec(&replay.metrics)?!=serde_json::to_vec(&old.metrics)?{
+                    let actual=serde_json::to_value(&replay.metrics)?;
+                    let expected=serde_json::to_value(&old.metrics)?;
+                    let mut differences=serde_json::Map::new();
+                    for (k,v) in expected.as_object().ok_or("metrics shape")?{
+                        if actual.get(k)!=Some(v){
+                            differences.insert(k.clone(),serde_json::json!({"checkpoint":v,"replay":actual.get(k)}));
+                        }
+                    }
+                    eprintln!("FORENSIC_METRIC_DIFFERENCES {}",serde_json::to_string(&differences)?);
+                    return Err("legacy replay metrics do not exactly match checkpoint".into())
+                }
                 found=Some((pre,t));
             }else if prev.is_some(){replay.legacy_apply(0,boot,&Decoded::Gap(0))?;}
         }else if prev.as_ref().is_some_and(|(_,i)|i+1!=index){return Err("missing archive segment".into())}

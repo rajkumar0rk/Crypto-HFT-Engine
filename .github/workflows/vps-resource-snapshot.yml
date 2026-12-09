@@ -126,6 +126,9 @@ jobs:
               for line in f.open(errors="replace"):
                   if line.startswith("DEMO_SIGNAL_AUDIT before="):audit[line.strip()[:220]]+=1
           print("SIGNAL_DECISIONS",json.dumps(audit.most_common(30)))
+          v=json.loads((p/"data/demo-execution-status.json").read_text())
+          print("CONCURRENT_RUNTIME_NOW",json.dumps({k:v.get(k) for k in ("state","diagnostic","orders_enabled","private_ws_authenticated","execution_pipeline","latency_paper_shadow","lanes","accounting")}))
+          print("CONCURRENT_STATUS_AGE_SECONDS",round((time.time_ns()-v["updated_ns"])/1e9,3))
           # Only accepted receipt-derived price, time, quantity and accounting.
           # Do not emit account identifiers, client IDs or raw private responses.
           open_legs={};closed={a:[] for a in ("BTC","ETH")}

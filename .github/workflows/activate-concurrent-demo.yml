@@ -2,7 +2,7 @@ name: Activate concurrent Demo execution and latency paper benchmark
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/activate-concurrent-demo.yml', 'deploy/vps/activate-concurrent-demo.sh', 'src/crossimpact.rs']
+    paths: ['.github/workflows/activate-concurrent-demo.yml', 'deploy/vps/activate-concurrent-demo.sh']
   workflow_dispatch:
 permissions:
   contents: read
