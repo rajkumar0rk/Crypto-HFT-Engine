@@ -139,59 +139,62 @@ impl Reader{
         check_snapshot_age(begin,crate::journal::utc_ns()?)?;
         Ok(())
     }
+    // Each independent read retains its own start timestamp. The owner
+    // combines only same-epoch, same-generation evidence younger than 2s.
+    pub(crate) async fn config_snapshot(&self)->R<([bool;2],u64)>{
+        let begin=crate::journal::utc_ns()?;
+        let lp=self.products.map(|p|format!("/v2/products/{}/orders/leverage",p.id));
+        let (isolated,l0,l1)=tokio::try_join!(
+            async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
+            async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed".into())},
+            async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed".into())})?;
+        let verified=[isolated&&read_leverage(&l0,self.products[0].id)?==10.0,isolated&&read_leverage(&l1,self.products[1].id)?==10.0];
+        if !verified.iter().all(|v|*v){return Err("account_configuration_not_verified".into())}
+        check_snapshot_age(begin,crate::journal::utc_ns()?)?;
+        Ok((verified,begin))
+    }
+    pub(crate) async fn wallet_snapshot(&self)->R<(i64,u64)>{
+        let begin=crate::journal::utc_ns()?;let available=self.available_micro().await?;
+        check_snapshot_age(begin,crate::journal::utc_ns()?)?;Ok((available,begin))
+    }
+    pub(crate) async fn market_snapshot(&self,a:Asset,transport:&Testnet)->R<(&'static str,u64)>{self.product_status(a,transport).await}
+    pub(crate) async fn risk_snapshot(&self,flat_hint:bool)->R<([i32;2],[bool;2],[Option<u64>;2],u64)>{
+        let begin=crate::journal::utc_ns()?;
+        let ids=self.products.map(|p|p.id);
+        let mq=format!("?product_ids={},{}",ids[0],ids[1]);
+        let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
+        let (actual,(m,o))=if flat_hint{
+            let (actual,risk)=tokio::try_join!(
+                async{self.positions_pair().await.map_err(|_|"position_initial_failed".into())},
+                self.risk_pair(ids,&mq,&oq))?;
+            if actual!=[0,0]{return Err("flat_snapshot_unexpected_exposure".into())}
+            (actual,risk)
+        }else{
+            let actual=self.positions_pair().await.map_err(|_|"position_initial_failed")?;
+            (actual,self.risk_pair(ids,&mq,&oq).await?)
+        };
+        let mut protected=[false;2];let mut active=[None;2];
+        for i in 0..2{
+            protected[i]=demo_reconcile::protection(&m[i],&o[i],self.products[i],self.account,actual[i]).map_err(|_|"position_protection_evidence_invalid")?;
+            let rows=o[i]["result"].as_array().ok_or("position_protection_evidence_invalid")?;
+            if rows.len()>1{return Err("position_protection_evidence_invalid".into())}
+            if let Some(row)=rows.first(){active[i]=Some(row["id"].as_u64().or_else(||row["id"].as_str()?.parse().ok()).filter(|id|*id>0).ok_or("position_protection_evidence_invalid")?);}
+        }
+        if actual!=self.positions_pair().await.map_err(|_|"position_final_failed")?{return Err("position_changed_during_snapshot".into())}
+        check_snapshot_age(begin,crate::journal::utc_ns()?)?;
+        Ok((actual,protected,active,begin))
+    }
     pub(crate) async fn snapshot_pair(&self,flat_hint:bool)->R<(i64,[(i32,bool,bool,u64);2])>{self.snapshot_pair_with_transport(flat_hint,&self.transport).await}
     pub(crate) async fn snapshot_pair_with_transport(&self,flat_hint:bool,market_transport:&Testnet)->R<(i64,[(i32,bool,bool,u64);2])>{
         let begin=crate::journal::utc_ns()?;
-        let ids=[self.products[0].id,self.products[1].id];
-        let lp=[format!("/v2/products/{}/orders/leverage",ids[0]),format!("/v2/products/{}/orders/leverage",ids[1])];
-        let mq=format!("?product_ids={},{}",ids[0],ids[1]);
-        let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
         self.market_state.set([("unknown",0);2]);
-        let (available,isolated,l0,l1,m0,m1,(actual,protected,active_orders))=tokio::time::timeout(
-            std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),async{
-                tokio::try_join!(
-                    self.available_micro(),
-                    async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
-                    async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed".into())},
-                    async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed".into())},
-                    self.product_status(Asset::Btc,market_transport),self.product_status(Asset::Eth,market_transport),
-                    async{
-                        // A flat, fully reconciled journal can verify positions
-                        // and the empty risk/order snapshot concurrently. Any
-                        // unexpected position is rejected, never treated as flat.
-                        // For exposure or pending intents retain the full bracket.
-                        let (actual,(m,o))=if flat_hint{
-                            let (actual,risk)=tokio::try_join!(
-                                async{self.positions_pair().await.map_err(|_|"position_initial_failed".into())},
-                                self.risk_pair(ids,&mq,&oq))?;
-                            if actual!=[0,0]{return Err("flat_snapshot_unexpected_exposure".into())}
-                            (actual,risk)
-                        }else{
-                            let actual=self.positions_pair().await.map_err(|_|"position_initial_failed")?;
-                            (actual,self.risk_pair(ids,&mq,&oq).await?)
-                        };
-                        let p0=demo_reconcile::protection(&m[0],&o[0],self.products[0],self.account,actual[0]).map_err(|_|"position_protection_evidence_invalid")?;
-                        let p1=demo_reconcile::protection(&m[1],&o[1],self.products[1],self.account,actual[1]).map_err(|_|"position_protection_evidence_invalid")?;
-                        let final_positions=self.positions_pair().await.map_err(|_|"position_final_failed")?;
-                        if actual!=final_positions{return Err("position_changed_during_snapshot".into())}
-                        let mut active=[None;2];
-                        for i in 0..2{
-                            let rows=o[i]["result"].as_array().ok_or("position_protection_evidence_invalid")?;
-                            if rows.len()>1{return Err("position_protection_evidence_invalid".into())}
-                            if let Some(row)=rows.first(){
-                                active[i]=Some(row["id"].as_u64().or_else(||row["id"].as_str()?.parse().ok()).filter(|id|*id>0).ok_or("position_protection_evidence_invalid")?);
-                            }
-                        }
-                        Ok::<_,Box<dyn std::error::Error>>((actual,[p0,p1],active))
-                    })
-            }).await.map_err(|_|"account_snapshot_expired")??;
-        let ten0=read_leverage(&l0,ids[0]).map_err(|_|"leverage_evidence_invalid")?==10.0;
-        let ten1=read_leverage(&l1,ids[1]).map_err(|_|"leverage_evidence_invalid")?==10.0;
-        let end=crate::journal::utc_ns()?;
-        check_snapshot_age(begin,end)?;
-        self.active_orders.set(active_orders);
-        self.market_state.set([m0,m1]);
-        Ok((available,[(actual[0],protected[0],isolated&&ten0,begin),(actual[1],protected[1],isolated&&ten1,begin)]))
+        let ((available,_),(isolated,_),m0,m1,(actual,protected,active_orders,_))=tokio::time::timeout(
+            std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),
+            async{tokio::try_join!(self.wallet_snapshot(),self.config_snapshot(),self.market_snapshot(Asset::Btc,market_transport),self.market_snapshot(Asset::Eth,market_transport),self.risk_snapshot(flat_hint))}
+        ).await.map_err(|_|"account_snapshot_expired")??;
+        check_snapshot_age(begin,crate::journal::utc_ns()?)?;
+        self.active_orders.set(active_orders);self.market_state.set([m0,m1]);
+        Ok((available,[(actual[0],protected[0],isolated[0],begin),(actual[1],protected[1],isolated[1],begin)]))
     }
     /// Explicit local recovery of an existing journal. No new intents,
     /// no order submission, and no release on uncertain exchange evidence.

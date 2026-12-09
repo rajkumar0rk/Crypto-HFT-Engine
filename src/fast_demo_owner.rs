@@ -52,6 +52,31 @@ pub fn price_guard(m:Market,a:Action,p:Product,limit:i64,now:u64)->bool{
     edge>residual+cost+p.tick_micro as i128
 }
 type LaneEvidence=(i32,bool,bool,u64);
+const GROUPS:[&str;5]=["wallet","configuration","btc_product","eth_product","risk_bracket"];
+#[derive(Clone,Copy)]
+enum Part{Wallet(i64,u64),Config([bool;2],u64),Market((&'static str,u64)),Risk([i32;2],[bool;2],[Option<u64>;2],u64)}
+impl Part{
+    fn at(self)->u64{match self{Self::Wallet(_,t)|Self::Config(_,t)|Self::Market((_,t))|Self::Risk(_,_,_,t)=>t}}
+}
+#[derive(Clone,Copy)]
+struct TimedPart{part:Part,epoch:Epoch,generation:u64,finished:u64}
+impl TimedPart{
+    fn valid(self,now:u64,ep:Epoch,g:u64)->bool{
+        let at=self.part.at();self.epoch==ep&&self.generation==g&&at<=self.finished&&self.finished<=now&&now-at<=MAX_AGE_NS&&(ep.4||now-self.finished<=100_000_000)
+    }
+}
+fn combine(parts:[Option<TimedPart>;5],now:u64,ep:Epoch,g:u64)->Option<Snapshot>{
+    let [w,c,b,e,r]=parts;
+    let (w,c,b,e,r)=(w?,c?,b?,e?,r?);
+    if ![w,c,b,e,r].iter().all(|p|p.valid(now,ep,g)){return None}
+    let (Part::Wallet(available,_),Part::Config(isolated,_),Part::Market(m0),Part::Market(m1),Part::Risk(actual,protected,orders,_))=(w.part,c.part,b.part,e.part,r.part)else{return None};
+    // Oldest evidence sets the common expiry. A newly completed read
+    // cannot make older risk, wallet or configuration evidence younger.
+    let at=[w,c,b,e,r].iter().map(|p|p.part.at()).min()?;
+    let finished=[w,c,b,e,r].iter().map(|p|p.finished).min()?;
+    Some(Snapshot{available,lanes:[(actual[0],protected[0],isolated[0],at),(actual[1],protected[1],isolated[1],at)],market:[m0,m1],orders,epoch:ep,generation:g,finished})
+}
+
 #[derive(Clone,Copy)]
 struct Snapshot{
     available:i64,lanes:[LaneEvidence;2],market:[(&'static str,u64);2],
@@ -73,14 +98,15 @@ struct Metrics{
     candidates:[u64;2],price_rejected:[u64;2],prepared:[u64;2],acknowledged:[u64;2],
     not_sent:[u64;2],reconciled:[u64;2],reconcile_error:[u64;2],cache_admission:[u64;2],
     signal_to_prepare_ms:[u64;2],persist_ms:[u64;2],post_ack_ms:[u64;2],reconcile_ms:[u64;2],
+    group_success:[u64;5],group_failure:[u64;5],group_invalidated:[u64;5],group_latency:[Window;5],snapshot_ready_transitions:u64,blocked_recovery:[u64;2],blocked_market:[u64;2],blocked_episode:[bool;2],
     snapshot_latency:Window,prepare_latency:[Window;2],persist_latency:[Window;2],post_latency:[Window;2],reconcile_latency:[Window;2],budget_rejected:[u64;2],
 }
 pub struct FastOwner{
     state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,
-    cache:Option<Snapshot>,refresh:Option<JoinHandle<R<Snapshot>>>,
+    cache:Option<Snapshot>,parts:[Option<TimedPart>;5],refresh:[Option<JoinHandle<R<TimedPart>>>;5],
     posts:[Option<(Instant,JoinHandle<R<Submission>>)>;2],
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
-    retry:[Instant;2],next_refresh:Instant,last_refresh_start:Instant,failures:u32,generation:u64,last_epoch:Option<Epoch>,
+    retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
     last_snapshot_error:Option<String>,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],price_rejected_episode:[bool;2],
 }
 impl FastOwner{
@@ -88,8 +114,8 @@ impl FastOwner{
         let old=Owner::connect(dir).await?;
         let now=Instant::now();
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
-            cache:None,refresh:None,posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:now,last_refresh_start:now-REFRESH,
-            failures:0,generation:0,last_epoch:None,last_snapshot_error:None,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
+            cache:None,parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
     pub fn product(&self,a:Asset)->Product{self.reader.product_for(a)}
@@ -103,35 +129,44 @@ impl FastOwner{
     pub fn report(&self)->Value{
         let m=&self.metrics;
         json!({"architecture":"independent_network_lanes_single_durable_coordinator",
-            "background_snapshot":true,"latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
+            "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some()})).collect::<Vec<_>>(),"snapshot_ready_transitions":m.snapshot_ready_transitions,"latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
             "snapshot_refresh_min_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
             "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()),"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),
             "assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
-                "prepared":m.prepared[i],"acknowledged":m.acknowledged[i],"not_sent":m.not_sent[i],"reconciled":m.reconciled[i],
+                "blocked_by_account_recovery":m.blocked_recovery[i],"blocked_by_market_evidence":m.blocked_market[i],"prepared":m.prepared[i],"acknowledged":m.acknowledged[i],"not_sent":m.not_sent[i],"reconciled":m.reconciled[i],
                 "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":admission_budget(&m.persist_latency[i],&m.post_latency[i])/1_000_000,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})})})
     }
     fn invalidate(&mut self){
-        self.cache=None;self.state.invalidate_recovery();self.generation=self.generation.saturating_add(1);
+        self.cache=None;self.parts=[None;5];self.state.invalidate_recovery();self.generation=self.generation.saturating_add(1);
         self.metrics.snapshot_invalidated+=1;
         // A stale read-only request can complete safely. Its generation is
         // rejected; no POST or reconciliation task is cancelled.
     }
     fn launch_snapshot(&mut self,private:&watch::Receiver<Status>){
-        if self.refresh.is_some()||Instant::now()<self.next_refresh{return}
-        let reader=self.reader.clone();let writer=self.writer.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
-        let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
-        self.last_refresh_start=Instant::now();
-        self.next_refresh=self.last_refresh_start+REFRESH;
-        self.refresh=Some(tokio::task::spawn_local(async move{
-            let (available,lanes)=reader.snapshot_pair_with_transport(flat,writer.market_transport()).await?;
-            let finished=crate::journal::utc_ns()?;
-            if epoch(*ws.borrow())!=ep{return Err("account_epoch_changed".into())}
-            Ok(Snapshot{available,lanes,market:reader.market_state(),orders:reader.active_order_ids(),epoch:ep,generation,finished})
-        }));
+        for i in 0..5{
+            if self.refresh[i].is_some()||Instant::now()<self.next_refresh[i]{continue}
+            let reader=self.reader.clone();let writer=self.writer.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
+            let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
+            self.last_refresh_start[i]=Instant::now();self.next_refresh[i]=self.last_refresh_start[i]+REFRESH;
+            self.refresh[i]=Some(tokio::task::spawn_local(async move{
+                let part=tokio::time::timeout(Duration::from_nanos(MAX_AGE_NS),async{
+                    Ok::<Part,Box<dyn std::error::Error>>(match i{
+                        0=>{let(v,t)=reader.wallet_snapshot().await?;Part::Wallet(v,t)},
+                        1=>{let(v,t)=reader.config_snapshot().await?;Part::Config(v,t)},
+                        2=>Part::Market(reader.market_snapshot(Asset::Btc,writer.market_transport()).await?),
+                        3=>Part::Market(reader.market_snapshot(Asset::Eth,writer.market_transport()).await?),
+                        _=>{let(a,p,o,t)=reader.risk_snapshot(flat).await?;Part::Risk(a,p,o,t)}
+                    })
+                }).await.map_err(|_|"account_snapshot_expired")??;
+                let finished=crate::journal::utc_ns()?;
+                if epoch(*ws.borrow())!=ep{return Err("account_epoch_changed".into())}
+                Ok(TimedPart{part,epoch:ep,generation,finished})
+            }));
+        }
     }
     /// One small event-loop turn. Network tasks are local, independently
     /// polled by Tokio, and never mutate the durable coordinator directly.
@@ -179,24 +214,44 @@ impl FastOwner{
                 self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{reader.pending_evidence_ack(a,&intent,start,ack).await})));
             }
         }
-        if self.refresh.as_ref().is_some_and(|h|h.is_finished()){
-            let h=self.refresh.take().unwrap();
+        let mut updated=false;
+        for i in 0..5{
+            if !self.refresh[i].as_ref().is_some_and(|h|h.is_finished()){continue}
+            let h=self.refresh[i].take().unwrap();
             match h.await?{
-                Ok(s)=>{
-                    self.metrics.last_snapshot_ms=s.finished.saturating_sub(s.lanes[0].3)/1_000_000;
-                    self.metrics.snapshot_latency.push(self.metrics.last_snapshot_ms);self.metrics.snapshot_success+=1;self.last_snapshot_error=None;self.failures=0;
-                    if s.valid(crate::journal::utc_ns()?,epoch(*private.borrow()),self.generation){self.cache=Some(s);}
+                Ok(p)=>{
+                    if p.valid(crate::journal::utc_ns()?,epoch(*private.borrow()),self.generation){
+                        self.metrics.group_success[i]+=1;self.failures[i]=0;
+                        self.metrics.group_latency[i].push(p.finished.saturating_sub(p.part.at())/1_000_000);
+                        self.parts[i]=Some(p);updated=true;
+                    }else{self.metrics.group_invalidated[i]+=1;}
                 },
                 Err(e)=>{
-                    self.cache=None;self.state.invalidate_recovery();
-                    if e.to_string()=="account_epoch_changed"{self.metrics.snapshot_invalidated+=1;}
-                    else{self.metrics.snapshot_failure+=1;self.last_snapshot_error=Some(e.to_string());self.failures=self.failures.saturating_add(1);let urgent=self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some());self.next_refresh=Instant::now()+retry_delay(self.failures,urgent);}
+                    if e.to_string()=="account_epoch_changed"{self.metrics.group_invalidated[i]+=1;continue}
+                    // Explicit failure invalidates only the affected evidence;
+                    // other groups continue independently. No partial snapshot
+                    // can authorize an order. Retain no failed-group evidence.
+                    self.parts[i]=None;self.cache=None;self.state.invalidate_recovery();
+                    self.metrics.group_failure[i]+=1;self.metrics.snapshot_failure+=1;
+                    self.last_snapshot_error=Some(format!("{}:{}",GROUPS[i],e));
+                    self.failures[i]=self.failures[i].saturating_add(1);
+                    let urgent=self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some())||self.last_actions.iter().any(|a|*a!=Action::Hold);
+                    self.next_refresh[i]=Instant::now()+retry_delay(self.failures[i],urgent);
                 }
             }
         }
+        let now=crate::journal::utc_ns()?;let ep=epoch(*private.borrow());
+        for p in &mut self.parts{if p.is_some_and(|x|!x.valid(now,ep,self.generation)){*p=None;}}
+        let was_ready=self.cache.is_some();
+        self.cache=combine(self.parts,now,ep,self.generation);
+        if let Some(s)=self.cache{
+            if updated{self.metrics.snapshot_success+=1;self.metrics.last_snapshot_ms=now.saturating_sub(s.lanes[0].3)/1_000_000;self.metrics.snapshot_latency.push(self.metrics.last_snapshot_ms);}
+            if !was_ready{self.metrics.snapshot_ready_transitions+=1;}
+            self.last_snapshot_error=None;
+        }else{self.state.invalidate_recovery();}
         let now=crate::journal::utc_ns()?;let markets=market_at(&latest.borrow(),now);
         for a in ASSETS{let i=index(a);let next=markets[i].map(|m|action(m,&self.state.runtime().demo[i])).unwrap_or(Action::Hold);
-            if next!=self.last_actions[i]{self.price_rejected_episode[i]=false;self.candidate_since[i]=now;if next!=Action::Hold{self.metrics.candidates[i]+=1;}}
+            if next!=self.last_actions[i]{self.price_rejected_episode[i]=false;self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;if next!=Action::Hold{self.metrics.candidates[i]+=1;}}
             self.last_actions[i]=next;
         }
         let Some(s)=self.cache.filter(|s|s.valid(now,epoch(*private.borrow()),self.generation))else{
@@ -204,7 +259,8 @@ impl FastOwner{
             // idle error backoff. Never extend expired evidence or exceed
             // the configured minimum interval between request batches.
             let urgent=self.last_actions.iter().any(|a|*a!=Action::Hold)||self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some());
-            if urgent&&self.last_refresh_start.elapsed()>=REFRESH{self.next_refresh=self.next_refresh.min(Instant::now());}
+            if urgent{for i in 0..5{if self.last_refresh_start[i].elapsed()>=REFRESH{self.next_refresh[i]=self.next_refresh[i].min(Instant::now());}}}
+            for i in 0..2{if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_recovery[i]+=1;self.metrics.blocked_episode[i]=true;}}
             self.launch_snapshot(private);
             return Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else{Cycle::WaitingForRecovery})
         };
@@ -213,9 +269,9 @@ impl FastOwner{
         self.state.invalidate_recovery();
         for a in ASSETS{
             let i=index(a);let (owned,protected,isolated,at)=s.lanes[i];
-            if !isolated{self.cache=None;self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
+            if !isolated{self.invalidate();self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
             let safe=if self.state.runtime().demo[i].pending.is_some(){self.state.observe_pending_risk(a,owned,protected,at,now)?}else{self.state.observe_recovery(a,owned,protected,at,now)?};
-            if !safe{self.cache=None;self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
+            if !safe{self.invalidate();self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
         }
         let mut launched=false;let mut market_fresh=false;let mut tradable=false;
         // Exits before entries; BTC/ETH share serialized reservations but
@@ -228,7 +284,7 @@ impl FastOwner{
             let now=crate::journal::utc_ns()?;
             if !s.valid(now,epoch(*private.borrow()),self.generation){break}
             let (market_status,market_at_ns)=s.market[i];
-            if market_status!="operational"||market_at_ns>now||now-market_at_ns>MAX_AGE_NS{continue}
+            if market_status!="operational"||market_at_ns>now||now-market_at_ns>MAX_AGE_NS{if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_market[i]+=1;self.metrics.blocked_episode[i]=true;}continue}
             tradable=true;
             let Some(m)=market_at(&latest.borrow(),now)[i].filter(|m|usable(*m,a,now))else{continue};
             market_fresh=true;
@@ -280,6 +336,14 @@ impl FastOwner{
 #[cfg(test)]mod tests{
     use super::*;
     fn q(bid:i64,ask:i64,t:u64)->crate::Quote{crate::Quote{bid,ask,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1}}
+    #[test]fn evidence_groups_never_mix_epoch_or_extend_oldest_timestamp(){
+        let t=10_000_000_000;let ep=(1,2,0,true,true);let p=|part|Some(TimedPart{part,epoch:ep,generation:5,finished:t+100});
+        let parts=[p(Part::Wallet(100_000_000,t)),p(Part::Config([true;2],t+10)),p(Part::Market(("operational",t+10))),p(Part::Market(("operational",t+10))),p(Part::Risk([0,0],[false;2],[None;2],t+10))];
+        assert_eq!(combine(parts,t+100,ep,5).unwrap().deadline(),t+MAX_AGE_NS);
+        assert!(combine(parts,t+MAX_AGE_NS+1,ep,5).is_none());assert!(combine(parts,t+100,ep,6).is_none());
+        let mut missing=parts;missing[0]=None;assert!(combine(missing,t+100,ep,5).is_none());
+        let mut mixed=parts;mixed[2].as_mut().unwrap().epoch=(2,2,0,true,true);assert!(combine(mixed,t+100,ep,5).is_none());
+    }
     #[test]fn urgent_retry_is_bounded_and_does_not_inherit_idle_backoff(){
         assert_eq!(retry_delay(10,false),Duration::from_secs(8));
         assert_eq!(retry_delay(10,true),REFRESH);
