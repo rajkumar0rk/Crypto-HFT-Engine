@@ -50,6 +50,7 @@ impl Shadow{
             l.entries-l.closed!=u64::from(l.position.is_some())||l.position.is_some_and(|p|p.price<=0||p.stop<=0||p.reserve<=0)){
             return Err("invalid latency shadow state; retain original file".into())
         }
+        if !path.exists(){crate::status::durable_write(path,&serde_json::to_vec(&state)?)?;}
         Ok(Self{path:path.to_owned(),state})
     }
     pub fn report(&self)->Value{
@@ -58,7 +59,7 @@ impl Shadow{
             "assets":ASSETS.map(|a|{let l=self.state.lanes[if a==Asset::Btc{0}else{1}];json!({"asset":if a==Asset::Btc{"BTC"}else{"ETH"},"signals":l.signals,"rejected":l.rejected,"entries":l.entries,"closed":l.closed,"wins_before_funding":l.wins,
                 "gross_micro":l.gross_micro,"fees_micro":l.fees_micro,"pnl_before_funding_micro":l.before_funding_micro,"position":l.position,"attempt_pending":l.attempt.is_some(),"simulated_stop_exits":l.stop_exits})})})
     }
-    pub fn step(&mut self,latest:&Latest,products:[Product;2],now:u64)->R<()>{
+    pub fn step(&mut self,latest:&Latest,products:[Product;2],now:u64)->R<bool>{
         let before=self.state.clone();let markets=market_at(latest,now);
         let equity=CAPITAL+self.state.lanes.iter().map(|l|l.before_funding_micro).sum::<i128>();
         for (i,a) in ASSETS.into_iter().enumerate(){
@@ -104,9 +105,34 @@ impl Shadow{
                 l.signals+=1;l.attempt=Some(Attempt{decision:d,signal_at:now,due:now.saturating_add(VERIFY_NS),expiry:now.saturating_add(MAX_WAIT_NS),limit:None,stop:0,reserve:0});
             }}
         }
-        if self.state!=before{crate::status::durable_write(&self.path,&serde_json::to_vec(&self.state)?)?;}
-        Ok(())
+        let changed=self.state!=before;
+        if changed{crate::status::durable_write(&self.path,&serde_json::to_vec(&self.state)?)?;}
+        Ok(changed)
     }
+}
+// Keep simulation and its disk checkpoints away from the execution event
+// loop. Only latest read-only market evidence and a report cross this thread.
+pub fn start(path:PathBuf,mut market:tokio::sync::watch::Receiver<Latest>,products:[Product;2])->tokio::sync::watch::Receiver<Option<Value>>{
+    let (tx,rx)=tokio::sync::watch::channel(None);
+    let _=std::thread::Builder::new().name("demo-latency-paper".into()).spawn(move||{
+        let mut s=match Shadow::open(&path){Ok(s)=>s,Err(_)=>{eprintln!("DEMO_LATENCY_SHADOW_DISABLED existing_state_invalid");return}};
+        let rt=match tokio::runtime::Builder::new_current_thread().enable_time().build(){Ok(rt)=>rt,Err(_)=>return};
+        tx.send_replace(Some(s.report()));
+        rt.block_on(async move{
+            loop{
+                if tx.is_closed(){break}
+                let latest=*market.borrow_and_update();
+                let Ok(now)=crate::journal::utc_ns()else{break};
+                match s.step(&latest,products,now){
+                    Ok(true)=>{tx.send_replace(Some(s.report()));},
+                    Ok(false)=>{},
+                    Err(_)=>{tx.send_replace(None);eprintln!("DEMO_LATENCY_SHADOW_DISABLED state_write_failed");break},
+                }
+                if market.changed().await.is_err(){break}
+            }
+        });
+    });
+    rx
 }
 #[cfg(test)]mod tests{
     use super::*;

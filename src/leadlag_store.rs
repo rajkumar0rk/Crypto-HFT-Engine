@@ -320,6 +320,21 @@ impl DurableRuntime{
     fn q(b:i64,a:i64,t:u64)->Quote{Quote{bid:b,ask:a,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t}}
     fn paper(t:u64)->PaperEvidence{PaperEvidence{terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),funding:Some(Funding{at:t,due:3600*T,interval:3600*T,rate_ppm:100}),mark:Some(Mark{at:t,price:50_000_000_000})}}
     fn ev(a:Asset,t:u64,owned:i32)->DemoEvidence{let (pid,p)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};DemoEvidence{product:Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:DemoQuote{quote:q(p,p+100_000,t),mark_micro:p,mark_at:t},account_verified:true,isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
+    #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        for a in [Asset::Btc,Asset::Eth]{
+            let p=if a==Asset::Btc{50_000_000_000}else{2_000_000_000};
+            s.shared_signal(a,Some(q(p+150_000_000,p+151_000_000,T)),Some(q(p,p+100_000,T)),T).unwrap();
+            assert!(s.observe_recovery(a,0,false,T,T).unwrap());
+        }
+        let btc=s.prepare_bounded(Asset::Btc,ev(Asset::Btc,T,0),T,"both-btc",T+MAX_AGE_NS,100).unwrap().unwrap();
+        let eth=s.prepare_bounded(Asset::Eth,ev(Asset::Eth,T,0),T,"both-eth",T+MAX_AGE_NS,100).unwrap().unwrap();
+        assert_eq!(s.runtime().wallet.reserved(),btc.reserve_micro+eth.reserve_micro);
+        assert!(s.runtime().wallet.reserved()<=SHARED_CAPITAL_MICRO);
+        drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert!(s.runtime().demo.iter().all(|l|l.pending.is_some()));
+        assert!(!s.recovery_ready());drop(s);std::fs::remove_dir_all(d).unwrap();
+    }
     fn open_signal(s:&mut DurableRuntime,t:u64){s.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,t)),t,paper(t)).unwrap();s.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,t)),t,paper(t)).unwrap();}
     #[test]fn unchanged_quotes_do_not_write_and_risk_transitions_do(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
