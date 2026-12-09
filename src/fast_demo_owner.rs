@@ -1,0 +1,280 @@
+//! Concurrent Demo network lanes with a single durable journal coordinator.
+//! The local executor never awaits network I/O while admitting another asset.
+//! A bounded account snapshot is invalidated on account events and journal
+//! transitions. Unknown submissions are reconciled, never retried.
+use crate::{demo_owner::{Owner,Market,Cycle,usable},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
+    demo_private::Status,leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_execution::{Lane,Outcome},
+    leadlag_store::DurableRuntime,leadlag_runtime::DemoEvidence,demo_order::{Product,Prepared},
+    signal_ipc::Latest,Side};
+use std::{path::Path,rc::Rc,time::{Instant,Duration}};
+use tokio::{sync::watch,task::JoinHandle};
+use serde_json::{json,Value};
+type R<T>=Result<T,Box<dyn std::error::Error>>;
+const ASSETS:[Asset;2]=[Asset::Btc,Asset::Eth];
+const MIN_POST_BUDGET:u64=100_000_000;
+const REFRESH:Duration=Duration::from_millis(1500);
+const RETRY:Duration=Duration::from_millis(500);
+type Epoch=(u64,u64,u64,bool,bool);
+fn epoch(s:Status)->Epoch{(s.notifications,s.reconnects,s.gaps,s.authenticated,s.fresh_transport(crate::status::unix_ms()))}
+fn pos(l:&Lane)->Option<Side>{l.position()}
+fn index(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
+pub fn market_at(latest:&Latest,now:u64)->[Option<Market>;2]{
+    let s=latest.signals(now);let d=latest.demos(now);
+    [0,1].map(|i|Some(Market{signal:s[i]?,demo:d[i]?}))
+}
+fn action(m:Market,l:&Lane)->Action{m.signal.evaluate().for_position(pos(l))}
+fn entry(a:Action)->bool{matches!(a,Action::OpenLong|Action::OpenShort)}
+fn label(a:Asset)->&'static str{if a==Asset::Btc{"BTC"}else{"ETH"}}
+fn expected_action(p:&Prepared)->Action{
+    use crate::leadlag_execution::Direction;
+    match (p.intent.side,p.intent.reduce_only){
+        (Direction::Buy,false)=>Action::OpenLong,(Direction::Sell,false)=>Action::OpenShort,
+        (Direction::Buy,true)=>Action::CloseShort,(Direction::Sell,true)=>Action::CloseLong,
+    }
+}
+/// Guard the executable market, not a modeled production fill. The original
+/// production rule must agree with the Demo BBO and the worst permitted IOC
+/// price must leave room for the configured convergence target and fees.
+pub fn price_guard(m:Market,a:Action,p:Product,limit:i64,now:u64)->bool{
+    if !entry(a){return true}
+    let Some(s)=Signal::new(m.signal.asset,m.signal.binance,m.demo.quote,now)else{return false};
+    if s.evaluate().flat!=a{return false}
+    let q=m.demo.quote;
+    let price=limit.max(s.binance.ask).max(q.ask) as i128;
+    let edge=if a==Action::OpenLong{s.binance.bid as i128-limit as i128}else{limit as i128-s.binance.ask as i128};
+    let residual=if p.asset==Asset::Btc{25_000_000}else{(q.ask as i128+3199)/3200};
+    let cost=(price*p.fee_gst_ppm as i128*2+999_999)/1_000_000;
+    edge>residual+cost+p.tick_micro as i128
+}
+type LaneEvidence=(i32,bool,bool,u64);
+#[derive(Clone,Copy)]
+struct Snapshot{
+    available:i64,lanes:[LaneEvidence;2],market:[(&'static str,u64);2],
+    orders:[Option<u64>;2],epoch:Epoch,generation:u64,finished:u64,
+}
+impl Snapshot{
+    fn deadline(&self)->u64{self.lanes.iter().map(|x|x.3).min().unwrap_or(0).saturating_add(MAX_AGE_NS)}
+    fn valid(&self,now:u64,ep:Epoch,g:u64)->bool{
+        self.epoch==ep&&self.generation==g&&self.finished<=now&&
+        self.lanes.iter().all(|x|x.3<=now&&now-x.3<=MAX_AGE_NS)&&
+        // A disconnected/unready notification stream may not extend cache
+        // lifetime. Only use a just-completed authoritative REST bracket.
+        (ep.4||now-self.finished<=100_000_000)
+    }
+}
+#[derive(Default)]
+struct Metrics{
+    snapshot_success:u64,snapshot_failure:u64,snapshot_invalidated:u64,last_snapshot_ms:u64,
+    candidates:[u64;2],price_rejected:[u64;2],prepared:[u64;2],acknowledged:[u64;2],
+    not_sent:[u64;2],reconciled:[u64;2],reconcile_error:[u64;2],cache_admission:[u64;2],
+    signal_to_prepare_ms:[u64;2],persist_ms:[u64;2],post_ack_ms:[u64;2],reconcile_ms:[u64;2],
+}
+pub struct FastOwner{
+    state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,
+    cache:Option<Snapshot>,refresh:Option<JoinHandle<R<Snapshot>>>,
+    posts:[Option<(Instant,JoinHandle<R<Submission>>)>;2],
+    rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
+    retry:[Instant;2],next_refresh:Instant,failures:u32,generation:u64,last_epoch:Option<Epoch>,
+    last_snapshot_error:Option<String>,metrics:Metrics,last_actions:[Action;2],
+}
+impl FastOwner{
+    pub async fn connect(dir:&Path)->R<Self>{
+        let old=Owner::connect(dir).await?;
+        let now=Instant::now();
+        Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
+            cache:None,refresh:None,posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:now,
+            failures:0,generation:0,last_epoch:None,last_snapshot_error:None,metrics:Metrics::default(),last_actions:[Action::Hold;2]})
+    }
+    pub fn state(&self)->&DurableRuntime{&self.state}
+    pub fn product(&self,a:Asset)->Product{self.reader.product_for(a)}
+    pub fn market_state(&self)->[(&'static str,u64);2]{self.cache.map(|s|s.market).unwrap_or([("unknown",0);2])}
+    pub fn verified_active_orders(&self)->Option<[Option<u64>;2]>{
+        let s=self.cache?;
+        if !self.state.recovery_ready()||self.state.runtime().demo.iter().any(|l|l.pending.is_some()||l.halted){return None}
+        Some(s.orders)
+    }
+    pub fn diagnostic(&self)->Option<&str>{self.last_snapshot_error.as_deref()}
+    pub fn report(&self)->Value{
+        let m=&self.metrics;
+        json!({"architecture":"independent_network_lanes_single_durable_coordinator",
+            "background_snapshot":true,"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
+            "snapshot_refresh_min_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
+            "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
+            "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
+            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()),"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),
+            "assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
+                "prepared":m.prepared[i],"acknowledged":m.acknowledged[i],"not_sent":m.not_sent[i],"reconciled":m.reconciled[i],
+                "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
+                "last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
+                "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})})})
+    }
+    fn invalidate(&mut self){
+        self.cache=None;self.state.invalidate_recovery();self.generation=self.generation.saturating_add(1);
+        self.metrics.snapshot_invalidated+=1;
+        // A stale read-only request can complete safely. Its generation is
+        // rejected; no POST or reconciliation task is cancelled.
+    }
+    fn launch_snapshot(&mut self,private:&watch::Receiver<Status>){
+        if self.refresh.is_some()||Instant::now()<self.next_refresh{return}
+        let reader=self.reader.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
+        let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
+        self.next_refresh=Instant::now()+REFRESH;
+        self.refresh=Some(tokio::task::spawn_local(async move{
+            let (available,lanes)=reader.snapshot_pair(flat).await?;
+            let finished=crate::journal::utc_ns()?;
+            if epoch(*ws.borrow())!=ep{return Err("account_epoch_changed".into())}
+            Ok(Snapshot{available,lanes,market:reader.market_state(),orders:reader.active_order_ids(),epoch:ep,generation,finished})
+        }));
+    }
+    /// One small event-loop turn. Network tasks are local, independently
+    /// polled by Tokio, and never mutate the durable coordinator directly.
+    pub async fn drive(&mut self,latest:&watch::Receiver<Latest>,private:&watch::Receiver<Status>)->R<Cycle>{
+        let now=crate::journal::utc_ns()?;let ep=epoch(*private.borrow());
+        if self.last_epoch!=Some(ep){
+            self.invalidate();self.last_epoch=Some(ep);
+            // Wake pending reconciliation on notifications without hammering
+            // the history API while an existing read is running.
+            for i in 0..2{self.retry[i]=self.retry[i].min(Instant::now()+Duration::from_millis(100));}
+        }
+        if self.cache.is_some_and(|s|!s.valid(now,ep,self.generation)){self.cache=None;self.state.invalidate_recovery();}
+        let mut submitted=false;let mut reconciled=false;
+        for a in ASSETS{
+            let i=index(a);
+            if self.posts[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
+                let (start,h)=self.posts[i].take().unwrap();let result=h.await?;
+                self.metrics.post_ack_ms[i]=start.elapsed().as_millis() as u64;
+                if matches!(result,Ok(Submission::Acknowledged{..})){submitted=true;self.metrics.acknowledged[i]+=1;}
+                if self.state.clear_proven_unsent(a)?{self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();}
+                self.retry[i]=Instant::now();
+                println!("DEMO_STAGE asset={} stage=post_result elapsed_ms={} acknowledged={} pending={}",label(a),self.metrics.post_ack_ms[i],matches!(result,Ok(Submission::Acknowledged{..})),self.state.runtime().demo[i].pending.is_some());
+            }
+            if self.rec[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
+                let (start,h)=self.rec[i].take().unwrap();let result=h.await?;
+                self.metrics.reconcile_ms[i]=start.elapsed().as_millis() as u64;
+                match result{
+                    Ok(e)=>match self.state.reconcile_verified(a,&e,crate::journal::utc_ns()?)?{
+                        Outcome::Reconciled=>{self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
+                        Outcome::Wait=>{},
+                        _=>{self.invalidate();return Ok(Cycle::Halted)}
+                    },
+                    Err(_)=>self.metrics.reconcile_error[i]+=1,
+                }
+                self.retry[i]=Instant::now()+RETRY;
+                println!("DEMO_STAGE asset={} stage=reconcile elapsed_ms={} pending={}",label(a),self.metrics.reconcile_ms[i],self.state.runtime().demo[i].pending.is_some());
+            }
+            if self.state.runtime().demo[i].halted{return Ok(Cycle::Halted)}
+            if self.posts[i].is_none()&&self.rec[i].is_none()&&Instant::now()>=self.retry[i]&&self.state.runtime().demo[i].pending.is_some(){
+                if self.state.clear_proven_unsent(a)?{self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();continue}
+                let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
+                let intent=self.state.runtime().demo[i].pending.clone().ok_or("missing pending intent record")?;
+                let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();
+                self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{reader.pending_evidence_ack(a,&intent,start,ack).await})));
+            }
+        }
+        if self.refresh.as_ref().is_some_and(|h|h.is_finished()){
+            let h=self.refresh.take().unwrap();
+            match h.await?{
+                Ok(s)=>{
+                    self.metrics.last_snapshot_ms=s.finished.saturating_sub(s.lanes[0].3)/1_000_000;
+                    self.metrics.snapshot_success+=1;self.last_snapshot_error=None;self.failures=0;
+                    if s.valid(crate::journal::utc_ns()?,epoch(*private.borrow()),self.generation){self.cache=Some(s);}
+                },
+                Err(e)=>{
+                    self.cache=None;self.state.invalidate_recovery();
+                    if e.to_string()=="account_epoch_changed"{self.metrics.snapshot_invalidated+=1;}
+                    else{self.metrics.snapshot_failure+=1;self.last_snapshot_error=Some(e.to_string());self.failures=self.failures.saturating_add(1);self.next_refresh=Instant::now()+Duration::from_secs(1u64<<self.failures.min(3));}
+                }
+            }
+        }
+        let now=crate::journal::utc_ns()?;let markets=market_at(&latest.borrow(),now);
+        for a in ASSETS{let i=index(a);let next=markets[i].map(|m|action(m,&self.state.runtime().demo[i])).unwrap_or(Action::Hold);
+            if next!=self.last_actions[i]&&next!=Action::Hold{self.metrics.candidates[i]+=1;}
+            self.last_actions[i]=next;
+        }
+        let Some(s)=self.cache.filter(|s|s.valid(now,epoch(*private.borrow()),self.generation))else{
+            self.launch_snapshot(private);
+            return Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else{Cycle::WaitingForRecovery})
+        };
+        // Check both lanes from one coherent snapshot before any reservation.
+        // Even another asset's uncertain order retains its wallet reserve.
+        self.state.invalidate_recovery();
+        for a in ASSETS{
+            let i=index(a);let (owned,protected,isolated,at)=s.lanes[i];
+            if !isolated{self.cache=None;self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
+            let safe=if self.state.runtime().demo[i].pending.is_some(){self.state.observe_pending_risk(a,owned,protected,at,now)?}else{self.state.observe_recovery(a,owned,protected,at,now)?};
+            if !safe{self.cache=None;self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
+        }
+        let mut launched=false;let mut market_fresh=false;let mut tradable=false;
+        // Exits before entries; BTC/ETH share serialized reservations but
+        // network submission is independent after each durable admission.
+        let mut assets=ASSETS;
+        assets.sort_by_key(|a|self.state.runtime().demo[index(*a)].owned==0);
+        for a in assets{
+            let i=index(a);
+            if self.state.runtime().demo[i].pending.is_some()||self.posts[i].is_some()||self.rec[i].is_some(){continue}
+            let now=crate::journal::utc_ns()?;
+            if !s.valid(now,epoch(*private.borrow()),self.generation){break}
+            let (market_status,market_at_ns)=s.market[i];
+            if market_status!="operational"||market_at_ns>now||now-market_at_ns>MAX_AGE_NS{continue}
+            tradable=true;
+            let Some(m)=market_at(&latest.borrow(),now)[i].filter(|m|usable(*m,a,now))else{continue};
+            market_fresh=true;
+            let decision=action(m,&self.state.runtime().demo[i]);if decision==Action::Hold{continue}
+            let product=self.reader.product_for(a);
+            let (owned,protected,isolated,at)=s.lanes[i];
+            let evidence=DemoEvidence{product,quote:m.demo,account_verified:true,isolated_10x:isolated,position_lots:owned,available_micro:s.available,snapshot_ns:at,protection_verified:protected};
+            let id=format!("hft-{:016x}",now);
+            let Some(intent)=self.state.runtime().demo[i].plan(m.signal,a,&id,owned)else{continue};
+            let Some(preview)=product.prepare(&intent,m.demo,now,s.available)else{continue};
+            if !price_guard(m,decision,product,preview.limit_micro,now){
+                // Count rejected evaluations once per distinct executable
+                // quote, rather than treating every timer tick as a trade.
+                self.metrics.price_rejected[i]+=1;continue
+            }
+            let deadline=s.deadline().min(m.signal.binance.exchange_ns.saturating_add(MAX_AGE_NS)).min(m.signal.delta.exchange_ns.saturating_add(MAX_AGE_NS)).min(market_at_ns.saturating_add(MAX_AGE_NS));
+            self.state.shared_signal(a,Some(m.signal.binance),Some(m.signal.delta),now)?;
+            let persist=Instant::now();
+            let Some(p)=self.state.prepare_bounded(a,evidence,now,&id,deadline,MIN_POST_BUDGET)?else{continue};
+            let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
+            self.metrics.prepared[i]+=1;self.metrics.cache_admission[i]+=1;
+            self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(m.signal.observed_ns)/1_000_000;
+            self.metrics.persist_ms[i]=persist.elapsed().as_millis() as u64;
+            let writer=self.writer.clone();let latest=latest.clone();let ws=private.clone();let ep=s.epoch;
+            self.posts[i]=Some((Instant::now(),tokio::task::spawn_local(async move{
+                let guard=||{
+                    let Ok(now)=crate::journal::utc_ns()else{return false};
+                    if epoch(*ws.borrow())!=ep{return false}
+                    let Some(m)=market_at(&latest.borrow(),now)[i]else{return false};
+                    if !usable(m,a,now)||action(m,&lane)!=expected_action(&p){return false}
+                    // The immutable IOC limit cannot chase a price after
+                    // admission. Recheck the actual spread at that limit.
+                    let executable=if p.intent.side==crate::leadlag_execution::Direction::Buy{m.demo.quote.ask<=p.limit_micro}else{m.demo.quote.bid>=p.limit_micro};
+                    executable&&price_guard(m,expected_action(&p),product,p.limit_micro,now)
+                };
+                writer.submit_with_guard(a,&p,&lane,&dir,guard).await
+            })));
+            println!("DEMO_STAGE asset={} stage=prepared signal_age_ms={} persist_ms={} snapshot_age_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],now.saturating_sub(at)/1_000_000);
+            launched=true;
+        }
+        if launched{self.invalidate();}
+        self.launch_snapshot(private);
+        Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if launched||self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else if !tradable{Cycle::WaitingForExchange}else if market_fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    fn q(bid:i64,ask:i64,t:u64)->crate::Quote{crate::Quote{bid,ask,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1}}
+    #[test]fn snapshot_never_extends_age_or_survives_account_change(){
+        let t=10_000_000_000;let ep=(1,2,0,true,true);
+        let s=Snapshot{available:100_000_000,lanes:[(0,false,true,t);2],market:[("operational",t);2],orders:[None;2],epoch:ep,generation:5,finished:t+100};
+        assert!(s.valid(t+100,ep,5));assert!(!s.valid(t+MAX_AGE_NS+1,ep,5));assert!(!s.valid(t+100,ep,6));assert!(!s.valid(t+100,(2,2,0,true,true),5));
+    }
+    #[test]fn executable_price_guard_rejects_chasing_and_keeps_exit(){
+        let t=10_000_000_000;let d=q(50_000_000_000,50_001_000_000,t);let b=q(50_200_000_000,50_201_000_000,t);
+        let product=Product{asset:Asset::Btc,id:12,tick_micro:500_000,maintenance_ppm:5000,fee_gst_ppm:590};
+        let mut m=Market{signal:Signal::new(Asset::Btc,b,d,t).unwrap(),demo:crate::demo_order::DemoQuote{quote:d,mark_micro:d.bid,mark_at:t}};
+        assert!(price_guard(m,Action::OpenLong,product,50_025_000_000,t));
+        m.demo.quote=q(50_180_000_000,50_181_000_000,t);
+        assert!(!price_guard(m,Action::OpenLong,product,50_182_000_000,t));assert!(price_guard(m,Action::CloseLong,product,50_182_000_000,t));
+    }
+}
