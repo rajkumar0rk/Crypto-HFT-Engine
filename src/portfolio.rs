@@ -12,6 +12,7 @@ struct Lane{name:String,mode:String,session:Session,capital:i64,#[serde(default)
 pub struct Portfolio{
     #[serde(default)] funding:FundingClock,
     #[serde(default)] retired:bool,
+    #[serde(default)] research_revision:u64,
     #[serde(default)] candidate:Option<crate::crossimpact::Live>,
     #[serde(default)] additional:Vec<crate::crossimpact::Live>,
     #[serde(default)] depth:crate::depth::Book,
@@ -29,7 +30,7 @@ impl Portfolio{
         }
         let p=PaperConfig{capital_micro:p.capital_micro.checked_mul(2).ok_or("capital overflow")?,maker_fee_ppm:Some(236),..p};
         lanes.push(Lane{name:"market-making".to_owned(),mode:"two-sided".to_owned(),capital:p.capital_micro,missing_funding:0,estimated_funding:0,session:Session::new(anchor,cfg,p,Strategy::MarketMaking,true)?});
-        Ok(Self{funding:FundingClock::default(),retired:false,candidate:None,additional:vec![],depth:crate::depth::Book::default(),toxicity:crate::toxicity::Toxicity::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
+        Ok(Self{funding:FundingClock::default(),retired:false,research_revision:0,candidate:None,additional:vec![],depth:crate::depth::Book::default(),toxicity:crate::toxicity::Toxicity::default(),lanes,anchor,quotes:[0;3],last_quote:[None;3],frames:[0;4],gaps:[0;4],events:0,at:0,eval:Hist::default(),ingress:Hist::default()})
     }
     pub fn apply(&mut self,source:u8,at:u64,data:&[u8],now:u64)->R<()>{
         if at<self.at{return Err("non-monotonic portfolio input".into());}
@@ -53,8 +54,10 @@ impl Portfolio{
         }
         if matches!(decoded,Decoded::Gap(0)){self.funding.quote=None;self.funding.mark=None;}
         for lane in &mut self.lanes{if !self.retired||lane.session.needs_retirement_exit(){lane.session.apply_decoded(at,&decoded)?;}}
-        if let Some(c)=&mut self.candidate{c.apply(self.anchor,at,&decoded)?;}
-        for c in &mut self.additional{c.apply(self.anchor,at,&decoded)?;}
+        for c in self.candidate.iter_mut().chain(self.additional.iter_mut()){
+            let before=c.recovery_marker();c.apply(self.anchor,at,&decoded)?;
+            if before!=c.recovery_marker(){self.research_revision=self.research_revision.saturating_add(1);}
+        }
         if self.retired{self.toxicity.apply(at,&decoded);}
         self.eval.add(start.elapsed().as_nanos().min(u64::MAX as u128)as u64);
         self.ingress.add(now.saturating_sub(at));
@@ -125,6 +128,7 @@ impl Portfolio{
     pub fn anchor(&self)->u64{self.anchor}
     pub fn last_event(&self)->u64{self.at}
     pub fn event_count(&self)->u64{self.events}
+    pub fn research_revision(&self)->u64{self.research_revision}
     pub fn validate_checkpoint(&self)->R<()>{
         if self.lanes.len()!=21{return Err("checkpoint lane count mismatch".into());}
         for (i,l) in self.lanes.iter().enumerate(){

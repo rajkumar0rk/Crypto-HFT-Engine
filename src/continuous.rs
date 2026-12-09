@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const SEGMENT_MAX:u64=128*1024*1024;
 const QUEUE:usize=128;
-enum Item{Frame(Frame),Status(String,String),Finish}
+enum Item{Frame(Frame),Status(String,String),DurableResearch(String,tokio::sync::oneshot::Sender<()>),Finish}
 const CHECKPOINT_VERSION:u32=1;
 const CHECKPOINT_ONLY_VERSION:u32=2;
 #[derive(serde::Serialize,serde::Deserialize)]
@@ -172,6 +172,7 @@ fn writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,root:PathBuf,status_path:Path
                 status::atomic_write(&status_path,&body)?;
                 if stopped{stop.store(true,Ordering::Release);}
             }
+            Item::DurableResearch(_,_)=>return Err(io::Error::other("unexpected research checkpoint in raw writer")),
             Item::Finish=>break
         }
     }
@@ -194,6 +195,11 @@ fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,st
                     if !capacity(&data,budget)?{stop.store(true,Ordering::Release);}
                     last_capacity=Instant::now();
                 }
+            }
+            Item::DurableResearch(serialized,ack)=>{
+                let checkpoint=format!("{{\"version\":{},\"run\":{},\"index\":0,\"offset\":0,\"portfolio\":{}}}",CHECKPOINT_ONLY_VERSION,serde_json::to_string(&run).map_err(io::Error::other)?,serialized);
+                status::durable_write(&data.join("portfolio-checkpoint.json"),checkpoint.as_bytes())?;
+                let _=ack.send(());
             }
             Item::Frame(_)=>return Err(io::Error::other("raw frame sent to checkpoint-only writer")),
             Item::Finish=>break,
@@ -298,7 +304,13 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
                 let utc=anchor.saturating_add(offset.saturating_add(feed::ns(&start)));
                 leadlag.observe(f.source,anchor.saturating_add(f.at),&f.bytes,utc);
                 if f.source<=1{ipc.production(leadlag.live_signals(utc),utc);}
+                let revision=portfolio.research_revision();
                 if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){break Err(e);}
+                if !record_raw&&revision!=portfolio.research_revision(){
+                    let (ack,done)=tokio::sync::oneshot::channel();
+                    if let Err(e)=send(&disk_tx,Item::DurableResearch(serde_json::to_string(&portfolio)?,ack)).await{break Err(e);}
+                    if !matches!(tokio::time::timeout(Duration::from_secs(5),done).await,Ok(Ok(()))){break Err("research transition checkpoint failed".into());}
+                }
                 if record_raw{if let Err(e)=send(&disk_tx,Item::Frame(f)).await{break Err(e);}}
             }
         }
