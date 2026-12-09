@@ -302,7 +302,7 @@ impl Live{
         let Some((t,side))=self.trial.as_ref()else{return};
         let Some(e)=t.entry else{return};
         let at=q.received_ns;
-        if at<e.received_ns.saturating_add(t.hold_ns+LATENCY)||q.bid<=0||q.ask<q.bid||q.bid_size<SIZE_SCALE||q.ask_size<SIZE_SCALE{return}
+        if at<e.received_ns.saturating_add(t.hold_ns+LATENCY)||q.exchange_ns>at||at-q.exchange_ns>2*SEC||q.bid<=0||q.ask<q.bid||q.bid_size<SIZE_SCALE||q.ask_size<SIZE_SCALE{return}
         // Prices are observable, but funding across a missed settlement is
         // not. Preserve both quotes and the original trial; do not book
         // a fictitious fully accounted return.
@@ -381,6 +381,97 @@ impl Live{
     pub fn report(&self)->Value{
         json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.recovery_pending{"recovering_exit"}else if self.model.is_some(){"experimental-paper"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"recovery_pending":self.recovery_pending,"recovered_exits":self.recovered_exits,"recovery_exit_price_observed":self.recovery_exit.is_some(),"halt_reason":if self.recovery_pending{self.halt_reason.as_deref()}else if self.halted{self.halt_reason.as_deref().or(Some(if self.metrics.unresolved>0{"legacy_unresolved_trade"}else{"legacy_risk_halt"}))}else{None},"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.is_some()})
     }
+}
+// Read-only forensic replay: reconstruct the exact legacy halt from the
+// immutable model and complete verified segments. Never guess a starting
+// position, skip missing segments, or turn a replay mismatch into a fill.
+#[derive(Serialize,Deserialize)]
+struct HistoricalRecovery{model_last:u64,halt_ns:u64,old_metrics:Metrics,pre_metrics:Metrics,trial:(Trial,i8),exit:Quote}
+impl Live{
+    fn import_recovery(&mut self,path:&Path)->R<bool>{
+        if self.kind!=Kind::Spread||!self.halted||self.metrics.unresolved!=1||self.trial.is_some()||!path.is_file(){return Ok(false)}
+        let e:HistoricalRecovery=serde_json::from_reader(File::open(path)?)?;
+        let mut check=e.pre_metrics.clone();
+        check.record(&e.trial.0.finish(e.halt_ns,None,"feed_gap"),e.trial.1,false);
+        if self.model.as_ref().map(|m|m.last)!=Some(e.model_last)||self.metrics.busy_until!=e.halt_ns||
+            serde_json::to_vec(&self.metrics)?!=serde_json::to_vec(&e.old_metrics)?||
+            serde_json::to_vec(&check)?!=serde_json::to_vec(&e.old_metrics)?||
+            e.pre_metrics.unresolved!=0||e.trial.0.entry.is_none()||!matches!(e.trial.1,-1|1){return Err("historical recovery evidence mismatch".into())}
+        let entry=e.trial.0.entry.unwrap();
+        if e.exit.received_ns<e.halt_ns||e.exit.received_ns<entry.received_ns.saturating_add(e.trial.0.hold_ns+LATENCY)||
+           e.exit.exchange_ns>e.exit.received_ns||e.exit.received_ns-e.exit.exchange_ns>2*SEC||
+           e.exit.bid<=0||e.exit.ask<e.exit.bid||e.exit.bid_size<SIZE_SCALE||e.exit.ask_size<SIZE_SCALE||
+           entry.received_ns/(8*3600*SEC)!=e.exit.received_ns/(8*3600*SEC){return Err("historical exit evidence not fully accounted".into())}
+        self.metrics=e.pre_metrics;self.trial=Some(e.trial);self.halted=false;self.recovery_pending=true;self.features.clear();
+        self.recover_exit(e.exit);
+        if self.trial.is_some()||self.metrics.unresolved!=0{return Err("historical recovery did not close".into())}
+        eprintln!("Historical paper exit reconstructed from verified archives; original halt audit retained");
+        Ok(true)
+    }
+    pub(crate) fn restore_historical(&mut self,data:&Path)->R<bool>{self.import_recovery(&data.join("spread-recovery-evidence.json"))}
+}
+pub fn forensic_spread(data:&Path,output:&Path)->R<()>{
+    let cp:Value=serde_json::from_reader(File::open(data.join("portfolio-checkpoint.json"))?)?;
+    let old:Live=serde_json::from_value(cp["portfolio"]["additional"].as_array().ok_or("missing research lanes")?.iter().find(|v|v["kind"]=="Spread").ok_or("missing Spread lane")?.clone())?;
+    if !old.halted||old.metrics.unresolved!=1||old.trial.is_some(){return Err("no legacy unresolved spread trade".into())}
+    let halt=old.metrics.busy_until;
+    let model_path=data.join("spread-reversion-paper-model.json");
+    let model=load_model(&model_path)?;
+    let installed=fs::metadata(&model_path)?.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_nanos() as u64;
+    let model_last=model.last;
+    let mut replay=Live::new(Kind::Spread);replay.install(model)?;
+    let files=segments(data)?.into_iter().filter(|(run,_,_)|run.strip_prefix("live-").and_then(|x|x.parse::<u64>().ok()).is_some_and(|x|x>=installed&&x<=halt)).collect::<Vec<_>>();
+    if files.is_empty()||files.len()>180{return Err("complete replay range missing or exceeds bounded forensic budget".into())}
+    eprintln!("FORENSIC_START model_installed_ns={installed} halt_ns={halt} segments={}",files.len());
+    let mut prev=None::<(String,u64)>;let mut last=0u64;let mut found=None::<(Metrics,(Trial,i8))>;let mut exit=None;
+    for (run,index,path) in files{
+        let boot=run.strip_prefix("live-").ok_or("run name")?.parse::<u64>()?;
+        if prev.as_ref().is_none_or(|(r,_)|r!=&run){
+            if index!=0{return Err("missing initial archived segment".into())}
+            if boot==halt{
+                let t=replay.trial.clone().filter(|(t,_)|t.entry.is_some()).ok_or("replay did not reconstruct open trade at restart")?;
+                let pre=replay.metrics.clone();
+                replay.legacy_apply(0,boot,&Decoded::Gap(0))?;
+                if serde_json::to_vec(&replay.metrics)?!=serde_json::to_vec(&old.metrics)?{return Err("legacy replay metrics do not exactly match checkpoint".into())}
+                found=Some((pre,t));
+            }else if prev.is_some(){replay.legacy_apply(0,boot,&Decoded::Gap(0))?;}
+        }else if prev.as_ref().is_some_and(|(_,i)|i+1!=index){return Err("missing archive segment".into())}
+        prev=Some((run,index));
+        let mut child=Command::new("gzip").arg("-dc").stdin(Stdio::from(File::open(path.join("raw.ticks.gz"))?)).stdout(Stdio::piped()).spawn()?;
+        let mut r=BufReader::with_capacity(256*1024,child.stdout.take().ok_or("gzip pipe")?);
+        let mut head=[0u8;16];r.read_exact(&mut head)?;
+        if &head[..8]!=b"HFTRAW01"{return Err("invalid archive header".into())}
+        let anchor=u64::from_le_bytes(head[8..].try_into()?);
+        let mut bytes=Vec::new();
+        loop{
+            let mut h=[0u8;13];if r.read(&mut h[..1])?==0{break}r.read_exact(&mut h[1..])?;
+            let source=h[0];let at=u64::from_le_bytes(h[1..9].try_into()?);let utc=anchor.checked_add(at).ok_or("archive clock overflow")?;
+            let len=u32::from_le_bytes(h[9..].try_into()?) as usize;
+            if source>3||len>512*1024||utc<last{return Err("invalid archive sequence".into())}
+            bytes.resize(len,0);r.read_exact(&mut bytes)?;last=utc;
+            if let Some((_,(trial,_)))=&found{
+                if exit.is_none()&&source==0&&relevant(source,&bytes){
+                    if let Decoded::Quote(Venue::Delta,q)=rawpaper::decode(source,at,&bytes)?{
+                        let q=Quote{received_ns:utc,..q};let e=trial.entry.unwrap();
+                        if utc>=halt&&utc>=e.received_ns.saturating_add(trial.hold_ns+LATENCY)&&q.exchange_ns<=utc&&utc-q.exchange_ns<=2*SEC&&q.bid_size>=SIZE_SCALE&&q.ask_size>=SIZE_SCALE{
+                            if e.received_ns/(8*3600*SEC)!=utc/(8*3600*SEC){return Err("historical funding unknown".into())}
+                            exit=Some(q);
+                        }
+                    }
+                }
+            }else if utc<halt&&(relevant(source,&bytes)||(source==0&&bytes.windows(10).any(|b|b==b".DEUSDTUSD"))){
+                let d=rawpaper::decode(source,at,&bytes)?;replay.legacy_apply(anchor,at,&d)?;
+            }
+        }
+        drop(r);if !child.wait()?.success(){return Err("archive decompression failed".into())}
+        if found.is_some()&&exit.is_some(){break}
+    }
+    let (pre_metrics,trial)=found.ok_or("historical halt evidence unavailable")?;
+    let exit=exit.ok_or("no fully accounted historical recovery quote")?;
+    let evidence=HistoricalRecovery{model_last,halt_ns:halt,old_metrics:old.metrics,pre_metrics,trial,exit};
+    status::durable_write(output,&serde_json::to_vec(&evidence)?)?;
+    println!("HISTORICAL_RECOVERY_EVIDENCE_VERIFIED");
+    Ok(())
 }
 struct Samples{features:Features,pending:VecDeque<Trial>,out:BufWriter<File>,first:u64,last:u64,rows:u64}
 impl Samples{
