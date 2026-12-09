@@ -155,6 +155,7 @@ async fn main() -> Result<()> {
             if seconds.is_some_and(|s|s==0 || s>86400){return Err("duration must be 1..86400 seconds".into());}
             capture(path, limit, config()?, args[1] == "live-paper",seconds).await
         }
+        Some("verify-spread-import")=>crypto_hft_engine::crossimpact::verify_spread_import(std::path::Path::new(args.get(2).ok_or("missing data directory")?),std::path::Path::new(args.get(3).ok_or("missing evidence path")?)),
         Some("forensic-spread")=>crypto_hft_engine::crossimpact::forensic_spread(std::path::Path::new(args.get(2).ok_or("forensic-spread DATA_DIR EVIDENCE_PATH")?),std::path::Path::new(args.get(3).ok_or("missing evidence path")?)),
         Some("research-crossimpact")=>crypto_hft_engine::crossimpact::research(std::path::Path::new(args.get(2).ok_or("research-crossimpact DATA_DIR REPORT_PATH")?),std::path::Path::new(args.get(3).ok_or("missing report path")?),crypto_hft_engine::crossimpact::Kind::parse(args.get(4).map(String::as_str).unwrap_or("cross-impact")).ok_or("invalid research family")?),
         Some("live-portfolio") => {

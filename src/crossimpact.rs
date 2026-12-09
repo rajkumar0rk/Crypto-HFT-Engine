@@ -413,6 +413,15 @@ impl Live{
     }
     pub(crate) fn restore_historical(&mut self,data:&Path)->R<bool>{self.import_recovery(&data.join("spread-recovery-evidence.json"))}
 }
+/// Validate the exact evidence against a copy of the current checkpoint.
+pub fn verify_spread_import(data:&Path,evidence:&Path)->R<()>{
+    let cp:Value=serde_json::from_reader(File::open(data.join("portfolio-checkpoint.json"))?)?;
+    let mut live:Live=serde_json::from_value(cp["portfolio"]["additional"].as_array().ok_or("missing research lanes")?.iter().find(|v|v["kind"]=="Spread").ok_or("missing Spread lane")?.clone())?;
+    let prior=live.metrics.net;
+    if !live.import_recovery(evidence)?{return Err("historical evidence was not applicable".into())}
+    println!("SPREAD_IMPORT_PREVIEW {}",serde_json::json!({"old_net":prior,"new_net":live.metrics.net,"closed":live.metrics.trades,"unresolved":live.metrics.unresolved,"halted":live.halted,"recovered_exits":live.recovered_exits}));
+    Ok(())
+}
 #[cfg(not(feature="testnet-execution"))]
 pub fn forensic_spread(_data:&Path,_output:&Path)->R<()>{Err("forensic replay requires checksum-enabled build".into())}
 #[cfg(feature="testnet-execution")]

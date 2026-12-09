@@ -1,0 +1,115 @@
+name: Import exact verified Spread recovery and resume paper
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/import-verified-spread.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Build checksum-enabled forensic replay
+        run: |
+          cargo test --features testnet-execution
+          cargo build --release --features testnet-execution --bin crypto-hft-engine
+          mkdir package
+          cp target/release/crypto-hft-engine package/
+          (cd package && sha256sum crypto-hft-engine > SHA256SUMS)
+          tar -czf spread-import.tar.gz -C package .
+      - name: Import previously verified recovery
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/data/native-paper/active"'
+          scp "${opts[@]}" spread-import.tar.gz "$VPS_USER@$VPS_HOST:.hft-spread-import-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" <<'SH'
+          set -euo pipefail
+          umask 077
+          run="$1";commit="$2"
+          [[ "$run" =~ ^[0-9]+$ && "$commit" =~ ^[a-f0-9]{40}$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          stage=$(mktemp -d "$HOME/.hft-spread-import-XXXXXX")
+          trap 'rm -rf "$stage";rm -f "$HOME/.hft-spread-import-$run.tar.gz"' EXIT
+          tar -xzf "$HOME/.hft-spread-import-$run.tar.gz" -C "$stage"
+          (cd "$stage" && sha256sum -c SHA256SUMS)
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 262144
+          mkdir -p "$root/research"
+          evidence="$root/research/spread-recovery-48303123115.json"
+          test -s "$evidence"
+          "$stage/crypto-hft-engine" verify-spread-import "$root/data" "$evidence"
+          collector=crypto-hft-engine-collector.service
+          demo=crypto-hft-engine-demo-execution.service
+          systemctl --user is-active --quiet "$collector"
+          systemctl --user is-active --quiet "$demo"
+          dp=$(systemctl --user show "$demo" -p MainPID --value)
+          backup="$root/backup-spread-import-$run"
+          mkdir "$backup"
+          cp -a "$root/bin/crypto-hft-engine" "$root/DEPLOYED_COMMIT" "$backup/"
+          systemctl --user stop "$collector"
+          test "$(systemctl --user show "$collector" -p Result --value)" = success
+          cp -a "$root/data/portfolio-checkpoint.json" "$root/public/status.json" "$backup/"
+          # Verify against the final gracefully stopped checkpoint as well.
+          if ! "$stage/crypto-hft-engine" verify-spread-import "$root/data" "$evidence"; then
+            systemctl --user start "$collector"
+            exit 1
+          fi
+          target="$root/data/spread-recovery-evidence.json"
+          if [[ -e "$target" ]];then cmp -s "$evidence" "$target";else
+            install -m 0600 "$evidence" "$target.new"
+            sync -f "$target.new"
+            mv "$target.new" "$target"
+          fi
+          install -m 0755 "$stage/crypto-hft-engine" "$root/bin/crypto-hft-engine.new"
+          mv "$root/bin/crypto-hft-engine.new" "$root/bin/crypto-hft-engine"
+          systemctl --user reset-failed "$collector"
+          systemctl --user start "$collector"
+          ready=0
+          for i in $(seq 1 40);do
+            sleep 2
+            if python3 - "$root" "$backup" <<'PY'
+          import json,pathlib,sys,time
+          r,b=map(pathlib.Path,sys.argv[1:])
+          s=json.loads((r/"public/status.json").read_text())
+          old=json.loads((b/"status.json").read_text())
+          assert s["state"]=="running" and not s["raw_tick_recording"]
+          assert s["anchor_ns"]==old["anchor_ns"] and s["events"]>=old["events"]
+          assert 0<=time.time()*1000-s["updated_ms"]<10000
+          a=next(x for x in s["strategies"] if x["strategy"]=="statistical-spread-60s")
+          assert a["unresolved_trades"]==0 and a["recovered_exits"]>=1 and a["closed"]>=32 and not a["halted"]
+          p=s["native_leadlag"]["paper_shadow"];assert p["authoritative"] and not p["journal_failed"]
+          for v in p["assets"]:
+              prev=next(x for x in old["native_leadlag"]["paper_shadow"]["assets"] if x["asset"]==v["asset"])
+              assert v["entries"]>=prev["entries"] and v["closed"]>=prev["closed"]
+          cp=json.loads((r/"data/portfolio-checkpoint.json").read_text())
+          c=next(x for x in cp["portfolio"]["additional"] if x["kind"]=="Spread")
+          assert c["metrics"]["unresolved"]==0 and c["recovered_exits"]>=1
+          print("SPREAD_RECOVERY_RUNTIME_VERIFIED",json.dumps(a))
+          PY
+            then ready=1;break;fi
+          done
+          test "$ready" = 1
+          printf '%s\n' "$commit" > "$root/DEPLOYED_COMMIT"
+          test "$(systemctl --user show "$demo" -p MainPID --value)" = "$dp"
+          systemctl --user is-active --quiet crypto-hft-engine-log-retention.timer
+          echo "SPREAD_RECOVERED_AND_PERSISTED; existing Demo owner unchanged"
+          SH
