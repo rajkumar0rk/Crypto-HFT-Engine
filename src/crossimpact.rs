@@ -279,6 +279,7 @@ impl Live{
         if let Some(old)=&self.model{if old.last!=m.last{return Err("model replacement requires explicit migration".into());}return Ok(());}
         self.model=Some(m);Ok(())
     }
+    pub(crate) fn has_validated_revision(&self)->bool{self.model.as_ref().is_some_and(|m|m.selected_hold_ns.is_some())}
     pub(crate) fn install_validated_revision(&mut self,m:Model)->R<bool>{
         if !m.qualified()||m.kind!=self.kind||m.selected_hold_ns.is_none(){return Err("unqualified research revision".into())}
         if self.halted||self.recovery_pending||self.trial.is_some()||self.metrics.unresolved!=0{return Ok(false)}

@@ -84,10 +84,10 @@ fn run(data:&Path,out:&Path,tmp:&Path)->R<()>{
             let path=filename(tmp,k,j);let(mut a,mut b,mut train)=([[0.0;N];N],[0.0;N],0u64);
             rows(&path,|r|{if r.end<split{if let Some(y)=r.label(){train+=1;for m in 0..N{b[m]+=r.trial.x[m]*y;for n in 0..N{a[m][n]+=r.trial.x[m]*r.trial.x[n];}}}}Ok(())})?;
             let Some(coeff)=solve(a,b).filter(|_|train>=200)else{variants.push(json!({"hold_seconds":HORIZONS[i][j],"train_labels":train,"result":"insufficient_training"}));continue};
-            let mut selection=Metrics::default();let mut labels=0u64;
-            rows(&path,|r|{if r.trial.start>=split&&r.end<select_end{labels+=u64::from(r.label().is_some());selection.observe(&r);selection.record(&r,side_kind(&coeff,&r.trial,false,k),false);}Ok(())})?;
+            let mut selection=Metrics::default();let mut promo=Metrics::default();let mut maker_net=0.0;let mut maker_trades=0u64;let mut labels=0u64;
+            rows(&path,|r|{if r.trial.start>=split&&r.end<select_end{labels+=u64::from(r.label().is_some());selection.observe(&r);let side=side_kind(&coeff,&r.trial,false,k);let before=selection.trades;selection.record(&r,side,false);if selection.trades>before{if let Some(p)=fee_sensitivity(&r,side){maker_net+=p;maker_trades+=1;}}promo.observe(&r);promo.record(&r,side_kind(&coeff,&r.trial,true,k),true);}Ok(())})?;
             let qualified=paper_evidence(train,labels,&selection);
-            variants.push(json!({"hold_seconds":HORIZONS[i][j],"train_labels":train,"selection_labels":labels,"selection":selection,"selection_passed":qualified}));
+            variants.push(json!({"hold_seconds":HORIZONS[i][j],"train_labels":train,"selection_labels":labels,"selection":selection,"selection_passed":qualified,"maker_fee_sensitivity":{"trades":maker_trades,"net":maker_net,"actual_maker_fill_simulation":false},"conditional_zero_exit_fee_sensitivity":promo}));
             if qualified&&winner.as_ref().is_none_or(|x|selection.stress>x.2){
                 winner=Some((j,Model{version:VERSION,coefficients:coeff,first,split,last,train_samples:train,train_days:0,normal:Metrics::default(),approved:false,kind:k,test_labels:0,paper_eligible:false,selected_hold_ns:Some(HORIZONS[i][j]*SEC)},selection.stress));
             }

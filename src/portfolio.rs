@@ -121,7 +121,7 @@ impl Portfolio{
         }
         for c in self.candidate.iter_mut().chain(self.additional.iter_mut()){
             let path=data.join(format!("{}-paper-model.json",c.kind().slug()));
-            if path.exists(){c.install(crate::crossimpact::load_model(&path)?)?;}
+            if path.exists()&&!c.has_validated_revision(){c.install(crate::crossimpact::load_model(&path)?)?;}
             let revision=data.join(format!("{}-validated-model.json",c.kind().slug()));
             if revision.is_file()&&c.install_validated_revision(crate::crossimpact::load_model(&revision)?)?{self.research_revision=self.research_revision.saturating_add(1);}
             match c.restore_historical(data){
