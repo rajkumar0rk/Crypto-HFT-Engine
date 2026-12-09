@@ -71,5 +71,37 @@ jobs:
           r['strategies']=[{k:x.get(k) for k in ['strategy','state','entries','closed','net_micro']} for x in s.get('strategies',[])]
           r['archive_count']=sum(1 for x in (p/'data/live').glob('live-*/*.done') if (x/'raw.ticks.gz').is_file())
           print('HFT_SNAPSHOT',json.dumps(r))
+          import collections
+          from datetime import datetime,timezone
+          cutoff=int((time.time()-86400)*1000)
+          samples={a:collections.Counter() for a in ("BTC","ETH")}
+          first=None;last=None
+          for f in sorted((p/"data/signal-samples").glob("*.jsonl")):
+              if not f.stem.isdigit() or int(f.stem)<cutoff//3600000:continue
+              for line in f.open():
+                  try:v=json.loads(line)
+                  except ValueError:continue
+                  t=v.get("at_ms",0)
+                  if t<cutoff:continue
+                  first=t if first is None else min(first,t);last=t if last is None else max(last,t)
+                  for a in v.get("assets",[]):
+                      if a.get("asset") in samples:
+                          samples[a["asset"]][a.get("flat") if a.get("fresh") else "not_fresh"]+=1
+          print("SAMPLED_SIGNALS",json.dumps({"first_ms":first,"last_ms":last,"counts":samples}))
+          print("CURRENT_PAPER",json.dumps([{k:a.get(k) for k in ("asset","entries","closed","halted")} for a in s.get("native_leadlag",{}).get("paper_shadow",{}).get("assets",[])]))
+          records=collections.Counter()
+          for f in sorted((p/"data/demo-execution-journal").glob("*.state.json")):
+              try:v=json.loads(f.read_text())
+              except (OSError,ValueError):continue
+              event=v.get("event",{})
+              records[str(event.get("kind","unknown"))]+=1
+          print("DEMO_JOURNAL_EVENT_COUNTS",json.dumps(records))
+          submissions=collections.Counter()
+          for f in (p/"data/demo-execution-journal").rglob("*.submission.jsonl"):
+              for line in f.open():
+                  try:v=json.loads(line)
+                  except ValueError:continue
+                  submissions[str(v.get("event","unknown"))]+=1
+          print("DEMO_SUBMISSION_COUNTS",json.dumps(submissions))
           PY
           SH
