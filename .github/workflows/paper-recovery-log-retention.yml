@@ -13,6 +13,8 @@ jobs:
   snapshot:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
+    env:
+      RELEASE_PACKAGE: paper-recovery.tar.gz
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
@@ -20,12 +22,13 @@ jobs:
         run: |
           python3 -m unittest discover -s deploy/vps -p test_log_retention.py
           cargo test --features testnet-execution
-          cargo build --release --features testnet-execution --bin demo-execution --bin crypto-hft-engine --bin demo-market-monitor
+          cargo build --release --features testnet-execution --bin demo-execution --bin crypto-hft-engine
           bash -n deploy/vps/paper-recovery-log-retention.sh
           mkdir package
           cp target/release/crypto-hft-engine target/release/demo-execution deploy/vps/rotate-application-logs.py deploy/vps/crypto-hft-engine-log-retention.service deploy/vps/crypto-hft-engine-log-retention.timer package/
           (cd package && sha256sum crypto-hft-engine demo-execution rotate-application-logs.py crypto-hft-engine-log-retention.service crypto-hft-engine-log-retention.timer > SHA256SUMS)
-          tar -czf paper-recovery.tar.gz -C package .
+          tar -czf "$RELEASE_PACKAGE" -C package .
+          tar -tzf "$RELEASE_PACKAGE"
       - name: Deploy guarded recovery and log retention
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -42,5 +45,6 @@ jobs:
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/data/native-paper/active"'
-          scp "${opts[@]}" collector.tar.gz "$VPS_USER@$VPS_HOST:.hft-paper-recovery-$GITHUB_RUN_ID.tar.gz"
+          test -s "$RELEASE_PACKAGE"
+          scp "${opts[@]}" "$RELEASE_PACKAGE" "$VPS_USER@$VPS_HOST:.hft-paper-recovery-$GITHUB_RUN_ID.tar.gz"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" < deploy/vps/paper-recovery-log-retention.sh
