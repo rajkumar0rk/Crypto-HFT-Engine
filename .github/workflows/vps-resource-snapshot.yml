@@ -71,6 +71,8 @@ jobs:
           r['strategies']=[{k:x.get(k) for k in ['strategy','state','entries','closed','net_micro']} for x in s.get('strategies',[])]
           r['archive_count']=sum(1 for x in (p/'data/live').glob('live-*/*.done') if (x/'raw.ticks.gz').is_file())
           print('HFT_SNAPSHOT',json.dumps(r))
+          print("FORWARD_CURRENT",json.dumps({"active":s.get("forward_active_configurations"),"mode":s.get("forward_mode"),"raw_recording":s.get("raw_tick_recording"),"depth":s.get("forward_depth"),"fresh":s.get("all_venues_fresh"),"accounts":[{k:x.get(k) for k in ("strategy","mode","state","evaluations","training_labels","model_ready","signals","entries","closed","net_micro","halt_reason")} for x in s.get("forward_strategies",[])]}))
+
           print("RESEARCH_SIGNAL_AUDIT",json.dumps([{k:x.get(k) for k in ("strategy","state","evaluations","max_abs_forecast_bps","signals","rejected","entries","closed","initial_paper_gate_passed","reliability_validated","halt_reason")} for x in s.get("strategies",[])]))
           cp_research=json.loads((p/"data/portfolio-checkpoint.json").read_text())["portfolio"]
           print("RESEARCH_MODEL_AUDIT",json.dumps([{"kind":c.get("kind"),"model_installed":c.get("model") is not None,"trial_pending":c.get("trial") is not None,"training_samples":(c.get("model") or {}).get("train_samples"),"test_labels":(c.get("model") or {}).get("test_labels"),"initial_eligible":(c.get("model") or {}).get("paper_eligible"),"holdout_net":((c.get("model") or {}).get("normal") or {}).get("net"),"holdout_stress":((c.get("model") or {}).get("normal") or {}).get("stress")} for c in [cp_research.get("candidate"),*cp_research.get("additional",[])] if c]))
