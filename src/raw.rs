@@ -46,9 +46,9 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
                                     seen=Instant::now(); delay=1;
                                     // Verify Delta depth before trusting subsequent updates.
                                     // Save every delivered text frame, including a corrupt frame for audit.
-                                    let broken = s.id==0 && raw.contains("\"ob_updates\"") && raw.contains("\"action\"") && book.apply(raw.as_ref()).is_err();
+                                    let depth_error = if s.id==0 && raw.contains("\"ob_updates\"") && raw.contains("\"action\""){book.apply(raw.as_ref()).err()}else{None};
                                     permit.send(Frame{source:s.id,at,bytes:raw.as_bytes().to_vec()});
-                                    if broken { eprintln!("Delta depth integrity failure; reconnecting for snapshot"); break; }
+                                    if let Some(reason)=depth_error { eprintln!("Delta depth integrity failure: {reason}; reconnecting for snapshot"); break; }
                                 }
                                 Some(Ok(Message::Ping(p)))=>{
                                     if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Pong(p))).await,Ok(Ok(()))) {break;}

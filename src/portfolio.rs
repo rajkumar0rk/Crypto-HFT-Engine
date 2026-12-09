@@ -59,7 +59,7 @@ impl Portfolio{
         if matches!(decoded,Decoded::Gap(0)){self.funding.quote=None;self.funding.mark=None;}
         for lane in &mut self.lanes{if !self.retired||lane.session.needs_retirement_exit(){lane.session.apply_decoded(at,&decoded)?;}}
         for c in self.candidate.iter_mut().chain(self.additional.iter_mut()){
-            let before=c.recovery_marker();c.apply(self.anchor,at,&decoded)?;
+            let before=c.recovery_marker();if self.forward.is_empty()||c.needs_position_management(){c.apply(self.anchor,at,&decoded)?;}
             if before!=c.recovery_marker(){self.research_revision=self.research_revision.saturating_add(1);}
         }
         if !self.forward.is_empty(){

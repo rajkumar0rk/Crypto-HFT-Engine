@@ -288,6 +288,7 @@ impl Live{
         if self.model.as_ref().is_some_and(|old|old.last>m.last||old.qualified()){return Ok(false)}
         self.model=Some(m);self.features.clear();Ok(true)
     }
+    pub(crate) fn needs_position_management(&self)->bool{self.trial.is_some()||self.recovery_pending}
     pub fn enabled(&self)->bool{self.model.as_ref().is_some_and(|m|m.qualified())&&!self.halted}
     // Existing positions are never discarded during a gap. Cancel only an
     // unfilled simulated entry, clear feature history and forbid new entries
