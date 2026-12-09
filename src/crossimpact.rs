@@ -443,7 +443,7 @@ pub fn forensic_spread(data:&Path,output:&Path)->R<()>{
                 found=Some((pre,t));
             }else if prev.is_some(){replay.legacy_apply(0,boot,&Decoded::Gap(0))?;}
         }else if prev.as_ref().is_some_and(|(_,i)|i+1!=index){return Err("missing archive segment".into())}
-        prev=Some((run,index));
+        prev=Some((run.clone(),index));
         let mut child=Command::new("gzip").arg("-dc").stdin(Stdio::from(File::open(path.join("raw.ticks.gz"))?)).stdout(Stdio::piped()).spawn()?;
         let mut r=BufReader::with_capacity(256*1024,child.stdout.take().ok_or("gzip pipe")?);
         let mut head=[0u8;16];r.read_exact(&mut head)?;

@@ -2,7 +2,7 @@ name: Verify historical Spread 60s recovery from 294 archived segments
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/replay-halted-spread.yml']
+    paths: ['.github/workflows/replay-halted-spread.yml', 'src/crossimpact.rs']
   workflow_dispatch:
 permissions:
   contents: read
