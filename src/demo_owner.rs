@@ -14,7 +14,7 @@ pub struct Market{
     /// Must originate from Demo market data, NOT production quotes.
     pub demo:DemoQuote,
 }
-fn usable(m:Market,a:Asset,now:u64)->bool{
+pub(crate) fn usable(m:Market,a:Asset,now:u64)->bool{
     let q=m.demo.quote;
     m.signal.asset==a&&Signal::new(a,m.signal.binance,m.signal.delta,now).is_some()&&
     q.bid>0&&q.ask>=q.bid&&q.bid_size>0&&q.ask_size>0&&q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=MAX_AGE_NS&&
@@ -37,7 +37,7 @@ trait Backend{
     async fn pending_ack(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,_ack:Option<u64>)->R<crate::demo_reconcile::Evidence>{self.pending(a,i,start).await}
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>;
 }
-struct Exchange{reader:Reader,writer:DemoWriter}
+pub(crate) struct Exchange{pub(crate) reader:Reader,pub(crate) writer:DemoWriter}
 impl Backend for Exchange{
     fn product(&self,a:Asset)->crate::demo_order::Product{self.reader.product_for(a)}
     fn market_operational(&self,a:Asset,now:u64)->bool{
@@ -51,7 +51,7 @@ impl Backend for Exchange{
     async fn pending_ack(&mut self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>)->R<crate::demo_reconcile::Evidence>{self.reader.pending_evidence_ack(a,i,start,ack).await}
     async fn submit(&mut self,state:&mut DurableRuntime,a:Asset,p:&crate::demo_order::Prepared)->R<Submission>{state.submit_persisted(a,p,&mut self.writer).await}
 }
-pub struct Owner{state:DurableRuntime,backend:Exchange}
+pub struct Owner{pub(crate) state:DurableRuntime,pub(crate) backend:Exchange}
 impl Owner{
     // Construction is explicitly gated, and only local Demo credentials may
     // be used. No deployment workflow calls this method.

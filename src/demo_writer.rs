@@ -55,7 +55,13 @@ impl Transport for ExchangeTransport<'_>{
 // A distinct write-ahead submission record prevents duplicate POSTs even
 // if a previous response was lost. Never infer a fill from this record.
 pub(crate) async fn submit_once<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>)->R<Submission>{
-    validate(p,lane,pid,clock()?)?;
+    submit_guarded(transport,asset,account,pid,p,lane,dir,clock,||true).await
+}
+async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>,guard:impl Fn()->bool)->R<Submission>{
+    let now=clock()?;
+    // Validate structure even if time expired so an explicit durable no-POST
+    // terminal record can safely resolve the locally prepared intent.
+    validate(p,lane,pid,now.min(p.valid_until_ns))?;
     let path=dir.join(format!("{}.intent.json",p.intent.id));
     let mut buf=Vec::new();File::open(path)?.take(4097).read_to_end(&mut buf)?;
     if buf.len()>4096||serde_json::from_slice::<Intent>(&buf)?!=p.intent{return Err("durable intent mismatch".into())}
@@ -69,17 +75,20 @@ pub(crate) async fn submit_once<T:Transport>(transport:&mut T,asset:Asset,accoun
     audit.sync_all()?;File::open(dir)?.sync_all()?;
     // After the durable write, check freshness again. A skipped request is
     // still never reused: the owner reconciles or creates a new intent.
-    if clock()?>p.valid_until_ns{
-        writeln!(audit,"{}",json!({"event":"expired_before_post"}))?;audit.sync_all()?;
-        return Err("Demo quote expired before POST".into())
+    let now=clock()?;
+    if now>p.valid_until_ns||!guard(){
+        writeln!(audit,"{}",json!({"event":"expired_before_post","at_ns":now}))?;audit.sync_all()?;
+        return Err("Demo admission invalidated before POST".into())
     }
+    let post_at=clock()?;
     let outcome=match transport.post(&body).await{
         Ok(v)=>verify_ack(&v,&p.intent,account,asset).map(|id|Submission::Acknowledged{exchange_order_id:id}).unwrap_or(Submission::Unknown),
         Err(_)=>Submission::Unknown,
     };
+    let ack_at=clock()?;
     match outcome{
-        Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id}))?,
-        Submission::Unknown=>writeln!(audit,"{}",json!({"event":"unknown_reconcile_before_any_retry"}))?,
+        Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"post_at_ns":post_at,"ack_at_ns":ack_at}))?,
+        Submission::Unknown=>writeln!(audit,"{}",json!({"event":"unknown_reconcile_before_any_retry","post_at_ns":post_at,"ack_at_ns":ack_at}))?,
     }
     audit.sync_all()?;
     Ok(outcome)
@@ -123,11 +132,17 @@ impl DemoWriter{
     /// Step 2 must provide the recovered, single-owner lane and verified
     /// current market/position/protection/wallet evidence. This only transports
     /// the already validated, persisted order. It never retries a submission.
-    pub async fn submit(&mut self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path)->R<Submission>{
+    pub async fn submit(&self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path)->R<Submission>{
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo write gate closed".into())}
         let pid=self.products[if asset==Asset::Btc{0}else{1}];
         let mut transport=ExchangeTransport(&self.transport);
         submit_once(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?)).await
+    }
+    pub(crate) async fn submit_with_guard(&self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path,guard:impl Fn()->bool)->R<Submission>{
+        if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES")||std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo write gate closed".into())}
+        let pid=self.products[if asset==Asset::Btc{0}else{1}];
+        let mut transport=ExchangeTransport(&self.transport);
+        submit_guarded(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?),guard).await
     }
 }
 #[cfg(test)]mod tests{

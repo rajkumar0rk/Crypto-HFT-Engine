@@ -125,7 +125,8 @@ impl DurableRuntime{
             let r:Record=read(&self.dir.join(filename(seq)))?;
             if r.event.get("kind").and_then(Value::as_str)==Some("intent_prepared")&&r.event.get("id").and_then(Value::as_str)==Some(p.id.as_str()){
                 let expiry=r.event.get("valid_until_ns").and_then(Value::as_u64).ok_or_else(||err("missing admission time"))?;
-                return Ok(Some(expiry.saturating_sub(MAX_AGE_NS).saturating_sub(1_000_000_000)/1000));
+                let admitted=r.event.get("admitted_ns").and_then(Value::as_u64).unwrap_or(expiry.saturating_sub(MAX_AGE_NS));
+                return Ok(Some(admitted.saturating_sub(1_000_000_000)/1000));
             }
         }
         Err(err("missing pending intent record"))
@@ -218,11 +219,50 @@ impl DurableRuntime{
     // Mock-only admission while Step 5/7 are incomplete. Recovered pending
     // intents never enter this path, and cannot be resubmitted by this wrapper.
     pub fn prepare_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,id:&str)->io::Result<Option<Prepared>>{
+        self.prepare_bounded(a,e,now,id,u64::MAX,0)
+    }
+    pub(crate) fn prepare_bounded(&mut self,a:Asset,e:DemoEvidence,now:u64,id:&str,deadline:u64,min_budget:u64)->io::Result<Option<Prepared>>{
         self.healthy()?;
         if !self.admission_ready(a)||!valid_id(id)||self.known_ids.contains(id){return Ok(None)}
-        let p=match self.runtime.prepare_mock(a,e,now,id,&self.dir){Ok(p)=>p,Err(e)=>{self.poisoned=true;self.recovery=[false;2];return Err(e)}};
-        if let Some(p)=&p{self.known_ids.insert(id.to_owned());self.record(json!({"kind":"intent_prepared","asset":idx(a),"id":id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro}))?;}
+        let p=match self.runtime.prepare_bounded(a,e,now,id,&self.dir,deadline,min_budget){Ok(p)=>p,Err(e)=>{self.poisoned=true;self.recovery=[false;2];return Err(e)}};
+        if let Some(p)=&p{self.known_ids.insert(id.to_owned());self.record(json!({"kind":"intent_prepared","asset":idx(a),"id":id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now}))?;}
         Ok(p)
+    }
+    // The coordinator owns the journal and reserves collateral synchronously.
+    // Network tasks receive only the immutable, already-persisted lane ticket.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn submission_ticket(&self,a:Asset,p:&Prepared,writer:&crate::demo_writer::DemoWriter)->io::Result<(Lane,PathBuf)>{
+        self.healthy()?;
+        let l=&self.runtime.demo[idx(a)];
+        if !self.admission_ready(a)||writer.identity()!=(self.account,self.products)||l.pending.as_ref()!=Some(&p.intent)||
+           (!p.intent.reduce_only&&self.runtime.wallet.reserved_for(a)!=p.reserve_micro){return Err(err("invalid prepared submission ticket"))}
+        Ok((l.clone(),self.dir.clone()))
+    }
+    // Only a durable, explicit before-POST terminal marker proves that no
+    // order was sent. A timeout, missing file or missing exchange order does not.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn clear_proven_unsent(&mut self,a:Asset)->io::Result<bool>{
+        self.healthy()?;
+        let i=idx(a);let Some(intent)=self.runtime.demo[i].pending.clone()else{return Ok(false)};
+        let path=self.dir.join(format!("{}.submission.jsonl",intent.id));
+        let file=match File::open(&path){Ok(f)=>f,Err(e) if e.kind()==io::ErrorKind::NotFound=>return Ok(false),Err(e)=>return Err(e)};
+        let mut raw=String::new();file.take(16385).read_to_string(&mut raw)?;
+        if raw.len()>16384{return Err(err("invalid submission audit"))}
+        let mut lines=raw.lines();let Some(first)=lines.next()else{return Ok(false)};
+        let Some(last)=lines.next()else{return Ok(false)};
+        if lines.next().is_some(){return Err(err("invalid submission audit"))}
+        let first:Value=serde_json::from_str(first).map_err(io::Error::other)?;
+        let last:Value=serde_json::from_str(last).map_err(io::Error::other)?;
+        if first["event"]!="prepared"||first["client_order_id"]!=intent.id||first["endpoint"]!="delta-india-testnet"||
+           first["body"]["product_id"].as_u64()!=Some(intent.product_id)||first["body"]["client_order_id"]!=intent.id{return Err(err("invalid submission audit"))}
+        if last["event"]!="expired_before_post"{return Ok(false)}
+        // The writer is the sole owner of this audit; its terminal marker is
+        // fsynced before returning. There is no synthetic exchange receipt.
+        self.runtime.demo[i].pending=None;
+        if self.runtime.demo[i].owned==0{self.runtime.wallet.release_reconciled_flat(a,0,false);}
+        self.invalidate_recovery();
+        self.record(json!({"kind":"intent_not_transmitted","asset":i,"id":intent.id,"reason":"durable_before_post_marker"}))?;
+        Ok(true)
     }
     pub fn reconcile_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,o:Option<&OrderEvidence>)->io::Result<Outcome>{
         self.healthy()?;let i=idx(a);let old=self.runtime.demo[i].clone();let r=self.runtime.reconcile_mock(a,e,now,o);

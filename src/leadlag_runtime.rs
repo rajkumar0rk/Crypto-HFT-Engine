@@ -57,14 +57,18 @@ impl Runtime{
     // The mock caller explicitly requests preparation. Persist before returning a
     // payload. Unknown outcomes retain both the pending order and wallet reserve.
     pub fn prepare_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,id:&str,dir:&Path)->std::io::Result<Option<Prepared>>{
+        self.prepare_bounded(a,e,now,id,dir,u64::MAX,0)
+    }
+    pub(crate) fn prepare_bounded(&mut self,a:Asset,e:DemoEvidence,now:u64,id:&str,dir:&Path,deadline:u64,min_budget:u64)->std::io::Result<Option<Prepared>>{
         let i=idx(a);
         if !e.account_verified||!e.isolated_10x||e.product.asset!=a||e.product.id!=self.demo[i].product_id||
             e.snapshot_ns>now||now-e.snapshot_ns>MAX_AGE_NS||e.position_lots!=self.demo[i].owned||
             (e.position_lots!=0&&!e.protection_verified){return Ok(None)}
         let Some((_,action))=self.candidate(a,now)else{return Ok(None)};
         let Some(intent)=self.demo[i].plan_action(action,id,e.position_lots)else{return Ok(None)};
-        let Some(p)=e.product.prepare(&intent,e.quote,now,e.available_micro)else{return Ok(None)};
-        if now>p.valid_until_ns{return Ok(None)}
+        let Some(mut p)=e.product.prepare(&intent,e.quote,now,e.available_micro)else{return Ok(None)};
+        p.valid_until_ns=p.valid_until_ns.min(deadline);
+        if now.saturating_add(min_budget)>p.valid_until_ns{return Ok(None)}
         if !intent.reduce_only&&!self.wallet.reserve(a,p.reserve_micro,e.available_micro){return Ok(None)}
         if let Err(err)=self.demo[i].persist_intent(intent.clone(),dir){
             // No transmission occurred. A partial durable file can exist: stop
