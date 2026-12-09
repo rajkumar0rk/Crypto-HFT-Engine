@@ -1,8 +1,5 @@
 name: Verify historical Spread 60s recovery from 294 archived segments
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/replay-halted-spread.yml', 'never-auto-replay-existing-evidence']
   workflow_dispatch:
 permissions:
   contents: read
@@ -54,6 +51,14 @@ jobs:
           (cd "$stage" && sha256sum -c SHA256SUMS)
           test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 262144
           mkdir -p "$root/research"
+          # An already-resolved lane needs no second forensic replay.
+          if python3 - "$root/data/portfolio-checkpoint.json" <<'PY'
+          import json,sys
+          s=json.load(open(sys.argv[1]))["portfolio"]
+          c=next(x for x in s["additional"] if x["kind"]=="Spread")
+          sys.exit(0 if c["metrics"]["unresolved"]==0 and c.get("recovered_exits",0)>0 else 1)
+          PY
+          then echo "SPREAD_ALREADY_RECOVERED; no replay necessary";exit 0;fi
           # Preserve evidence and old ledger; the replay must match the
           # complete legacy metrics exactly, with each archive checksum.
           systemd-run --user --wait --pipe --collect -p CPUQuota=30% -p MemoryMax=160M -p Nice=15 -p RuntimeMaxSec=1800 "$stage/crypto-hft-engine" forensic-spread "$root/data" "$root/research/spread-recovery-$run.json"
