@@ -44,6 +44,20 @@ jobs:
               if v is None:continue
               a=v["metrics"];t=v.get("trial")
               print("BACKUP_EVIDENCE",json.dumps({"backup":p.parent.name,"version":c["version"],"run":c["run"],"index":c["index"],"offset":c["offset"],"trades":a["trades"],"unresolved":a["unresolved"],"net":a["net"],"trial_present":t is not None,"entry_present":bool(t and t[0]["entry"]),"checkpoint_utc":datetime.datetime.fromtimestamp((c["portfolio"]["anchor"]+c["portfolio"]["at"])/1e9,datetime.timezone.utc).isoformat()}))
+          model=root/"data/spread-reversion-paper-model.json"
+          installed=model.stat().st_mtime_ns
+          m=json.loads(model.read_text())
+          print("SPREAD_MODEL_RANGE",json.dumps({"installed_ns":installed,"model_last_ns":m["last"],"halt_ns":end}))
+          total=0
+          for run in sorted((root/"data/live").glob("live-*")):
+              try:boot=int(run.name.removeprefix("live-"))
+              except ValueError:continue
+              if not m["last"]<=boot<=end:continue
+              segments=sorted(run.glob("*.done"));ready=sorted(run.glob("*.ready"))
+              done=[x for x in segments if (x/"raw.ticks.gz").is_file() and (x/"raw.sha256").is_file()]
+              total+=len(done)
+              print("FORENSIC_RANGE_RUN",json.dumps({"run":run.name,"after_install":boot>=installed,"done":len(done),"ready":len(ready),"first":done[0].name if done else None,"last":done[-1].name if done else None}))
+          print("FORENSIC_RANGE_COUNT",total)
           # Run directory names contain wall-clock start timestamps. Report
           # coverage bounds and the nearest archive runs, not any raw payload.
           runs=[]
