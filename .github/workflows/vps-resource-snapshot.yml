@@ -88,6 +88,10 @@ jobs:
                       if a.get("asset") in samples:
                           samples[a["asset"]][a.get("flat") if a.get("fresh") else "not_fresh"]+=1
           print("SAMPLED_SIGNALS",json.dumps({"first_ms":first,"last_ms":last,"counts":samples}))
+          cp=json.loads((p/"data/portfolio-checkpoint.json").read_text())["portfolio"]
+          for c in [cp.get("candidate"),*cp.get("additional",[])]:
+              if c and c.get("halted"):
+                  m=c["metrics"];print("HALTED_PAPER_EVIDENCE",json.dumps({"kind":c.get("kind"),"unresolved":m.get("unresolved"),"net":m.get("net"),"max_dd":m.get("max_dd"),"trial_retained":c.get("trial") is not None,"halt_reason":c.get("halt_reason")}))
           print("CURRENT_PAPER",json.dumps([{k:a.get(k) for k in ("asset","entries","closed","halted")} for a in s.get("native_leadlag",{}).get("paper_shadow",{}).get("assets",[])]))
           records=collections.Counter()
           for f in sorted((p/"data/demo-execution-journal").glob("*.state.json")):

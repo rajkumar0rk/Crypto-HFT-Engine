@@ -88,5 +88,40 @@ systemctl --user disable --now "$worker"
 ! systemctl --user is-active --quiet "$worker"
 systemctl --user start crypto-hft-engine-leadlag-dashboard.service
 curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c 'import json,sys;s=json.load(sys.stdin);assert len(s["strategies"])==2 and all(a["source"]=="native_rust" for a in s["strategies"]);print("NATIVE_PAPER_HISTORY_VERIFIED",json.dumps([{k:a.get(k) for k in ("asset","entries","closed")} for a in s["strategies"]]))'
+# Probe both live producers via the exact local socket, without arming a writer.
+# Refuse to displace any active execution receiver.
+python3 - "$root/data" <<'PY'
+import fcntl,sys,socket,time,json,os,pathlib
+d=pathlib.Path(sys.argv[1]);assert d.stat().st_mode & 0o077==0
+path=d/"signal-ipc.sock"
+with (d/"signal-ipc.lock").open("a") as lock:
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if path.exists():
+        assert path.is_socket()
+        path.unlink()
+    s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
+    try:
+        s.bind(str(path));os.chmod(path,0o600);s.settimeout(2)
+        seen={};end=time.monotonic()+12
+        while time.monotonic()<end:
+            try:v=json.loads(s.recv(4096))
+            except socket.timeout:continue
+            now=time.time_ns()
+            if not 0<=now-v["sent_ns"]<=500_000_000:continue
+            for key,rows in v["payload"].items():
+                if key in ("Production","Demo") and len(rows)==2 and all(x is not None for x in rows):
+                    seen[key]=round((now-v["sent_ns"])/1e6,3)
+            if len(seen)==2:break
+        assert len(seen)==2, "both fresh IPC publishers not verified"
+        print("LIVE_IPC_VERIFIED",seen)
+    finally:
+        s.close();path.unlink(missing_ok=True)
+PY
+# Install the upgraded consumer only after verifying producers. Preserve the
+# local-arm policy; do not restart the authenticated service from CI.
+"$stage/demo-execution" --help
+install -m 0700 "$stage/demo-execution" "$root/bin/demo-execution.ipc-new"
+mv "$root/bin/demo-execution.ipc-new" "$root/bin/demo-execution"
+printf '%s\n' "$commit" > "$root/DEMO_EXECUTION_COMMIT"
 printf '%s\n' "$commit" > "$root/DEPLOYED_COMMIT"
 echo "IPC_PRODUCERS_DEPLOYED; no archive or trade journal deleted; Demo execution requires local activation"

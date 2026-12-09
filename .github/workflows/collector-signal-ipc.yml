@@ -18,12 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - name: Test and build checkpoint-only collector
         run: |
-          cargo test
-          cargo build --release --bin crypto-hft-engine --bin demo-market-monitor
+          cargo test --features testnet-execution
+          cargo build --release --features testnet-execution --bin demo-execution --bin crypto-hft-engine --bin demo-market-monitor
           bash -n deploy/vps/live.sh
           mkdir package
-          cp target/release/crypto-hft-engine target/release/demo-market-monitor deploy/vps/live.sh package/
-          (cd package && sha256sum crypto-hft-engine demo-market-monitor live.sh > SHA256SUMS)
+          cp target/release/crypto-hft-engine target/release/demo-market-monitor target/release/demo-execution deploy/vps/live.sh package/
+          (cd package && sha256sum crypto-hft-engine demo-market-monitor demo-execution live.sh > SHA256SUMS)
           tar -czf collector.tar.gz -C package .
       - name: Cut over collector without changing Demo service or deleting history
         env:
