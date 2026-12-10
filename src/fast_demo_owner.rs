@@ -385,6 +385,35 @@ impl FastOwner{
         let mut missing=parts;missing[0]=None;assert!(combine(missing,t+100,ep,5).is_none());
         let mut mixed=parts;mixed[2].as_mut().unwrap().epoch=(2,2,0,true,true);assert!(combine(mixed,t+100,ep,5).is_none());
     }
+    #[test]fn direct_admission_needs_only_verified_local_state_and_survives_restart(){
+        use crate::leadlag_execution::Direction;
+        let t=10_000_000_000;
+        let d=std::env::temp_dir().join(format!("hft-direct-admit-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        std::fs::create_dir(&d).unwrap();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;std::fs::set_permissions(&d,std::fs::Permissions::from_mode(0o700)).unwrap();}
+        let mut state=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        let prepared=|a:Asset,id:&str,at:u64|{
+            let (pid,px)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};
+            let product=Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
+            product.prepare(&crate::leadlag_execution::Intent{id:id.into(),product_id:pid,side:Direction::Buy,size:5,reduce_only:false,before:0},crate::demo_order::DemoQuote{quote:q(px,px+100_000,at),mark_micro:px,mark_at:at},at,100_000_000).unwrap()
+        };
+        let btc=prepared(Asset::Btc,"direct-btc",t);
+        assert!(state.admit_local(Asset::Btc,btc.clone(),100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
+        for a in ASSETS{assert!(state.observe_recovery(a,0,false,t,t).unwrap());}
+        assert!(state.admit_local(Asset::Btc,btc.clone(),100_000_000,t,t).unwrap().is_none());
+        let accepted=state.admit_local(Asset::Btc,btc.clone(),100_000_000,t,t+MAX_AGE_NS).unwrap().unwrap();
+        assert_eq!(accepted.body,btc.body);
+        assert!(state.admit_local(Asset::Btc,btc,100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
+        let eth=prepared(Asset::Eth,"direct-eth",t);
+        assert!(state.admit_local(Asset::Eth,eth.clone(),accepted.reserve_micro,t,t+MAX_AGE_NS).unwrap().is_none());
+        assert!(state.admit_local(Asset::Eth,eth,100_000_000,t,t+MAX_AGE_NS).unwrap().is_some());
+        let reserved=state.runtime().wallet.reserved();drop(state);
+        let mut restored=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert_eq!(restored.runtime().wallet.reserved(),reserved);
+        assert!(restored.runtime().demo.iter().all(|l|l.pending.is_some()));
+        assert!(restored.admit_local(Asset::Btc,prepared(Asset::Btc,"direct-retry",t),100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
+        drop(restored);std::fs::remove_dir_all(d).unwrap();
+    }
     #[test]fn local_permit_is_independent_of_other_product_but_not_shared_risk(){
         let t=10_000_000_000;let ep=(1,2,0,true,true);
         let p=|part|Some(TimedPart{part,epoch:ep,generation:1,finished:t+100});
