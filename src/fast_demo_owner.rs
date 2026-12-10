@@ -4,7 +4,7 @@
 //! transitions. Unknown submissions are reconciled, never retried.
 use crate::{demo_owner::{Owner,Market,Cycle,usable},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
     demo_private::Status,leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_execution::{Lane,Outcome},
-    leadlag_store::DurableRuntime,demo_order::{Product,Prepared},
+    leadlag_store::DurableRuntime,demo_order::{Product,SHARED_CAPITAL_MICRO},
     signal_ipc::Latest,Side};
 use std::{path::Path,rc::Rc,time::{Instant,Duration}};
 use tokio::{sync::watch,task::JoinHandle};
@@ -34,13 +34,6 @@ pub fn market_at(latest:&Latest,now:u64)->[Option<Market>;2]{
 fn action(m:Market,l:&Lane)->Action{m.signal.evaluate().for_position(pos(l))}
 fn entry(a:Action)->bool{matches!(a,Action::OpenLong|Action::OpenShort)}
 fn label(a:Asset)->&'static str{if a==Asset::Btc{"BTC"}else{"ETH"}}
-fn expected_action(p:&Prepared)->Action{
-    use crate::leadlag_execution::Direction;
-    match (p.intent.side,p.intent.reduce_only){
-        (Direction::Buy,false)=>Action::OpenLong,(Direction::Sell,false)=>Action::OpenShort,
-        (Direction::Buy,true)=>Action::CloseShort,(Direction::Sell,true)=>Action::CloseLong,
-    }
-}
 /// Guard the executable market, not a modeled production fill. The original
 /// production rule must agree with the Demo BBO and the worst permitted IOC
 /// price must leave room for the configured convergence target and fees.
@@ -155,7 +148,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"local_permit_ready":self.local.map(|s|s.is_some()),"per_asset_product_permit":true,"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"local_permit_ready":self.state.runtime().demo.each_ref().map(|l|!l.halted&&l.pending.is_none()),"per_asset_product_permit":false,"durable_intent":true});
         report["execution_matched_paper"]=self.audit.report();
         report
     }
@@ -298,11 +291,10 @@ impl FastOwner{
             if next!=self.last_actions[i]{self.price_rejected_episode[i]=false;self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;if next!=Action::Hold{self.metrics.candidates[i]+=1;}}
             self.last_actions[i]=next;
         }
-        // Local permits are published by the background maintenance above.
-        // A signal neither launches nor waits for verification requests.
-        // A missing permit fails closed and is attributed in the audit.
-        let mut waiting_for_local=false;
-        let mut launched=false;let mut market_fresh=false;let mut tradable=false;
+        // Background account evidence is diagnostic only. The order path
+        // uses the durable lane, configured local capital and signal payload.
+        // Never wait for an account/product snapshot before submitting.
+        let mut launched=false;let mut market_fresh=false;
         // Exits before entries; BTC/ETH share serialized reservations but
         // network submission is independent after each durable admission.
         let mut assets=ASSETS;
@@ -311,67 +303,51 @@ impl FastOwner{
             let i=index(a);
             if self.state.runtime().demo[i].pending.is_some()||self.posts[i].is_some()||self.rec[i].is_some(){self.audit.block(i,now,"pending_order_or_reconciliation");continue}
             let now=crate::journal::utc_ns()?;
-            let Some(s)=self.local[i].filter(|s|s.valid(now,epoch(*private.borrow()),self.generation))else{
-                waiting_for_local=true;self.audit.block(i,now,"local_account_state_unavailable_or_expired");
-                if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_recovery[i]+=1;self.metrics.blocked_episode[i]=true;}continue
-            };
-            let (market_status,market_at_ns)=s.market[i];
-            if market_status!="operational"||market_at_ns>now||now-market_at_ns>MAX_AGE_NS{self.audit.block(i,now,"product_not_operational_or_stale");if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_market[i]+=1;self.metrics.blocked_episode[i]=true;}continue}
-            tradable=true;
             let Some(m)=market_at(&latest.borrow(),now)[i].filter(|m|usable(*m,a,now))else{self.audit.block(i,now,"demo_market_evidence_unavailable");continue};
             market_fresh=true;
             let decision=action(m,&self.state.runtime().demo[i]);if decision==Action::Hold{continue}
             let product=self.reader.product_for(a);
-            let (owned,_,_,at)=s.lanes[i];
+            let owned=self.state.runtime().demo[i].owned;
             let id=format!("hft-{:016x}",now);
             let Some(intent)=self.state.runtime().demo[i].plan(m.signal,a,&id,owned)else{self.audit.block(i,now,"intent_ownership_or_state_gate");continue};
-            let Some(preview)=product.prepare(&intent,m.demo,now,s.available)else{self.audit.block(i,now,"product_prepare_depth_margin_or_stop_gate");continue};
+            let Some(preview)=product.prepare(&intent,m.demo,now,SHARED_CAPITAL_MICRO)else{self.audit.block(i,now,"product_prepare_depth_margin_or_stop_gate");continue};
             if !price_guard(m,decision,product,preview.limit_micro,now){
                 self.audit.block(i,now,"executable_price_fee_guard");
                 // Count rejected evaluations once per distinct executable
                 // quote, rather than treating every timer tick as a trade.
                 if !self.price_rejected_episode[i]{self.metrics.price_rejected[i]+=1;self.price_rejected_episode[i]=true;}continue
             }
-            let deadline=s.deadline().min(m.signal.binance.exchange_ns.saturating_add(MAX_AGE_NS)).min(m.signal.delta.exchange_ns.saturating_add(MAX_AGE_NS)).min(market_at_ns.saturating_add(MAX_AGE_NS));
+            let deadline=m.signal.binance.exchange_ns.saturating_add(MAX_AGE_NS).min(m.signal.delta.exchange_ns.saturating_add(MAX_AGE_NS));
             let persist=Instant::now();
             // Only the actual expiry matters before POST. Do not subtract a
             // predicted exchange response time from a valid local permit.
             if now>=deadline.min(preview.valid_until_ns){self.metrics.budget_rejected[i]+=1;self.audit.block(i,now,"local_deadline_expired");continue}
-            let Some(p)=self.state.admit_local(a,preview,s.available,now,deadline)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
+            let Some(p)=self.state.admit_local(a,preview,SHARED_CAPITAL_MICRO,now,deadline)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
             let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
             self.audit.prepared(i,now,&p,product);
             self.metrics.prepared[i]+=1;self.metrics.cache_admission[i]+=1;
             self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(self.candidate_since[i])/1_000_000;
             self.metrics.persist_ms[i]=persist.elapsed().as_millis() as u64;
             self.metrics.persist_latency[i].push(self.metrics.persist_ms[i]);self.metrics.prepare_latency[i].push(self.metrics.signal_to_prepare_ms[i]);
-            let writer=self.writer.clone();let latest=latest.clone();let ws=private.clone();let ep=s.epoch;
+            let writer=self.writer.clone();
             self.posts[i]=Some((Instant::now(),tokio::task::spawn_local(async move{
                 let trace=std::cell::Cell::new(GuardTrace::default());
+                // No second exchange or signal verification after durable admission.
+                // The transport still enforces its immutable payload deadline.
                 let guard=||{
                     let Ok(now)=crate::journal::utc_ns()else{trace.set(GuardTrace{at:0,reason:"clock_unavailable"});return false};
-                    let reason=if epoch(*ws.borrow())!=ep{"private_account_epoch_changed"}
-                    else if let Some(m)=market_at(&latest.borrow(),now)[i]{
-                        if !usable(m,a,now){"demo_market_stale_before_post"}
-                        else if action(m,&lane)!=expected_action(&p){"signal_changed_before_post"}
-                        else{
-                            let executable=if p.intent.side==crate::leadlag_execution::Direction::Buy{m.demo.quote.ask<=p.limit_micro}else{m.demo.quote.bid>=p.limit_micro};
-                            if !executable{"ioc_limit_moved_before_post"}
-                            else if !price_guard(m,expected_action(&p),product,p.limit_micro,now){"executable_fee_guard_before_post"}
-                            else{"passed"}
-                        }
-                    }else{"market_evidence_missing_before_post"};
-                    trace.set(GuardTrace{at:now,reason});reason=="passed"
+                    trace.set(GuardTrace{at:now,reason:"passed"});true
                 };
                 let timing=std::cell::Cell::new(PostTiming::default());
                 let result=writer.submit_with_guard(a,&p,&lane,&dir,guard,|t|timing.set(t)).await;
                 (result,trace.get(),timing.get())
             })));
-            println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={} snapshot_age_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],now.saturating_sub(at)/1_000_000);
+            println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i]);
             launched=true;
         }
         if launched{self.invalidate();}
         self.launch_snapshot(private);
-        Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if launched||self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else if waiting_for_local&&!tradable{Cycle::WaitingForRecovery}else if !tradable{Cycle::WaitingForExchange}else if market_fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
+        Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if launched||self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else if market_fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
     }
 }
 #[cfg(test)]mod tests{
@@ -385,7 +361,7 @@ impl FastOwner{
         let mut missing=parts;missing[0]=None;assert!(combine(missing,t+100,ep,5).is_none());
         let mut mixed=parts;mixed[2].as_mut().unwrap().epoch=(2,2,0,true,true);assert!(combine(mixed,t+100,ep,5).is_none());
     }
-    #[test]fn direct_admission_needs_only_verified_local_state_and_survives_restart(){
+    #[test]fn direct_admission_ignores_background_readiness_and_survives_restart(){
         use crate::leadlag_execution::Direction;
         let t=10_000_000_000;
         let d=std::env::temp_dir().join(format!("hft-direct-admit-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
@@ -398,12 +374,14 @@ impl FastOwner{
             product.prepare(&crate::leadlag_execution::Intent{id:id.into(),product_id:pid,side:Direction::Buy,size:5,reduce_only:false,before:0},crate::demo_order::DemoQuote{quote:q(px,px+100_000,at),mark_micro:px,mark_at:at},at,100_000_000).unwrap()
         };
         let btc=prepared(Asset::Btc,"direct-btc",t);
-        assert!(state.admit_local(Asset::Btc,btc.clone(),100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
-        for a in ASSETS{assert!(state.observe_recovery(a,0,false,t,t).unwrap());}
+        assert!(!state.recovery_ready());
+        state.invalidate_recovery();
         assert!(state.admit_local(Asset::Btc,btc.clone(),100_000_000,t,t).unwrap().is_none());
         let accepted=state.admit_local(Asset::Btc,btc.clone(),100_000_000,t,t+MAX_AGE_NS).unwrap().unwrap();
         assert_eq!(accepted.body,btc.body);
         assert!(state.admit_local(Asset::Btc,btc,100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
+        state.invalidate_recovery();
+        assert!(!state.recovery_ready());
         let eth=prepared(Asset::Eth,"direct-eth",t);
         assert!(state.admit_local(Asset::Eth,eth.clone(),accepted.reserve_micro,t,t+MAX_AGE_NS).unwrap().is_none());
         assert!(state.admit_local(Asset::Eth,eth,100_000_000,t,t+MAX_AGE_NS).unwrap().is_some());
