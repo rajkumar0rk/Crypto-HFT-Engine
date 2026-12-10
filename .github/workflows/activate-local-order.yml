@@ -49,3 +49,5 @@ jobs:
 # Isolate parallel reconciliation fixtures with an atomic test-directory sequence.
 
 # Queue explicit guarded activation after the separate binary-install workflow.
+
+# Activate merged post-order-only background verification change (PR #2).
