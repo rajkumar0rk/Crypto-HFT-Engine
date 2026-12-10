@@ -128,17 +128,19 @@ impl FastOwner{
     pub fn diagnostic(&self)->Option<&str>{self.last_snapshot_error.as_deref()}
     pub fn report(&self)->Value{
         let m=&self.metrics;
-        json!({"architecture":"independent_network_lanes_single_durable_coordinator",
-            "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some()})).collect::<Vec<_>>(),"snapshot_ready_transitions":m.snapshot_ready_transitions,"evidence_ready_fraction":if self.observed_ns>0{Some(self.ready_ns as f64/self.observed_ns as f64)}else{None},"snapshot_counter_semantics":"successful evidence compositions versus failed individual groups; use per-group rates for failure comparisons","latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
+        let groups=(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some()})).collect::<Vec<_>>();
+        let mut report=json!({"architecture":"independent_network_lanes_single_durable_coordinator",
+            "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":groups,"snapshot_ready_transitions":m.snapshot_ready_transitions,"evidence_ready_fraction":if self.observed_ns>0{Some(self.ready_ns as f64/self.observed_ns as f64)}else{None},"snapshot_counter_semantics":"successful evidence compositions versus failed individual groups; use per-group rates for failure comparisons","latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
             "snapshot_refresh_min_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
-            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()),"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),
-            "assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
+            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some())});
+        report["assets"]=json!(ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
                 "blocked_by_account_recovery":m.blocked_recovery[i],"blocked_by_market_evidence":m.blocked_market[i],"prepared":m.prepared[i],"acknowledged":m.acknowledged[i],"not_sent":m.not_sent[i],"reconciled":m.reconciled[i],
                 "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":admission_budget(&m.persist_latency[i],&m.post_latency[i])/1_000_000,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
-                "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})})})
+                "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
+        report
     }
     fn invalidate(&mut self){
         self.cache=None;self.parts=[None;5];self.state.invalidate_recovery();self.generation=self.generation.saturating_add(1);

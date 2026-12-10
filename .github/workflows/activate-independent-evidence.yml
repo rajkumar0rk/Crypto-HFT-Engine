@@ -42,3 +42,5 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
           scp "${opts[@]}" demo-execution.tar.gz "$VPS_USER@$VPS_HOST:.hft-demo-execution-$GITHUB_RUN_ID.tar.gz"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/activate-independent-evidence.sh
+
+# Telemetry report split into bounded macro expansions.
