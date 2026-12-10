@@ -1,7 +1,8 @@
 //! Step 4: exclusive-owner, append-only durable state for native Lead-Lag.
 //! Separate from the existing Python ledgers and collector checkpoints.
 //! Recovery never posts orders; pending intents remain pending and all new
-//! admissions require fresh account verification. No service is installed here.
+//! slow-path admissions require fresh account verification; direct Demo admissions
+//! use durable local ownership and a bounded local capital reservation.
 use crate::{Venue,Quote,leadlag::{Asset,MAX_AGE_NS},leadlag_runtime::{Runtime,DemoEvidence,PaperEvidence},
     leadlag_execution::{Intent,Lane,Outcome,OrderEvidence,LOTS},leadlag_paper::{Lane as Paper,Trade},
     demo_order::{SharedWallet,Prepared,SHARED_CAPITAL_MICRO}};
@@ -229,14 +230,14 @@ impl DurableRuntime{
         Ok(p)
     }
     // Fast-path admission: the owner has already built the exact IOC payload
-    // from a fresh signal and background evidence. Do not rebuild it or
-    // fetch account data here. Recheck ownership, identity, deadline and
-    // shared reservation atomically against the local durable state.
+    // from a fresh signal and local configured capital. Background REST/WS
+    // readiness is not an admission requirement. Preserve durable ownership,
+    // identity, payload expiry and shared local reservation invariants.
     #[cfg(feature="testnet-execution")]
     pub(crate) fn admit_local(&mut self,a:Asset,mut p:Prepared,available:i64,now:u64,deadline:u64)->io::Result<Option<Prepared>>{
         self.healthy()?;let i=idx(a);let intent=&p.intent;let lane=&self.runtime.demo[i];
         p.valid_until_ns=p.valid_until_ns.min(deadline);
-        if !self.admission_ready(a)||lane.halted||lane.pending.is_some()||
+        if lane.halted||lane.pending.is_some()||
            !valid_id(&intent.id)||self.known_ids.contains(&intent.id)||intent.product_id!=self.products[i]||
            intent.before!=lane.owned||intent.size<=0||intent.size>LOTS||p.valid_until_ns<=now||
            p.valid_until_ns-now>MAX_AGE_NS||p.limit_micro<=0||available<0{return Ok(None)}
@@ -265,7 +266,7 @@ impl DurableRuntime{
     pub(crate) fn submission_ticket(&self,a:Asset,p:&Prepared,writer:&crate::demo_writer::DemoWriter)->io::Result<(Lane,PathBuf)>{
         self.healthy()?;
         let l=&self.runtime.demo[idx(a)];
-        if !self.admission_ready(a)||writer.identity()!=(self.account,self.products)||l.pending.as_ref()!=Some(&p.intent)||
+        if l.halted||writer.identity()!=(self.account,self.products)||l.pending.as_ref()!=Some(&p.intent)||
            (!p.intent.reduce_only&&self.runtime.wallet.reserved_for(a)!=p.reserve_micro){return Err(err("invalid prepared submission ticket"))}
         Ok((l.clone(),self.dir.clone()))
     }
