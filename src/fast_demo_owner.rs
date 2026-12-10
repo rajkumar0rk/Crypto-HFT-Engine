@@ -12,6 +12,7 @@ use serde_json::{json,Value};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ASSETS:[Asset;2]=[Asset::Btc,Asset::Eth];
 use crate::demo_latency::{Window,admission_budget};
+use crate::demo_execution_match::{Audit,GuardTrace};
 const REFRESH:Duration=Duration::from_millis(1500);
 const RETRY:Duration=Duration::from_millis(500);
 fn retry_delay(failures:u32,urgent:bool)->Duration{
@@ -104,7 +105,8 @@ struct Metrics{
 pub struct FastOwner{
     state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,
     cache:Option<Snapshot>,parts:[Option<TimedPart>;5],refresh:[Option<JoinHandle<R<TimedPart>>>;5],
-    posts:[Option<(Instant,JoinHandle<R<Submission>>)>;2],
+    posts:[Option<(Instant,JoinHandle<(R<Submission>,GuardTrace)>)>;2],
+    audit:Audit,
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
     retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
     last_snapshot_error:Option<String>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],price_rejected_episode:[bool;2],
@@ -114,7 +116,7 @@ impl FastOwner{
         let old=Owner::connect(dir).await?;
         let now=Instant::now();
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
-            cache:None,parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            cache:None,parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],audit:Audit::new(crate::journal::utc_ns()?),rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
@@ -140,6 +142,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":admission_budget(&m.persist_latency[i],&m.post_latency[i])/1_000_000,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
+        report["execution_matched_paper"]=self.audit.report();
         report
     }
     fn invalidate(&mut self){
@@ -185,11 +188,14 @@ impl FastOwner{
         for a in ASSETS{
             let i=index(a);
             if self.posts[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
-                let (start,h)=self.posts[i].take().unwrap();let result=h.await?;
+                let (start,h)=self.posts[i].take().unwrap();let (result,trace)=h.await?;
                 self.metrics.post_ack_ms[i]=start.elapsed().as_millis() as u64;
                 if matches!(result,Ok(Submission::Acknowledged{..})){self.metrics.post_latency[i].push(self.metrics.post_ack_ms[i]);}
                 if matches!(result,Ok(Submission::Acknowledged{..})){submitted=true;self.metrics.acknowledged[i]+=1;}
-                if self.state.clear_proven_unsent(a)?{self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();}
+                let proven_unsent=self.state.clear_proven_unsent(a)?;
+                let at=crate::journal::utc_ns()?;
+                self.audit.posted(i,at,trace,matches!(result,Ok(Submission::Acknowledged{..})),matches!(result,Ok(Submission::Unknown)),proven_unsent,latest.borrow().demos(at)[i]);
+                if proven_unsent{self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();}
                 self.retry[i]=Instant::now();
                 println!("DEMO_STAGE asset={} stage=post_result elapsed_ms={} acknowledged={} pending={}",label(a),self.metrics.post_ack_ms[i],matches!(result,Ok(Submission::Acknowledged{..})),self.state.runtime().demo[i].pending.is_some());
             }
@@ -197,11 +203,13 @@ impl FastOwner{
                 let (start,h)=self.rec[i].take().unwrap();let result=h.await?;
                 self.metrics.reconcile_ms[i]=start.elapsed().as_millis() as u64;
                 match result{
-                    Ok(e)=>match self.state.reconcile_verified(a,&e,crate::journal::utc_ns()?)?{
+                    Ok(e)=>{let was_pending=self.state.runtime().demo[i].pending.is_some();let now=crate::journal::utc_ns()?;let outcome=self.state.reconcile_verified(a,&e,now)?;
+                        if was_pending&&self.state.runtime().demo[i].pending.is_none()&&matches!(outcome,Outcome::Reconciled|Outcome::PartialHalt){self.audit.terminal(i,now,e.order.filled,e.order.size,e.order.reduce_only);}
+                        match outcome{
                         Outcome::Reconciled=>{self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
                         Outcome::Wait=>{},
                         _=>{self.invalidate();return Ok(Cycle::Halted)}
-                    },
+                    }},
                     Err(_)=>self.metrics.reconcile_error[i]+=1,
                 }
                 self.retry[i]=Instant::now()+RETRY;
@@ -209,7 +217,7 @@ impl FastOwner{
             }
             if self.state.runtime().demo[i].halted{return Ok(Cycle::Halted)}
             if self.posts[i].is_none()&&self.rec[i].is_none()&&Instant::now()>=self.retry[i]&&self.state.runtime().demo[i].pending.is_some(){
-                if self.state.clear_proven_unsent(a)?{self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();continue}
+                if self.state.clear_proven_unsent(a)?{self.audit.unsent(i,crate::journal::utc_ns()?);self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();continue}
                 let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
                 let intent=self.state.runtime().demo[i].pending.clone().ok_or("missing pending intent record")?;
                 let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();
@@ -255,6 +263,8 @@ impl FastOwner{
         self.observed_ns=self.observed_ns.saturating_add(elapsed);if self.previous_ready{self.ready_ns=self.ready_ns.saturating_add(elapsed);}
         self.previous_ready=self.cache.is_some();self.last_ready_sample=tick;
         let now=crate::journal::utc_ns()?;let markets=market_at(&latest.borrow(),now);
+        let production=latest.borrow().signals(now);
+        for a in ASSETS{let i=index(a);let act=production[i].map(|s|s.evaluate().for_position(pos(&self.state.runtime().demo[i]))).unwrap_or(Action::Hold);self.audit.observe(i,now,act,production[i].is_some());if markets[i].is_none(){self.audit.block(i,now,"demo_market_evidence_unavailable");}}
         for a in ASSETS{let i=index(a);let next=markets[i].map(|m|action(m,&self.state.runtime().demo[i])).unwrap_or(Action::Hold);
             if next!=self.last_actions[i]{self.price_rejected_episode[i]=false;self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;if next!=Action::Hold{self.metrics.candidates[i]+=1;}}
             self.last_actions[i]=next;
@@ -266,6 +276,7 @@ impl FastOwner{
             let urgent=self.last_actions.iter().any(|a|*a!=Action::Hold)||self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some());
             if urgent{for i in 0..5{if self.last_refresh_start[i].elapsed()>=REFRESH{self.next_refresh[i]=self.next_refresh[i].min(Instant::now());}}}
             for i in 0..2{if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_recovery[i]+=1;self.metrics.blocked_episode[i]=true;}}
+            for i in 0..2{if markets[i].is_some(){self.audit.block(i,now,"account_evidence_unavailable");}}
             self.launch_snapshot(private);
             return Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else{Cycle::WaitingForRecovery})
         };
@@ -274,9 +285,9 @@ impl FastOwner{
         self.state.invalidate_recovery();
         for a in ASSETS{
             let i=index(a);let (owned,protected,isolated,at)=s.lanes[i];
-            if !isolated{self.invalidate();self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
+            if !isolated{for j in 0..2{self.audit.block(j,now,"isolated_leverage_unverified");}self.invalidate();self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
             let safe=if self.state.runtime().demo[i].pending.is_some(){self.state.observe_pending_risk(a,owned,protected,at,now)?}else{self.state.observe_recovery(a,owned,protected,at,now)?};
-            if !safe{self.invalidate();self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
+            if !safe{for j in 0..2{self.audit.block(j,now,"position_protection_or_ownership_unverified");}self.invalidate();self.launch_snapshot(private);return Ok(Cycle::WaitingForRecovery)}
         }
         let mut launched=false;let mut market_fresh=false;let mut tradable=false;
         // Exits before entries; BTC/ETH share serialized reservations but
@@ -285,22 +296,23 @@ impl FastOwner{
         assets.sort_by_key(|a|self.state.runtime().demo[index(*a)].owned==0);
         for a in assets{
             let i=index(a);
-            if self.state.runtime().demo[i].pending.is_some()||self.posts[i].is_some()||self.rec[i].is_some(){continue}
+            if self.state.runtime().demo[i].pending.is_some()||self.posts[i].is_some()||self.rec[i].is_some(){self.audit.block(i,now,"pending_order_or_reconciliation");continue}
             let now=crate::journal::utc_ns()?;
-            if !s.valid(now,epoch(*private.borrow()),self.generation){break}
+            if !s.valid(now,epoch(*private.borrow()),self.generation){self.audit.block(i,now,"account_evidence_expired_before_admission");break}
             let (market_status,market_at_ns)=s.market[i];
-            if market_status!="operational"||market_at_ns>now||now-market_at_ns>MAX_AGE_NS{if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_market[i]+=1;self.metrics.blocked_episode[i]=true;}continue}
+            if market_status!="operational"||market_at_ns>now||now-market_at_ns>MAX_AGE_NS{self.audit.block(i,now,"product_not_operational_or_stale");if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_market[i]+=1;self.metrics.blocked_episode[i]=true;}continue}
             tradable=true;
-            let Some(m)=market_at(&latest.borrow(),now)[i].filter(|m|usable(*m,a,now))else{continue};
+            let Some(m)=market_at(&latest.borrow(),now)[i].filter(|m|usable(*m,a,now))else{self.audit.block(i,now,"demo_market_evidence_unavailable");continue};
             market_fresh=true;
             let decision=action(m,&self.state.runtime().demo[i]);if decision==Action::Hold{continue}
             let product=self.reader.product_for(a);
             let (owned,protected,isolated,at)=s.lanes[i];
             let evidence=DemoEvidence{product,quote:m.demo,account_verified:true,isolated_10x:isolated,position_lots:owned,available_micro:s.available,snapshot_ns:at,protection_verified:protected};
             let id=format!("hft-{:016x}",now);
-            let Some(intent)=self.state.runtime().demo[i].plan(m.signal,a,&id,owned)else{continue};
-            let Some(preview)=product.prepare(&intent,m.demo,now,s.available)else{continue};
+            let Some(intent)=self.state.runtime().demo[i].plan(m.signal,a,&id,owned)else{self.audit.block(i,now,"intent_ownership_or_state_gate");continue};
+            let Some(preview)=product.prepare(&intent,m.demo,now,s.available)else{self.audit.block(i,now,"product_prepare_depth_margin_or_stop_gate");continue};
             if !price_guard(m,decision,product,preview.limit_micro,now){
+                self.audit.block(i,now,"executable_price_fee_guard");
                 // Count rejected evaluations once per distinct executable
                 // quote, rather than treating every timer tick as a trade.
                 if !self.price_rejected_episode[i]{self.metrics.price_rejected[i]+=1;self.price_rejected_episode[i]=true;}continue
@@ -309,26 +321,34 @@ impl FastOwner{
             self.state.shared_signal(a,Some(m.signal.binance),Some(m.signal.delta),now)?;
             let persist=Instant::now();
             let budget=if entry(decision){admission_budget(&self.metrics.persist_latency[i],&self.metrics.post_latency[i])}else{100_000_000};
-            if now.saturating_add(budget)>deadline.min(preview.valid_until_ns){self.metrics.budget_rejected[i]+=1;continue}
-            let Some(p)=self.state.prepare_bounded(a,evidence,now,&id,deadline,budget)?else{continue};
+            if now.saturating_add(budget)>deadline.min(preview.valid_until_ns){self.metrics.budget_rejected[i]+=1;self.audit.block(i,now,"insufficient_freshness_budget");continue}
+            let Some(p)=self.state.prepare_bounded(a,evidence,now,&id,deadline,budget)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
             let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
+            self.audit.prepared(i,now,&p,product);
             self.metrics.prepared[i]+=1;self.metrics.cache_admission[i]+=1;
             self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(self.candidate_since[i])/1_000_000;
             self.metrics.persist_ms[i]=persist.elapsed().as_millis() as u64;
             self.metrics.persist_latency[i].push(self.metrics.persist_ms[i]);self.metrics.prepare_latency[i].push(self.metrics.signal_to_prepare_ms[i]);
             let writer=self.writer.clone();let latest=latest.clone();let ws=private.clone();let ep=s.epoch;
             self.posts[i]=Some((Instant::now(),tokio::task::spawn_local(async move{
+                let trace=std::cell::Cell::new(GuardTrace::default());
                 let guard=||{
-                    let Ok(now)=crate::journal::utc_ns()else{return false};
-                    if epoch(*ws.borrow())!=ep{return false}
-                    let Some(m)=market_at(&latest.borrow(),now)[i]else{return false};
-                    if !usable(m,a,now)||action(m,&lane)!=expected_action(&p){return false}
-                    // The immutable IOC limit cannot chase a price after
-                    // admission. Recheck the actual spread at that limit.
-                    let executable=if p.intent.side==crate::leadlag_execution::Direction::Buy{m.demo.quote.ask<=p.limit_micro}else{m.demo.quote.bid>=p.limit_micro};
-                    executable&&price_guard(m,expected_action(&p),product,p.limit_micro,now)
+                    let Ok(now)=crate::journal::utc_ns()else{trace.set(GuardTrace{at:0,reason:"clock_unavailable"});return false};
+                    let reason=if epoch(*ws.borrow())!=ep{"private_account_epoch_changed"}
+                    else if let Some(m)=market_at(&latest.borrow(),now)[i]{
+                        if !usable(m,a,now){"demo_market_stale_before_post"}
+                        else if action(m,&lane)!=expected_action(&p){"signal_changed_before_post"}
+                        else{
+                            let executable=if p.intent.side==crate::leadlag_execution::Direction::Buy{m.demo.quote.ask<=p.limit_micro}else{m.demo.quote.bid>=p.limit_micro};
+                            if !executable{"ioc_limit_moved_before_post"}
+                            else if !price_guard(m,expected_action(&p),product,p.limit_micro,now){"executable_fee_guard_before_post"}
+                            else{"passed"}
+                        }
+                    }else{"market_evidence_missing_before_post"};
+                    trace.set(GuardTrace{at:now,reason});reason=="passed"
                 };
-                writer.submit_with_guard(a,&p,&lane,&dir,guard).await
+                let result=writer.submit_with_guard(a,&p,&lane,&dir,guard).await;
+                (result,trace.get())
             })));
             println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={} snapshot_age_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],now.saturating_sub(at)/1_000_000);
             launched=true;
