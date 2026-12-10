@@ -137,6 +137,20 @@ jobs:
           print("CONCURRENT_STATUS_AGE_SECONDS",round((time.time_ns()-v["updated_ns"])/1e9,3))
           ep=v.get("execution_pipeline",{})
           print("EVIDENCE_GROUP_HEALTH",json.dumps({"ready_fraction":ep.get("evidence_ready_fraction"),"groups":ep.get("evidence_groups"),"assets":[{k:a.get(k) for k in ("asset","candidates","blocked_by_account_recovery","blocked_by_market_evidence","executable_price_rejections","freshness_budget_rejections","prepared","acknowledged","reconciled")} for a in ep.get("assets",[])]}))
+          match=ep.get("execution_matched_paper")
+          if match:
+              print("EXECUTION_MATCH_CURRENT",json.dumps(match))
+              # Compare original paper trades within the new session only.
+              # Do not infer one-to-one correspondence from nearby timestamps.
+              since_match=match["started_ns"]/1e9
+              counts={}
+              with sqlite3.connect((p/"data/paper-history-index.sqlite3").resolve().as_uri()+"?mode=ro",uri=True,timeout=2) as db:
+                  for asset,payload in db.execute("SELECT asset,payload FROM trades WHERE exit_at>=? ORDER BY exit_at",(since_match,)):
+                      x=json.loads(payload)
+                      if x["entry_at"]<since_match:continue
+                      counts[asset]=counts.get(asset,0)+1
+              print("EXECUTION_MATCH_BENCHMARK",json.dumps({"started_ns":match["started_ns"],"production_paper_closed":counts,"assets":[{"asset":a["asset"],"modeled_paired_roundtrips":a["paper"]["closed_roundtrips"],"actual_cohort_roundtrips":a["exchange"]["closed_roundtrips"],"missed_opportunities":a["missed_opportunities"],"missed_reasons":a["missed_reasons"]} for a in match["assets"]]}))
+
           import re
           cycles=collections.Counter()
           errors=collections.Counter()

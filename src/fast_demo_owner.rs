@@ -116,7 +116,7 @@ impl FastOwner{
         let old=Owner::connect(dir).await?;
         let now=Instant::now();
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
-            cache:None,parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],audit:Audit::new(crate::journal::utc_ns()?),rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            cache:None,parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
@@ -207,10 +207,10 @@ impl FastOwner{
                         if was_pending&&self.state.runtime().demo[i].pending.is_none()&&matches!(outcome,Outcome::Reconciled|Outcome::PartialHalt){self.audit.terminal(i,now,e.order.filled,e.order.size,e.order.reduce_only);}
                         match outcome{
                         Outcome::Reconciled=>{self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
-                        Outcome::Wait=>{},
+                        Outcome::Wait=>{self.audit.block(i,now,"terminal_receipt_or_position_not_verified");},
                         _=>{self.invalidate();return Ok(Cycle::Halted)}
                     }},
-                    Err(_)=>self.metrics.reconcile_error[i]+=1,
+                    Err(_)=>{self.metrics.reconcile_error[i]+=1;self.audit.block(i,crate::journal::utc_ns()?,"reconciliation_request_or_evidence_failed");},
                 }
                 self.retry[i]=Instant::now()+RETRY;
                 println!("DEMO_STAGE asset={} stage=reconcile elapsed_ms={} pending={}",label(a),self.metrics.reconcile_ms[i],self.state.runtime().demo[i].pending.is_some());
