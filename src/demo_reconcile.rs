@@ -320,7 +320,7 @@ mod end_to_end {
     fn demo(a:Asset,t:u64,owned:i32)->DemoEvidence{DemoEvidence{product:product(a),quote:DemoQuote{quote:q(base(a),t),mark_micro:base(a),mark_at:t},account_verified:true,
         isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
     struct Temp(PathBuf);
-    impl Temp{fn new()->Self{let p=std::env::temp_dir().join(format!("hft-e2e-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));fs::create_dir(&p).unwrap();#[cfg(unix)]fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();Self(p)}}
+    impl Temp{fn new()->Self{static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);let seq=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);let p=std::env::temp_dir().join(format!("hft-e2e-{}-{}-{seq}",std::process::id(),crate::journal::utc_ns().unwrap()));fs::create_dir(&p).unwrap();#[cfg(unix)]fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();Self(p)}}
     impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
     struct Mock{calls:usize,reply:Option<Value>,body:Option<Value>}
     impl Transport for Mock{

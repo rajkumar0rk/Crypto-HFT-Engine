@@ -45,3 +45,5 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/activate-ioc-evidence.sh
 
 # Telemetry report split into bounded macro expansions.
+
+# Isolate parallel reconciliation fixtures with an atomic test-directory sequence.
