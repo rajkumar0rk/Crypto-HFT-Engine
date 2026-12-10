@@ -47,3 +47,5 @@ jobs:
 # Telemetry report split into bounded macro expansions.
 
 # Isolate parallel reconciliation fixtures with an atomic test-directory sequence.
+
+# Queue explicit guarded activation after the separate binary-install workflow.
