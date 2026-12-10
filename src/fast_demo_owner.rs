@@ -13,7 +13,10 @@ type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ASSETS:[Asset;2]=[Asset::Btc,Asset::Eth];
 use crate::demo_latency::{Window,admission_budget};
 use crate::demo_execution_match::{Audit,GuardTrace};
+use crate::demo_writer::PostTiming;
 const REFRESH:Duration=Duration::from_millis(1500);
+const FAST_REFRESH:Duration=Duration::from_millis(1250);
+fn group_interval(i:usize)->Duration{if i==1{REFRESH}else{FAST_REFRESH}}
 const RETRY:Duration=Duration::from_millis(500);
 fn retry_delay(failures:u32,urgent:bool)->Duration{
     // Keep the bounded background polling cadence for fresh signals or
@@ -105,7 +108,7 @@ struct Metrics{
 pub struct FastOwner{
     state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,
     cache:Option<Snapshot>,parts:[Option<TimedPart>;5],refresh:[Option<JoinHandle<R<TimedPart>>>;5],
-    posts:[Option<(Instant,JoinHandle<(R<Submission>,GuardTrace)>)>;2],
+    posts:[Option<(Instant,JoinHandle<(R<Submission>,GuardTrace,PostTiming)>)>;2],
     audit:Audit,
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
     retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
@@ -133,7 +136,7 @@ impl FastOwner{
         let groups=(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some()})).collect::<Vec<_>>();
         let mut report=json!({"architecture":"independent_network_lanes_single_durable_coordinator",
             "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":groups,"snapshot_ready_transitions":m.snapshot_ready_transitions,"evidence_ready_fraction":if self.observed_ns>0{Some(self.ready_ns as f64/self.observed_ns as f64)}else{None},"snapshot_counter_semantics":"successful evidence compositions versus failed individual groups; use per-group rates for failure comparisons","latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
-            "snapshot_refresh_min_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
+            "snapshot_refresh_min_ms":FAST_REFRESH.as_millis(),"configuration_refresh_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
             "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some())});
@@ -156,7 +159,7 @@ impl FastOwner{
             if self.refresh[i].is_some()||Instant::now()<self.next_refresh[i]{continue}
             let reader=self.reader.clone();let writer=self.writer.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
             let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
-            self.last_refresh_start[i]=Instant::now();self.next_refresh[i]=self.last_refresh_start[i]+REFRESH;
+            self.last_refresh_start[i]=Instant::now();self.next_refresh[i]=self.last_refresh_start[i]+group_interval(i);
             self.refresh[i]=Some(tokio::task::spawn_local(async move{
                 let part=tokio::time::timeout(Duration::from_nanos(MAX_AGE_NS),async{
                     Ok::<Part,Box<dyn std::error::Error>>(match i{
@@ -184,17 +187,18 @@ impl FastOwner{
             for i in 0..2{self.retry[i]=self.retry[i].min(Instant::now()+Duration::from_millis(100));}
         }
         if self.cache.is_some_and(|s|!s.valid(now,ep,self.generation)){self.cache=None;self.state.invalidate_recovery();}
+        self.audit.sample(now,&latest.borrow());
         let mut submitted=false;let mut reconciled=false;
         for a in ASSETS{
             let i=index(a);
             if self.posts[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
-                let (start,h)=self.posts[i].take().unwrap();let (result,trace)=h.await?;
+                let (start,h)=self.posts[i].take().unwrap();let (result,trace,timing)=h.await?;
                 self.metrics.post_ack_ms[i]=start.elapsed().as_millis() as u64;
                 if matches!(result,Ok(Submission::Acknowledged{..})){self.metrics.post_latency[i].push(self.metrics.post_ack_ms[i]);}
                 if matches!(result,Ok(Submission::Acknowledged{..})){submitted=true;self.metrics.acknowledged[i]+=1;}
                 let proven_unsent=self.state.clear_proven_unsent(a)?;
                 let at=crate::journal::utc_ns()?;
-                self.audit.posted(i,at,trace,matches!(result,Ok(Submission::Acknowledged{..})),matches!(result,Ok(Submission::Unknown)),proven_unsent,latest.borrow().demos(at)[i]);
+                self.audit.posted(i,at,trace,timing,matches!(result,Ok(Submission::Acknowledged{..})),matches!(result,Ok(Submission::Unknown)),proven_unsent);
                 if proven_unsent{self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();}
                 self.retry[i]=Instant::now();
                 println!("DEMO_STAGE asset={} stage=post_result elapsed_ms={} acknowledged={} pending={}",label(a),self.metrics.post_ack_ms[i],matches!(result,Ok(Submission::Acknowledged{..})),self.state.runtime().demo[i].pending.is_some());
@@ -204,7 +208,7 @@ impl FastOwner{
                 self.metrics.reconcile_ms[i]=start.elapsed().as_millis() as u64;
                 match result{
                     Ok(e)=>{let was_pending=self.state.runtime().demo[i].pending.is_some();let now=crate::journal::utc_ns()?;let outcome=self.state.reconcile_verified(a,&e,now)?;
-                        if was_pending&&self.state.runtime().demo[i].pending.is_none()&&matches!(outcome,Outcome::Reconciled|Outcome::PartialHalt){self.audit.terminal(i,now,e.order.filled,e.order.size,e.order.reduce_only);}
+                        if was_pending&&self.state.runtime().demo[i].pending.is_none()&&matches!(outcome,Outcome::Reconciled|Outcome::PartialHalt){self.audit.terminal(i,now,e.order.filled,e.order.size,e.order.reduce_only,e.order_diagnostics.as_ref());}
                         match outcome{
                         Outcome::Reconciled=>{self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
                         Outcome::Wait=>{self.audit.block(i,now,"terminal_receipt_or_position_not_verified");},
@@ -274,7 +278,7 @@ impl FastOwner{
             // idle error backoff. Never extend expired evidence or exceed
             // the configured minimum interval between request batches.
             let urgent=self.last_actions.iter().any(|a|*a!=Action::Hold)||self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some());
-            if urgent{for i in 0..5{if self.last_refresh_start[i].elapsed()>=REFRESH{self.next_refresh[i]=self.next_refresh[i].min(Instant::now());}}}
+            if urgent{for i in 0..5{if self.last_refresh_start[i].elapsed()>=group_interval(i){self.next_refresh[i]=self.next_refresh[i].min(Instant::now());}}}
             for i in 0..2{if self.last_actions[i]!=Action::Hold&&!self.metrics.blocked_episode[i]{self.metrics.blocked_recovery[i]+=1;self.metrics.blocked_episode[i]=true;}}
             for i in 0..2{if markets[i].is_some(){self.audit.block(i,now,"account_evidence_unavailable");}}
             self.launch_snapshot(private);
@@ -347,8 +351,9 @@ impl FastOwner{
                     }else{"market_evidence_missing_before_post"};
                     trace.set(GuardTrace{at:now,reason});reason=="passed"
                 };
-                let result=writer.submit_with_guard(a,&p,&lane,&dir,guard).await;
-                (result,trace.get())
+                let timing=std::cell::Cell::new(PostTiming::default());
+                let result=writer.submit_with_guard(a,&p,&lane,&dir,guard,|t|timing.set(t)).await;
+                (result,trace.get(),timing.get())
             })));
             println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={} snapshot_age_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],now.saturating_sub(at)/1_000_000);
             launched=true;

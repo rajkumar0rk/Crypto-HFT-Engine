@@ -33,11 +33,23 @@ fn complete(v:&Value)->R<bool>{
 pub struct FillReceipt{pub id:String,pub lots:i32,pub price_e8:i64,pub commission_e8:i64,pub created_at:String}
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 pub struct FundingReceipt{pub id:u64,pub product_id:u64,pub amount_e8:i64,pub created_at:String}
+#[derive(Debug,Clone,Default,serde::Serialize,serde::Deserialize)]
+pub struct OrderDiagnostics{
+    pub cancellation_reason:Option<String>,
+    pub created_us:Option<u64>,pub updated_us:Option<u64>,
+    pub time_in_force:Option<String>,
+}
+fn order_diagnostics(o:&Value)->OrderDiagnostics{
+    let ts=|key:&str|o.get(key).and_then(u).filter(|t|*t>=1_000_000_000_000_000&&*t<10_000_000_000_000_000);
+    let token=|key:&str|o.get(key).and_then(Value::as_str).filter(|s|!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'_')).map(str::to_owned);
+    OrderDiagnostics{cancellation_reason:if o["state"]=="cancelled"{token("cancellation_reason")}else{None},created_us:ts("created_at"),updated_us:ts("updated_at"),time_in_force:token("time_in_force")}
+}
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 pub struct Evidence{
     pub order:OrderEvidence,pub exchange_order_id:u64,pub fills:Vec<FillReceipt>,
     pub actual_lots:i32,pub protection_verified:bool,pub isolated_verified:bool,
     pub available_e8:i64,pub observed_ns:u64,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub order_diagnostics:Option<OrderDiagnostics>,
 }
 fn order(v:&Value,i:&Intent,account:u64,asset:Asset)->R<(OrderEvidence,u64)>{
     let o=result(v)?;
@@ -211,6 +223,7 @@ pub(crate) async fn reconcile_ack(t:&Testnet,account:u64,product:Product,i:&Inte
     if !isolated{return Err("account profile margin mode not verified".into())}
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
     let(e,oid)=order(&v,i,account,product.asset)?;
+    let diagnostics=order_diagnostics(result(&v)?);
     if ack.is_some_and(|id|id!=oid){return Err("reconcile_ack_id_mismatch".into())}
     // Keep the complete position -> protection -> position bracket, but
     // perform independent receipt pagination and wallet verification in
@@ -239,7 +252,7 @@ pub(crate) async fn reconcile_ack(t:&Testnet,account:u64,product:Product,i:&Inte
     // wallet have arrived, so long fill pagination cannot age out the bracket.
     let checked=position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_final_position_request_failed")?)?;
     if checked!=actual{return Err("position changed during reconciliation".into())}
-    Ok(Evidence{order:e,exchange_order_id:oid,fills:receipts,actual_lots:actual,protection_verified:protected,isolated_verified:true,available_e8:available,observed_ns:crate::journal::utc_ns()?})
+    Ok(Evidence{order:e,exchange_order_id:oid,fills:receipts,actual_lots:actual,protection_verified:protected,isolated_verified:true,available_e8:available,observed_ns:crate::journal::utc_ns()?,order_diagnostics:Some(diagnostics)})
 }
 pub(crate) async fn funding_window(t:&Testnet,account:u64,pid:u64,start_us:u64,end_us:u64)->R<Vec<FundingReceipt>>{
     if pid==0||start_us==0||start_us>=end_us||end_us-start_us>86_400_000_000||end_us>crate::journal::utc_ns()?/1000{return Err("invalid funding window".into())}
@@ -252,6 +265,11 @@ pub(crate) async fn funding_window(t:&Testnet,account:u64,pid:u64,start_us:u64,e
     fn intent()->Intent{Intent{id:"entry".into(),product_id:12,side:Direction::Buy,size:5,reduce_only:false,before:0}}
     fn terminal()->Value{json!({"success":true,"result":{"id":77,"user_id":42,"product_id":12,"product_symbol":"BTCUSD","client_order_id":"entry","size":5,"unfilled_size":0,"state":"closed","side":"buy","reduce_only":false}})}
     fn fill(id:&str,lots:i32)->Value{json!({"id":id,"order_id":"77","product_id":12,"product_symbol":"BTCUSD","side":"buy","size":lots.to_string(),"fill_type":"normal","settling_asset_symbol":"USD","price":"50000.5","commission":"0.025","created_at":"2026-12-07T09:00:00Z"})}
+    #[test]fn terminal_diagnostics_do_not_invent_fields(){
+        let d=order_diagnostics(&json!({"state":"cancelled","cancellation_reason":"order_size_exceed_available","created_at":"1796866617560000","updated_at":"1796866617561000","time_in_force":"ioc"}));
+        assert_eq!(d.cancellation_reason.as_deref(),Some("order_size_exceed_available"));assert_eq!(d.created_us,Some(1796866617560000));assert_eq!(d.updated_us,Some(1796866617561000));
+        let d=order_diagnostics(&json!({"state":"cancelled","cancellation_reason":"unexpected text / account","created_at":"2026-12-10T01:00:00Z"}));assert!(d.cancellation_reason.is_none()&&d.created_us.is_none());
+    }
     #[test]fn terminal_and_fills_must_agree(){
         let i=intent();let(e,oid)=order(&terminal(),&i,42,Asset::Btc).unwrap();
         assert_eq!(fills(&[fill("a",2),fill("b",3)],&i,&e,oid,Asset::Btc).unwrap().len(),2);
@@ -336,7 +354,7 @@ mod end_to_end {
         };
         let protection_verified=protection(&json!({"success":true,"result":m}),&json!({"success":true,"result":active}),product(a),ACCOUNT,actual).unwrap();
         let available_e8=wallet(&json!({"success":true,"result":[{"user_id":ACCOUNT,"asset_symbol":"USD","available_balance":"100"}]}),ACCOUNT).unwrap();
-        Evidence{order,exchange_order_id,fills,actual_lots,protection_verified,isolated_verified:true,available_e8,observed_ns:t}
+        Evidence{order,exchange_order_id,fills,actual_lots,protection_verified,isolated_verified:true,available_e8,observed_ns:t,order_diagnostics:None}
     }
     fn verify(s:&mut DurableRuntime,t:u64){
         for a in [Asset::Btc,Asset::Eth]{let owned=s.runtime().demo[index(a)].owned;assert!(s.verify_recovered_mock(a,demo(a,t,owned),t).unwrap());}

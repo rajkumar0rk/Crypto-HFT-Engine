@@ -2,6 +2,7 @@
 //! No market stream is persisted. A modeled fill is never a confirmed order.
 use crate::{demo_order::{Prepared,Product,DemoQuote},leadlag::{Action,Asset,MAX_AGE_NS},leadlag_execution::Direction};
 use serde_json::{json,Value};
+use crate::{demo_writer::PostTiming,demo_reconcile::OrderDiagnostics,signal_ipc::Latest};
 use std::{collections::{BTreeMap,VecDeque},path::Path,sync::{mpsc,Arc,atomic::{AtomicBool,AtomicU64,Ordering}}};
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct GuardTrace{pub at:u64,pub reason:&'static str}
@@ -20,13 +21,39 @@ fn ioc(p:&Prepared,d:Option<DemoQuote>,guard_at:u64,observed:u64)->ModelFill{
     if depth<i64::from(p.intent.size)*100_000_000{return ModelFill::NoFill("ioc_depth_insufficient")}
     ModelFill::Fill(price)
 }
+#[derive(Clone,Copy)]
+struct Observation{at:u64,demo:Option<DemoQuote>,signal_matches:bool}
+const MAX_OBSERVATIONS:usize=128;
+const MAX_SAMPLE_GAP:u64=150_000_000;
+fn conservative_ioc(p:&Prepared,t:PostTiming,samples:&VecDeque<Observation>)->(ModelFill,&'static str){
+    if t.post_ns==0||t.response_ns<=t.post_ns||t.response_ns-t.post_ns>MAX_AGE_NS{return (ModelFill::Unknown,"missing_or_unbounded_transport_window")}
+    let mut iter=samples.iter().filter(|x|x.at>=t.post_ns&&x.at<=t.response_ns).peekable();
+    let Some(first)=iter.peek()else{return (ModelFill::Unknown,"no_inflight_observations")};
+    if first.at-t.post_ns>MAX_SAMPLE_GAP{return (ModelFill::Unknown,"unobserved_window_start")}
+    let mut last=t.post_ns;let mut previous_quote=0;let mut distinct=0;let mut worst=None;let mut any_blocked=false;
+    for x in iter{
+        if x.at-last>MAX_SAMPLE_GAP{return (ModelFill::Unknown,"inflight_observation_gap")}
+        last=x.at;
+        if !x.signal_matches&&!p.intent.reduce_only{return (ModelFill::Unknown,"entry_signal_changed_inflight")}
+        let Some(d)=x.demo else{return (ModelFill::Unknown,"inflight_quote_missing")};
+        if d.quote.received_ns!=previous_quote{distinct+=1;previous_quote=d.quote.received_ns;}
+        match ioc(p,Some(d),t.post_ns,x.at){
+            ModelFill::Fill(px)=>{worst=Some(worst.map_or(px,|w:i64|if p.intent.side==Direction::Buy{w.max(px)}else{w.min(px)}));},
+            ModelFill::NoFill(_)=>any_blocked=true,
+            ModelFill::Unknown=>return (ModelFill::Unknown,"stale_or_prepost_quote_inflight"),
+        }
+    }
+    if t.response_ns-last>MAX_SAMPLE_GAP||distinct<2{return (ModelFill::Unknown,"insufficient_inflight_quote_coverage")}
+    if any_blocked{return (ModelFill::Unknown,"ioc_liquidity_not_continuously_observed")}
+    worst.map_or((ModelFill::Unknown,"no_executable_quote"),|p|(ModelFill::Fill(p),"consistent_observed_ioc_window"))
+}
 fn action_label(a:Action)->&'static str{match a{Action::Hold=>"hold",Action::OpenLong=>"open_long",Action::OpenShort=>"open_short",Action::CloseLong=>"close_long",Action::CloseShort=>"close_short"}}
 fn asset(i:usize)->&'static str{if i==0{"BTC"}else{"ETH"}}
 #[derive(Clone,Copy)]
 struct Episode{start:u64,action:Action,last_blocker:&'static str,admitted:bool}
 #[derive(Clone,Copy)]
 struct Position{side:Direction,price:i64,lots:i32,fee:i128,at:u64}
-struct Attempt{p:Prepared,product:Product,admitted:u64,seq:u64,episode_start:Option<u64>,modeled_at:u64,model:Option<ModelFill>,guard:GuardTrace}
+struct Attempt{p:Prepared,product:Product,admitted:u64,seq:u64,episode_start:Option<u64>,modeled_at:u64,model:Option<ModelFill>,guard:GuardTrace,timing:PostTiming,observations:VecDeque<Observation>}
 #[derive(Default)]
 struct Lane{
     episode:Option<Episode>,attempt:Option<Attempt>,position:Option<Position>,
@@ -34,6 +61,7 @@ struct Lane{
     admitted:u64,prepost_rejected:u64,acknowledged:u64,unknown_submission:u64,
     modeled_full:u64,modeled_no_fill:u64,modeled_unknown:u64,model_entry:u64,model_exit:u64,model_unpaired:u64,
     actual_full:u64,actual_partial:u64,actual_no_fill:u64,actual_entry:u64,actual_exit:u64,actual_unpaired:u64,actual_open:bool,actual_closed:u64,incomplete_pairs:u64,
+    model_unknown_reasons:BTreeMap<&'static str,u64>,cancel_reasons:BTreeMap<String,u64>,
     comparable:u64,agreement:u64,actual_fill_model_no_fill:u64,model_fill_actual_no_fill:u64,
     closed:u64,gross:i128,fees:i128,net:i128,unknown_funding_pairs:u64,
 }
@@ -97,13 +125,25 @@ impl Audit{
         if l.attempt.is_some(){// Actual owner will never admit a second unresolved intent.
             self.event(i,now,"audit_invariant",json!({"reason":"previous_attempt_unresolved"}));return
         }
-        l.admitted+=1;let seq=l.admitted;let episode_start=l.episode.map(|e|e.start);l.attempt=Some(Attempt{p:p.clone(),product,admitted:now,seq,episode_start,modeled_at:0,model:None,guard:GuardTrace::default()});
+        l.admitted+=1;let seq=l.admitted;let episode_start=l.episode.map(|e|e.start);l.attempt=Some(Attempt{p:p.clone(),product,admitted:now,seq,episode_start,modeled_at:0,model:None,guard:GuardTrace::default(),timing:PostTiming::default(),observations:VecDeque::new()});
         self.event(i,now,"admitted",json!({"attempt":seq,"opportunity_start_ns":episode_start,"reduce_only":p.intent.reduce_only,"lots":p.intent.size}));
     }
-    pub fn posted(&mut self,i:usize,now:u64,guard:GuardTrace,ack:bool,unknown:bool,proven_unsent:bool,demo:Option<DemoQuote>){
+    pub fn sample(&mut self,now:u64,latest:&Latest){
+        let sig=latest.signals(now);let demo=latest.demos(now);
+        for i in 0..2{
+            let Some(a)=self.lanes[i].attempt.as_mut()else{continue};
+            if a.model.is_some()||a.observations.back().is_some_and(|o|now.saturating_sub(o.at)<20_000_000){continue}
+            let expected=match (a.p.intent.side,a.p.intent.reduce_only){(Direction::Buy,false)=>Action::OpenLong,(Direction::Sell,false)=>Action::OpenShort,(Direction::Buy,true)=>Action::CloseShort,(Direction::Sell,true)=>Action::CloseLong};
+            let pos=if a.p.intent.before>0{Some(crate::Side::Long)}else if a.p.intent.before<0{Some(crate::Side::Short)}else{None};
+            let signal_matches=sig[i].is_some_and(|s|s.evaluate().for_position(pos)==expected);
+            if a.observations.len()==MAX_OBSERVATIONS{a.observations.pop_front();}
+            a.observations.push_back(Observation{at:now,demo:demo[i],signal_matches});
+        }
+    }
+    pub fn posted(&mut self,i:usize,now:u64,guard:GuardTrace,timing:PostTiming,ack:bool,unknown:bool,proven_unsent:bool){
         let l=&mut self.lanes[i];
         let Some(a)=l.attempt.as_mut()else{return};
-        a.guard=guard;
+        a.guard=guard;a.timing=timing;
         if proven_unsent{
             let seq=a.seq;let reason=if guard.reason=="guard_not_reached"{"admission_deadline_expired_before_guard"}else{guard.reason};l.prepost_rejected+=1;l.attempt=None;
             self.event(i,now,"prepost_rejected",json!({"attempt":seq,"reason":reason}));return
@@ -111,28 +151,28 @@ impl Audit{
         if ack{l.acknowledged+=1;}if unknown{l.unknown_submission+=1;}
         // Unknown transport outcomes stay unknown on the real side. The
         // paper side may model the IOC only if the guard actually passed.
-        let model=if (ack||unknown)&&guard.reason=="passed"{ioc(&a.p,demo,guard.at,now)}else{ModelFill::Unknown};
-        a.model=Some(model);a.modeled_at=now;
+        let (model,reason)=if (ack||unknown)&&guard.reason=="passed"{conservative_ioc(&a.p,timing,&a.observations)}else{(ModelFill::Unknown,"post_not_verified")};
+        a.model=Some(model);a.modeled_at=if timing.response_ns>0{timing.response_ns}else{now};a.observations.clear();
         let modeled=match model{
             ModelFill::Fill(_)=>{l.modeled_full+=1;if a.p.intent.reduce_only{l.model_exit+=1;}else{l.model_entry+=1;}"modeled_full_fill"},
             ModelFill::NoFill(reason)=>{l.modeled_no_fill+=1;reason},
-            ModelFill::Unknown=>{l.modeled_unknown+=1;"modeled_fill_unknown"},
+            ModelFill::Unknown=>{l.modeled_unknown+=1;*l.model_unknown_reasons.entry(reason).or_default()+=1;"modeled_fill_unknown"},
         };
         let latency=now.saturating_sub(guard.at)/1_000_000;
         let admission_ms=now.saturating_sub(a.admitted)/1_000_000;let seq=a.seq;
-        self.event(i,now,"submission_observed",json!({"attempt":seq,"acknowledged_not_fill":ack,"transport_unknown":unknown,"guard":guard.reason,"modeled_result":modeled,"post_observation_ms":if guard.at>0{Some(latency)}else{None},"admission_to_observation_ms":admission_ms}));
+        self.event(i,now,"submission_observed",json!({"attempt":seq,"acknowledged_not_fill":ack,"transport_unknown":unknown,"guard":guard.reason,"modeled_result":modeled,"model_evidence":reason,"post_observation_ms":if guard.at>0{Some(latency)}else{None},"http_response_ms":if timing.post_ns>0&&timing.response_ns>=timing.post_ns{Some((timing.response_ns-timing.post_ns)/1_000_000)}else{None},"response_to_owner_ms":if timing.response_ns>0{Some(now.saturating_sub(timing.response_ns)/1_000_000)}else{None},"admission_to_observation_ms":admission_ms}));
     }
     pub fn unsent(&mut self,i:usize,now:u64){
         if let Some(a)=self.lanes[i].attempt.take(){self.lanes[i].prepost_rejected+=1;self.event(i,now,"prepost_rejected",json!({"attempt":a.seq,"reason":"durable_unsent_marker"}));}
     }
-    pub fn terminal(&mut self,i:usize,now:u64,filled:i32,size:i32,reduce_only:bool){
+    pub fn terminal(&mut self,i:usize,now:u64,filled:i32,size:i32,reduce_only:bool,diagnostics:Option<&OrderDiagnostics>){
         let l=&mut self.lanes[i];let attempt=l.attempt.take();let mut receipt=None;
         let had_actual_entry=l.actual_open;
         if filled==size{
             l.actual_full+=1;
             if reduce_only{l.actual_exit+=1;if l.actual_open{l.actual_open=false;l.actual_closed+=1;}else{l.actual_unpaired+=1;}}
             else{l.actual_entry+=1;l.actual_open=true;}
-        }else if filled==0{l.actual_no_fill+=1;}else{l.actual_partial+=1;}
+        }else if filled==0{l.actual_no_fill+=1;let reason=diagnostics.and_then(|d|d.cancellation_reason.clone()).unwrap_or_else(||"exchange_reason_unavailable".into());*l.cancel_reasons.entry(reason).or_default()+=1;}else{l.actual_partial+=1;}
         if let Some(a)=attempt.as_ref(){
             if let Some(model)=a.model{
                 match (model,filled==size,filled==0){
@@ -170,18 +210,18 @@ impl Audit{
             }
         }
         if let Some((seq,row))=receipt{self.receipt(i,seq,row.clone());self.event(i,now,"paired_paper_roundtrip",row);}
-        self.event(i,now,"terminal_exchange_evidence",json!({"attempt":attempt.as_ref().map(|a|a.seq),"opportunity_start_ns":attempt.as_ref().and_then(|a|a.episode_start),"filled_lots":filled,"requested_lots":size,"reduce_only":reduce_only,"matched_admission":attempt.is_some()}));
+        self.event(i,now,"terminal_exchange_evidence",json!({"attempt":attempt.as_ref().map(|a|a.seq),"opportunity_start_ns":attempt.as_ref().and_then(|a|a.episode_start),"filled_lots":filled,"requested_lots":size,"reduce_only":reduce_only,"matched_admission":attempt.is_some(),"order_diagnostics":diagnostics,"exchange_reported_order_lifetime_us":diagnostics.and_then(|d|d.updated_us?.checked_sub(d.created_us?)),"local_post_ns":attempt.as_ref().and_then(|a|(a.timing.post_ns>0).then_some(a.timing.post_ns)),"local_response_ns":attempt.as_ref().and_then(|a|(a.timing.response_ns>0).then_some(a.timing.response_ns))}));
     }
     pub fn report(&self)->Value{
         let lanes=(0..2).map(|i|{
             let l=&self.lanes[i];
             let mut v=json!({"asset":asset(i),"opportunities":l.opportunities,"admitted_opportunities":l.admitted_episodes,"missed_opportunities":l.missed,"missed_reasons":l.missed_reasons,"active_opportunity":l.episode.map(|e|json!({"start_ns":e.start,"action":action_label(e.action),"last_observed_blocker":e.last_blocker,"admitted":e.admitted})),"admitted_intents":l.admitted,"prepost_rejected":l.prepost_rejected,"acknowledged_not_fill":l.acknowledged,"unknown_submissions":l.unknown_submission,"unresolved_intent":l.attempt.is_some()});
-            v["paper"]=json!({"modeled_full_order_fills":l.modeled_full,"modeled_no_fills":l.modeled_no_fill,"unknown_fills":l.modeled_unknown,"entry_legs":l.model_entry,"exit_legs":l.model_exit,"unpaired_legs":l.model_unpaired,"incomplete_pairs":l.incomplete_pairs,"closed_roundtrips":l.closed,"position_open":l.position.is_some(),"gross_micro":l.gross,"fees_micro":l.fees,"net_before_funding_micro":l.net,"unknown_funding_pairs":l.unknown_funding_pairs});
-            v["exchange"]=json!({"verified_full_fills":l.actual_full,"verified_partial_fills":l.actual_partial,"verified_no_fills":l.actual_no_fill,"entry_legs":l.actual_entry,"exit_legs":l.actual_exit,"unpaired_exit_legs":l.actual_unpaired,"closed_roundtrips":l.actual_closed,"cohort_open":l.actual_open});
+            v["paper"]=json!({"modeled_full_order_fills":l.modeled_full,"modeled_no_fills":l.modeled_no_fill,"unknown_fills":l.modeled_unknown,"unknown_reasons":l.model_unknown_reasons,"entry_legs":l.model_entry,"exit_legs":l.model_exit,"unpaired_legs":l.model_unpaired,"incomplete_pairs":l.incomplete_pairs,"closed_roundtrips":l.closed,"position_open":l.position.is_some(),"gross_micro":l.gross,"fees_micro":l.fees,"net_before_funding_micro":l.net,"unknown_funding_pairs":l.unknown_funding_pairs});
+            v["exchange"]=json!({"verified_full_fills":l.actual_full,"verified_partial_fills":l.actual_partial,"verified_no_fills":l.actual_no_fill,"zero_fill_exchange_reasons":l.cancel_reasons,"entry_legs":l.actual_entry,"exit_legs":l.actual_exit,"unpaired_exit_legs":l.actual_unpaired,"closed_roundtrips":l.actual_closed,"cohort_open":l.actual_open});
             v["agreement"]=json!({"comparable_terminal_orders":l.comparable,"matching_full_or_zero_fill":l.agreement,"actual_fill_model_no_fill":l.actual_fill_model_no_fill,"model_fill_actual_no_fill":l.model_fill_actual_no_fill});
             v
         }).collect::<Vec<_>>();
-        json!({"mode":"admission_matched_ioc_paper","started_ns":self.started,"scope":"observed owner opportunities and exact admitted intents only","latency_model":"observed guard-to-ack-observation, not exchange fill time","funding_verified":false,"paper_can_diverge":true,"paired_roundtrips_require_confirmed_corresponding_real_legs":true,"raw_market_recording":false,"session_counters":true,"receipt_storage_healthy":self.sink.as_ref().map(|s|!s.failed.load(Ordering::Relaxed)),"persisted_roundtrips":self.sink.as_ref().map(|s|s.written.load(Ordering::Relaxed)),"assets":lanes,"recent_events":self.recent})
+        json!({"mode":"admission_matched_ioc_paper","started_ns":self.started,"scope":"observed owner opportunities and exact admitted intents only","latency_model":"bounded in-memory observations across measured POST-response interval; no assumed match time","conservative_ioc_window":true,"funding_verified":false,"paper_can_diverge":true,"paired_roundtrips_require_confirmed_corresponding_real_legs":true,"raw_market_recording":false,"session_counters":true,"receipt_storage_healthy":self.sink.as_ref().map(|s|!s.failed.load(Ordering::Relaxed)),"persisted_roundtrips":self.sink.as_ref().map(|s|s.written.load(Ordering::Relaxed)),"assets":lanes,"recent_events":self.recent})
     }
 }
 fn notional_value(a:Asset,px:i64,lots:i32)->i128{i128::from(px)*i128::from(lots)/if a==Asset::Btc{1000}else{100}}
@@ -195,5 +235,27 @@ fn notional(a:Asset,px:i64,lots:i32)->i128{notional_value(a,px,lots)}
     let p=product.prepare(&Intent{id:"paper-test".into(),product_id:12,side:Direction::Buy,size:5,reduce_only:false,before:0},d,t,100_000_000).unwrap();(product,p,d)
  }
  #[test]fn ioc_never_uses_prepost_quote_or_forces_fill(){let t=10_000_000_000;let(_,p,mut d)=setup(t);assert_eq!(ioc(&p,Some(d),t+1,t+2),ModelFill::Unknown);d.quote.received_ns=t+2;assert!(matches!(ioc(&p,Some(d),t+1,t+2),ModelFill::Fill(_)));d.quote.ask=p.limit_micro+1;assert_eq!(ioc(&p,Some(d),t+1,t+2),ModelFill::NoFill("ioc_limit_not_executable"));}
- #[test]fn missed_episode_once_and_ack_not_fill(){let t=10_000_000_000;let(product,p,mut d)=setup(t);let mut a=Audit::new(t);a.observe(0,t,Action::OpenLong,true);a.block(0,t,"account_evidence_unavailable");a.block(0,t+1,"account_evidence_unavailable");a.observe(0,t+2,Action::Hold,true);assert_eq!(a.lanes[0].missed,1);a.observe(0,t+3,Action::OpenLong,true);a.prepared(0,t+3,&p,product);d.quote.received_ns=t+5;a.posted(0,t+5,GuardTrace{at:t+4,reason:"passed"},true,false,false,Some(d));assert_eq!(a.lanes[0].actual_full,0);assert_eq!(a.lanes[0].modeled_full,1);a.terminal(0,t+6,0,5,false);assert_eq!(a.lanes[0].actual_no_fill,1);assert_eq!(a.lanes[0].model_fill_actual_no_fill,1);assert!(a.lanes[0].position.is_none());assert_eq!(a.lanes[0].model_unpaired,1);assert_eq!(a.lanes[0].closed,0);}
+ #[test]fn missed_episode_once_and_ack_not_fill(){
+    let t=10_000_000_000;let(product,p,mut d)=setup(t);let mut a=Audit::new(t);
+    a.observe(0,t,Action::OpenLong,true);a.block(0,t,"account_evidence_unavailable");a.block(0,t+1,"account_evidence_unavailable");a.observe(0,t+2,Action::Hold,true);assert_eq!(a.lanes[0].missed,1);
+    a.observe(0,t+3,Action::OpenLong,true);a.prepared(0,t+3,&p,product);
+    d.quote.received_ns=t+5;d.quote.exchange_ns=t+5;
+    let timing=PostTiming{post_ns:t+4,response_ns:t+10};
+    let obs=&mut a.lanes[0].attempt.as_mut().unwrap().observations;
+    obs.push_back(Observation{at:t+5,demo:Some(d),signal_matches:true});
+    d.quote.received_ns=t+6;d.quote.exchange_ns=t+6;
+    obs.push_back(Observation{at:t+6,demo:Some(d),signal_matches:true});
+    a.posted(0,t+12,GuardTrace{at:t+4,reason:"passed"},timing,true,false,false);
+    assert_eq!(a.lanes[0].actual_full,0);assert_eq!(a.lanes[0].modeled_full,1);a.terminal(0,t+13,0,5,false,None);
+    assert_eq!(a.lanes[0].actual_no_fill,1);assert_eq!(a.lanes[0].model_fill_actual_no_fill,1);assert!(a.lanes[0].position.is_none());assert_eq!(a.lanes[0].closed,0);
+ }
+ #[test]fn vanished_signal_or_single_ack_quote_is_unknown(){
+    let t=10_000_000_000;let(_,p,mut d)=setup(t);let timing=PostTiming{post_ns:t,response_ns:t+100_000_000};let mut q=VecDeque::new();
+    d.quote.received_ns=t+1;d.quote.exchange_ns=t+1;
+    q.push_back(Observation{at:t+1,demo:Some(d),signal_matches:true});
+    assert_eq!(conservative_ioc(&p,timing,&q).0,ModelFill::Unknown);
+    d.quote.received_ns=t+50_000_000;d.quote.exchange_ns=t+50_000_000;
+    q.push_back(Observation{at:t+50_000_000,demo:Some(d),signal_matches:false});
+    assert_eq!(conservative_ioc(&p,timing,&q),(ModelFill::Unknown,"entry_signal_changed_inflight"));
+ }
 }

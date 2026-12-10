@@ -3,6 +3,8 @@ use crate::{fixed,Side};
 use reqwest::{Client,Method};
 use serde_json::{Value,json};
 use std::{time::{Duration,SystemTime,UNIX_EPOCH},io::Write,path::Path};
+use std::sync::atomic::{AtomicU64,Ordering};
+static READ_COOLDOWN_UNTIL_MS:AtomicU64=AtomicU64::new(0);
 pub const TESTNET:&str="https://cdn-ind.testnet.deltaex.org";
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 pub fn sign(secret:&[u8],method:&str,ts:&str,path:&str,query:&str,body:&str)->String{
@@ -214,15 +216,20 @@ impl Testnet{
     }
     pub(crate) fn latency_report(&self)->Value{self.latency.report()}
     async fn request_once(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
+        if method==Method::GET&&crate::status::unix_ms()<READ_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed){return Err("testnet read rate-limit cooldown".into())}
+        let is_order=method==Method::POST&&path=="/v2/orders";let started=std::time::Instant::now();
         let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
         let sig=sign(self.secret.as_bytes(),method.as_str(),&ts,path,query,body);
         let mut response=self.client.request(method,format!("{TESTNET}{path}{query}")).header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("User-Agent","crypto-hft-testnet").header("Content-Type","application/json").header("Accept","application/json").body(body.to_owned()).send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
-        let status=response.status();let mut buf=Vec::new();
+        let status=response.status();let headers_ms=started.elapsed().as_millis();
+        if status.as_u16()==429{let delay=response.headers().get("x-rate-limit-reset").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(10_000).clamp(1000,300_000);READ_COOLDOWN_UNTIL_MS.fetch_max(crate::status::unix_ms().saturating_add(delay),Ordering::Relaxed);eprintln!("DEMO_READ_RATE_LIMIT_COOLDOWN delay_ms={delay}");}
+        let mut buf=Vec::new();
         while let Some(chunk)=response.chunk().await.map_err(|_|"testnet response interrupted")?{
             if buf.len()+chunk.len()>1024*1024{return Err("testnet response exceeds limit".into());}
             buf.extend_from_slice(&chunk);
         }
         let v:Value=serde_json::from_slice(&buf).map_err(|_|"invalid testnet JSON")?;
+        if is_order{println!("DEMO_POST_HTTP status={} headers_ms={} body_parse_ms={} total_ms={}",status.as_u16(),headers_ms,started.elapsed().as_millis().saturating_sub(headers_ms),started.elapsed().as_millis());}
         if !status.is_success()||v.get("success").and_then(Value::as_bool)!=Some(true){return Err(format!("testnet HTTP {status}; reconcile by client id before any retry").into());}
         Ok(v)
     }

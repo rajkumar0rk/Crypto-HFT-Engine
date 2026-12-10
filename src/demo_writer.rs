@@ -10,6 +10,8 @@ use std::{fs::{File,OpenOptions},io::{Read,Write},path::Path};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 #[derive(Debug,PartialEq,Eq)]
 pub enum Submission{Acknowledged{exchange_order_id:u64},Unknown}
+#[derive(Clone,Copy,Debug,Default)]
+pub(crate) struct PostTiming{pub post_ns:u64,pub response_ns:u64}
 fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=32&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
 fn decimal(p:i64)->String{format!("{}.{:06}",p/1_000_000,p%1_000_000)}
 fn number(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
@@ -55,9 +57,9 @@ impl Transport for ExchangeTransport<'_>{
 // A distinct write-ahead submission record prevents duplicate POSTs even
 // if a previous response was lost. Never infer a fill from this record.
 pub(crate) async fn submit_once<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>)->R<Submission>{
-    submit_guarded(transport,asset,account,pid,p,lane,dir,clock,||true).await
+    submit_guarded(transport,asset,account,pid,p,lane,dir,clock,||true,|_|{}).await
 }
-async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>,guard:impl Fn()->bool)->R<Submission>{
+async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pid:u64,p:&Prepared,lane:&Lane,dir:&Path,clock:impl Fn()->R<u64>,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
     let now=clock()?;
     // Validate structure even if time expired so an explicit durable no-POST
     // terminal record can safely resolve the locally prepared intent.
@@ -86,6 +88,7 @@ async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pi
         Err(_)=>Submission::Unknown,
     };
     let ack_at=clock()?;
+    observe(PostTiming{post_ns:post_at,response_ns:ack_at});
     match outcome{
         Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"post_at_ns":post_at,"ack_at_ns":ack_at}))?,
         Submission::Unknown=>writeln!(audit,"{}",json!({"event":"unknown_reconcile_before_any_retry","post_at_ns":post_at,"ack_at_ns":ack_at}))?,
@@ -140,11 +143,11 @@ impl DemoWriter{
         let mut transport=ExchangeTransport(&self.transport);
         submit_once(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?)).await
     }
-    pub(crate) async fn submit_with_guard(&self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path,guard:impl Fn()->bool)->R<Submission>{
+    pub(crate) async fn submit_with_guard(&self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES")||std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo write gate closed".into())}
         let pid=self.products[if asset==Asset::Btc{0}else{1}];
         let mut transport=ExchangeTransport(&self.transport);
-        submit_guarded(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?),guard).await
+        submit_guarded(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?),guard,observe).await
     }
 }
 #[cfg(test)]mod tests{
@@ -179,7 +182,7 @@ impl DemoWriter{
     #[tokio::test]async fn guard_rejection_proves_no_post(){
         let (p,mut l)=fixture(Asset::Btc);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
         let mut m=Mock{calls:0,response:Some(ack(Asset::Btc,l.product_id))};
-        assert!(submit_guarded(&mut m,Asset::Btc,42,12,&p,&l,&d,||Ok(1),||false).await.is_err());
+        assert!(submit_guarded(&mut m,Asset::Btc,42,12,&p,&l,&d,||Ok(1),||false,|_|{}).await.is_err());
         assert_eq!(m.calls,0);
         let rows=std::fs::read_to_string(d.join("test-1.submission.jsonl")).unwrap();
         let last:Value=serde_json::from_str(rows.lines().last().unwrap()).unwrap();
