@@ -228,6 +228,37 @@ impl DurableRuntime{
         if let Some(p)=&p{self.known_ids.insert(id.to_owned());self.record(json!({"kind":"intent_prepared","asset":idx(a),"id":id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now}))?;}
         Ok(p)
     }
+    // Fast-path admission: the owner has already built the exact IOC payload
+    // from a fresh signal and background evidence. Do not rebuild it or
+    // fetch account data here. Recheck ownership, identity, deadline and
+    // shared reservation atomically against the local durable state.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn admit_local(&mut self,a:Asset,mut p:Prepared,available:i64,now:u64,deadline:u64)->io::Result<Option<Prepared>>{
+        self.healthy()?;let i=idx(a);let intent=&p.intent;let lane=&self.runtime.demo[i];
+        p.valid_until_ns=p.valid_until_ns.min(deadline);
+        if !self.admission_ready(a)||lane.halted||lane.pending.is_some()||
+           !valid_id(&intent.id)||self.known_ids.contains(&intent.id)||intent.product_id!=self.products[i]||
+           intent.before!=lane.owned||intent.size<=0||intent.size>LOTS||p.valid_until_ns<=now||
+           p.valid_until_ns-now>MAX_AGE_NS||p.limit_micro<=0||available<0{return Ok(None)}
+        let action=match (intent.side,intent.reduce_only){
+            (crate::leadlag_execution::Direction::Buy,false)=>crate::leadlag::Action::OpenLong,
+            (crate::leadlag_execution::Direction::Sell,false)=>crate::leadlag::Action::OpenShort,
+            (crate::leadlag_execution::Direction::Buy,true)=>crate::leadlag::Action::CloseShort,
+            (crate::leadlag_execution::Direction::Sell,true)=>crate::leadlag::Action::CloseLong,
+        };
+        if lane.plan_action(action,&intent.id,lane.owned).as_ref()!=Some(intent){return Ok(None)}
+        if intent.reduce_only{
+            if p.reserve_micro!=0||p.stop_micro.is_some()||self.runtime.wallet.reserved_for(a)<=0{return Ok(None)}
+        }else{
+            if p.stop_micro.is_none()||!self.runtime.wallet.reserve(a,p.reserve_micro,available){return Ok(None)}
+        }
+        if let Err(e)=self.runtime.demo[i].persist_intent(intent.clone(),&self.dir){
+            self.poisoned=true;self.invalidate_recovery();return Err(e)
+        }
+        self.known_ids.insert(intent.id.clone());
+        self.record(json!({"kind":"intent_prepared","asset":i,"id":intent.id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now,"admission":"local_state_only"}))?;
+        Ok(Some(p))
+    }
     // The coordinator owns the journal and reserves collateral synchronously.
     // Network tasks receive only the immutable, already-persisted lane ticket.
     #[cfg(feature="testnet-execution")]
