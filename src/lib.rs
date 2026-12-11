@@ -45,6 +45,8 @@ pub mod demo_latency_shadow;
 #[cfg(feature="testnet-execution")]
 pub mod demo_private;
 #[cfg(feature="testnet-execution")]
+pub mod demo_diagnostics;
+#[cfg(feature="testnet-execution")]
 pub mod execution;
 
 pub const PRICE_SCALE: i64 = 1_000_000;
