@@ -2,12 +2,13 @@
 //! The local executor never awaits network I/O while admitting another asset.
 //! A bounded account snapshot is invalidated on account events and journal
 //! transitions. Unknown submissions are reconciled, never retried.
-use crate::{demo_owner::{Owner,Market,Cycle,usable},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
+use crate::{demo_owner::{Owner,Market,Cycle},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
     demo_private::Status,leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_execution::{Lane,Outcome},
-    leadlag_store::DurableRuntime,demo_order::{Product,SHARED_CAPITAL_MICRO},
+    leadlag_store::DurableRuntime,demo_order::{Prepared,Product,SignalPriceSource,SHARED_CAPITAL_MICRO},
     signal_ipc::Latest,Side};
 use std::{path::Path,rc::Rc,time::{Instant,Duration}};
-use tokio::{sync::watch,task::JoinHandle};
+use tokio::{sync::{watch,Notify},task::JoinHandle};
+use std::sync::Arc;
 use serde_json::{json,Value};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const ASSETS:[Asset;2]=[Asset::Btc,Asset::Eth];
@@ -31,7 +32,6 @@ pub fn market_at(latest:&Latest,now:u64)->[Option<Market>;2]{
     let s=latest.signals(now);let d=latest.demos(now);
     [0,1].map(|i|Some(Market{signal:s[i]?,demo:d[i]?}))
 }
-fn action(m:Market,l:&Lane)->Action{m.signal.evaluate().for_position(pos(l))}
 fn entry(a:Action)->bool{matches!(a,Action::OpenLong|Action::OpenShort)}
 fn label(a:Asset)->&'static str{if a==Asset::Btc{"BTC"}else{"ETH"}}
 /// Guard the executable market, not a modeled production fill. The original
@@ -103,6 +103,7 @@ impl Snapshot{
 struct Metrics{
     snapshot_success:u64,snapshot_failure:u64,snapshot_invalidated:u64,last_snapshot_ms:u64,
     candidates:[u64;2],price_rejected:[u64;2],prepared:[u64;2],acknowledged:[u64;2],
+    demo_payloads:[u64;2],signal_fallback_payloads:[u64;2],payload_unavailable:[u64;2],same_asset_pending:[u64;2],
     not_sent:[u64;2],reconciled:[u64;2],reconcile_error:[u64;2],cache_admission:[u64;2],
     signal_to_prepare_ms:[u64;2],persist_ms:[u64;2],post_ack_ms:[u64;2],reconcile_ms:[u64;2],
     group_success:[u64;5],group_failure:[u64;5],group_invalidated:[u64;5],group_latency:[Window;5],snapshot_ready_transitions:u64,blocked_recovery:[u64;2],blocked_market:[u64;2],blocked_episode:[bool;2],
@@ -112,20 +113,21 @@ pub struct FastOwner{
     state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,
     cache:Option<Snapshot>,local:[Option<Snapshot>;2],parts:[Option<TimedPart>;5],refresh:[Option<JoinHandle<R<TimedPart>>>;5],
     posts:[Option<(Instant,JoinHandle<(R<Submission>,GuardTrace,PostTiming)>)>;2],
-    audit:Audit,
+    audit:Audit,completion:Arc<Notify>,
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
     retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
-    last_snapshot_error:Option<String>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],price_rejected_episode:[bool;2],
+    last_snapshot_error:Option<String>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],
 }
 impl FastOwner{
     pub async fn connect(dir:&Path)->R<Self>{
         let old=Owner::connect(dir).await?;
         let now=Instant::now();
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
-            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
-            failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2],price_rejected_episode:[false;2]})
+            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
+    pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
     pub fn product(&self,a:Asset)->Product{self.reader.product_for(a)}
     pub fn market_state(&self)->[(&'static str,u64);2]{[0,1].map(|i|self.local[i].map(|s|s.market[i]).unwrap_or(("unknown",0)))}
     pub fn verified_active_orders(&self)->Option<[Option<u64>;2]>{
@@ -144,11 +146,12 @@ impl FastOwner{
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
             "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some())});
         report["assets"]=json!(ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
+                "demo_quote_payloads":m.demo_payloads[i],"signal_fallback_payloads":m.signal_fallback_payloads[i],"payload_unavailable":m.payload_unavailable[i],"same_asset_pending_episodes":m.same_asset_pending[i],
                 "blocked_by_account_recovery":m.blocked_recovery[i],"blocked_by_market_evidence":m.blocked_market[i],"prepared":m.prepared[i],"acknowledged":m.acknowledged[i],"not_sent":m.not_sent[i],"reconciled":m.reconciled[i],
                 "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"local_permit_ready":self.state.runtime().demo.each_ref().map(|l|!l.halted&&l.pending.is_none()),"per_asset_product_permit":false,"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"local_permit_ready":self.state.runtime().demo.each_ref().map(|l|!l.halted&&l.pending.is_none()),"per_asset_product_permit":false,"durable_intent":true});
         report["execution_matched_paper"]=self.audit.report();
         report
     }
@@ -228,8 +231,8 @@ impl FastOwner{
                 if self.state.clear_proven_unsent(a)?{self.audit.unsent(i,crate::journal::utc_ns()?);self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();continue}
                 let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
                 let intent=self.state.runtime().demo[i].pending.clone().ok_or("missing pending intent record")?;
-                let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();
-                self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{reader.pending_evidence_ack(a,&intent,start,ack).await})));
+                let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();let completion=self.completion.clone();
+                self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{let result=reader.pending_evidence_ack(a,&intent,start,ack).await;completion.notify_one();result})));
             }
         }
         let mut updated=false;
@@ -284,52 +287,62 @@ impl FastOwner{
         let tick=Instant::now();let elapsed=tick.duration_since(self.last_ready_sample).as_nanos().min(u64::MAX as u128) as u64;
         self.observed_ns=self.observed_ns.saturating_add(elapsed);if self.previous_ready{self.ready_ns=self.ready_ns.saturating_add(elapsed);}
         self.previous_ready=self.cache.is_some();self.last_ready_sample=tick;
-        let now=crate::journal::utc_ns()?;let markets=market_at(&latest.borrow(),now);
-        let production=latest.borrow().signals(now);
-        for a in ASSETS{let i=index(a);let act=production[i].map(|s|s.evaluate().for_position(pos(&self.state.runtime().demo[i]))).unwrap_or(Action::Hold);self.audit.observe(i,now,act,production[i].is_some());if markets[i].is_none(){self.audit.block(i,now,"demo_market_evidence_unavailable");}}
-        for a in ASSETS{let i=index(a);let next=markets[i].map(|m|action(m,&self.state.runtime().demo[i])).unwrap_or(Action::Hold);
-            if next!=self.last_actions[i]{self.price_rejected_episode[i]=false;self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;if next!=Action::Hold{self.metrics.candidates[i]+=1;}}
+        // Capture the signal and optional Demo pricing in one immutable snapshot.
+        // Build both payloads here; the order stage never rereads market data.
+        let snapshot=*latest.borrow();
+        let now=crate::journal::utc_ns()?;
+        let production=snapshot.signals(now);let demo=snapshot.demos(now);
+        let market_fresh=production.iter().any(Option::is_some);
+        let mut payloads:[Option<(Prepared,SignalPriceSource)>;2]=[None,None];
+        for a in ASSETS{
+            let i=index(a);let lane=&self.state.runtime().demo[i];
+            let next=production[i].map(|sig|sig.evaluate().for_position(pos(lane))).unwrap_or(Action::Hold);
+            self.audit.observe(i,now,next,production[i].is_some());
+            if next!=self.last_actions[i]{
+                self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;
+                if next!=Action::Hold{self.metrics.candidates[i]+=1;}
+            }
             self.last_actions[i]=next;
+            if next==Action::Hold{continue}
+            // Only this asset's unresolved order blocks this asset. BTC and
+            // ETH continue to submit/verify in independent network tasks.
+            if lane.pending.is_some()||self.posts[i].is_some()||self.rec[i].is_some(){
+                self.audit.block(i,now,"pending_order_or_reconciliation");
+                if !self.metrics.blocked_episode[i]{self.metrics.same_asset_pending[i]+=1;self.metrics.blocked_episode[i]=true;}
+                continue
+            }
+            let Some(sig)=production[i]else{continue};
+            let id=format!("hft-{:016x}-{}",now,i);
+            let Some(intent)=lane.plan_action(next,&id,lane.owned)else{self.audit.block(i,now,"intent_ownership_or_state_gate");continue};
+            let product=self.reader.product_for(a);
+            let Some(payload)=product.prepare_signal(&intent,sig,demo[i],now,SHARED_CAPITAL_MICRO)else{
+                self.audit.block(i,now,"signal_payload_invalid_or_expired");
+                self.metrics.payload_unavailable[i]+=1;continue
+            };
+            payloads[i]=Some(payload);
         }
-        // Background account evidence is diagnostic only. The order path
-        // uses the durable lane, configured local capital and signal payload.
-        // Never wait for an account/product snapshot before submitting.
-        let mut launched=false;let mut market_fresh=false;
-        // Exits before entries; BTC/ETH share serialized reservations but
-        // network submission is independent after each durable admission.
+        let mut launched=false;
+        // Exits before entries. Only local durable admission and the
+        // immutable payload deadline remain between signal and submission.
         let mut assets=ASSETS;
         assets.sort_by_key(|a|self.state.runtime().demo[index(*a)].owned==0);
         for a in assets{
             let i=index(a);
-            if self.state.runtime().demo[i].pending.is_some()||self.posts[i].is_some()||self.rec[i].is_some(){self.audit.block(i,now,"pending_order_or_reconciliation");continue}
+            let Some((preview,source))=payloads[i].take()else{continue};
             let now=crate::journal::utc_ns()?;
-            let Some(m)=market_at(&latest.borrow(),now)[i].filter(|m|usable(*m,a,now))else{self.audit.block(i,now,"demo_market_evidence_unavailable");continue};
-            market_fresh=true;
-            let decision=action(m,&self.state.runtime().demo[i]);if decision==Action::Hold{continue}
-            let product=self.reader.product_for(a);
-            let owned=self.state.runtime().demo[i].owned;
-            let id=format!("hft-{:016x}",now);
-            let Some(intent)=self.state.runtime().demo[i].plan(m.signal,a,&id,owned)else{self.audit.block(i,now,"intent_ownership_or_state_gate");continue};
-            let Some(preview)=product.prepare(&intent,m.demo,now,SHARED_CAPITAL_MICRO)else{self.audit.block(i,now,"product_prepare_depth_margin_or_stop_gate");continue};
-            if !price_guard(m,decision,product,preview.limit_micro,now){
-                self.audit.block(i,now,"executable_price_fee_guard");
-                // Count rejected evaluations once per distinct executable
-                // quote, rather than treating every timer tick as a trade.
-                if !self.price_rejected_episode[i]{self.metrics.price_rejected[i]+=1;self.price_rejected_episode[i]=true;}continue
-            }
-            let deadline=m.signal.binance.exchange_ns.saturating_add(MAX_AGE_NS).min(m.signal.delta.exchange_ns.saturating_add(MAX_AGE_NS));
+            let deadline=preview.valid_until_ns;
             let persist=Instant::now();
-            // Only the actual expiry matters before POST. Do not subtract a
-            // predicted exchange response time from a valid local permit.
-            if now>=deadline.min(preview.valid_until_ns){self.metrics.budget_rejected[i]+=1;self.audit.block(i,now,"local_deadline_expired");continue}
+            if now>=deadline{self.metrics.budget_rejected[i]+=1;self.audit.block(i,now,"local_deadline_expired");continue}
             let Some(p)=self.state.admit_local(a,preview,SHARED_CAPITAL_MICRO,now,deadline)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
+            let product=self.reader.product_for(a);
+            match source{SignalPriceSource::DemoBbo=>self.metrics.demo_payloads[i]+=1,SignalPriceSource::ProductionSignalBbo=>self.metrics.signal_fallback_payloads[i]+=1}
             let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
             self.audit.prepared(i,now,&p,product);
             self.metrics.prepared[i]+=1;self.metrics.cache_admission[i]+=1;
             self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(self.candidate_since[i])/1_000_000;
             self.metrics.persist_ms[i]=persist.elapsed().as_millis() as u64;
             self.metrics.persist_latency[i].push(self.metrics.persist_ms[i]);self.metrics.prepare_latency[i].push(self.metrics.signal_to_prepare_ms[i]);
-            let writer=self.writer.clone();
+            let writer=self.writer.clone();let completion=self.completion.clone();
             self.posts[i]=Some((Instant::now(),tokio::task::spawn_local(async move{
                 let trace=std::cell::Cell::new(GuardTrace::default());
                 // No second exchange or signal verification after durable admission.
@@ -340,9 +353,9 @@ impl FastOwner{
                 };
                 let timing=std::cell::Cell::new(PostTiming::default());
                 let result=writer.submit_with_guard(a,&p,&lane,&dir,guard,|t|timing.set(t)).await;
-                (result,trace.get(),timing.get())
+                completion.notify_one();(result,trace.get(),timing.get())
             })));
-            println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i]);
+            println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={} price_source={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],source.label());
             launched=true;
         }
         if launched{self.invalidate();}
@@ -411,6 +424,17 @@ impl FastOwner{
         let t=10_000_000_000;let ep=(1,2,0,true,true);
         let s=Snapshot{available:100_000_000,lanes:[(0,false,true,t);2],market:[("operational",t);2],orders:[None;2],epoch:ep,generation:5,finished:t+100};
         assert!(s.valid(t+100,ep,5));assert!(!s.valid(t+MAX_AGE_NS+1,ep,5));assert!(!s.valid(t+100,ep,6));assert!(!s.valid(t+100,(2,2,0,true,true),5));
+    }
+    #[test]fn direct_payload_can_submit_when_legacy_profit_guard_rejects(){
+        let t=10_000_000_000;let d=q(2_000_000_000,2_000_100_000,t);let b=q(2_003_000_000,2_003_100_000,t);
+        let product=Product{asset:Asset::Eth,id:13,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
+        let signal=Signal::new(Asset::Eth,b,d,t).unwrap();assert_eq!(signal.evaluate().flat,Action::OpenLong);
+        let demo=crate::demo_order::DemoQuote{quote:q(2_010_000_000,2_010_100_000,t),mark_micro:2_010_000_000,mark_at:t};
+        let lane=Lane::new(13).unwrap();let intent=lane.plan_action(Action::OpenLong,"direct-eth",0).unwrap();
+        let (p,source)=product.prepare_signal(&intent,signal,Some(demo),t,SHARED_CAPITAL_MICRO).unwrap();
+        assert_eq!(source,SignalPriceSource::DemoBbo);
+        assert!(!price_guard(Market{signal,demo},Action::OpenLong,product,p.limit_micro,t));
+        assert!(product.prepare_signal(&intent,signal,None,t,SHARED_CAPITAL_MICRO).is_some());
     }
     #[test]fn executable_price_guard_rejects_chasing_and_keeps_exit(){
         let t=10_000_000_000;let d=q(50_000_000_000,50_001_000_000,t);let b=q(50_200_000_000,50_201_000_000,t);
