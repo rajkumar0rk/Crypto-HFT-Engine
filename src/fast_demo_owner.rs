@@ -2,7 +2,7 @@
 //! The local executor never awaits network I/O while admitting another asset.
 //! A bounded account snapshot is invalidated on account events and journal
 //! transitions. Unknown submissions are reconciled, never retried.
-use crate::{demo_owner::{Owner,Market,Cycle},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
+use crate::{demo_owner::{Market,Cycle},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
     demo_private::Status,leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_execution::{Lane,Outcome,Intent,Direction,Terminal},
     leadlag_store::DurableRuntime,demo_order::{Prepared,Product,SignalPriceSource,SHARED_CAPITAL_MICRO},
     signal_ipc::Latest,Side};
@@ -187,6 +187,10 @@ impl FastOwner{
     pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
     pub fn product(&self,a:Asset)->Option<Product>{self.reader.known_product(a)}
     pub fn product_ready(&self)->[bool;2]{self.reader.startup_ready()}
+    pub fn paper_settings(&self)->([Option<Product>;2],[Option<u64>;2]){
+        let ready=self.product_ready();
+        (ASSETS.map(|a|if ready[index(a)]{self.product(a)}else{None}),[0,1].map(|i|self.metrics.post_latency[i].percentile(50)))
+    }
     pub fn market_state(&self)->[(&'static str,u64);2]{[0,1].map(|i|self.local[i].map(|s|s.market[i]).unwrap_or(("unknown",0)))}
     pub fn verified_active_orders(&self)->Option<[Option<u64>;2]>{
         let s=self.cache?;
