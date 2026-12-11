@@ -36,6 +36,13 @@ fn conservative_ioc(p:&Prepared,t:PostTiming,samples:&VecDeque<Observation>)->(M
         last=x.at;
         // An admitted IOC remains the same immutable ticket when the strategy signal changes.
         let Some(d)=x.demo else{return (ModelFill::Unknown,"inflight_quote_missing")};
+        // The first tick can repeat a pre-POST BBO. It is not fill evidence.
+        // Permit only a bounded initial wait for a genuinely new quote.
+        if distinct==0&&d.quote.received_ns<t.post_ns{
+            if x.at-t.post_ns>MAX_SAMPLE_GAP{return (ModelFill::Unknown,"no_fresh_quote_at_window_start")}
+            continue
+        }
+        if distinct==0&&x.at-t.post_ns>MAX_SAMPLE_GAP{return (ModelFill::Unknown,"no_fresh_quote_at_window_start")}
         if d.quote.received_ns!=previous_quote{distinct+=1;previous_quote=d.quote.received_ns;}
         match ioc(p,Some(d),t.post_ns,x.at){
             ModelFill::Fill(px)=>{worst=Some(worst.map_or(px,|w:i64|if p.intent.side==Direction::Buy{w.max(px)}else{w.min(px)}));},

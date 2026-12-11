@@ -212,41 +212,43 @@ pub(crate) async fn reconcile_ack_hint(t:&Testnet,account:u64,product:Product,i:
     if start_us==0||start_us>=now/1000||now/1000-start_us>86_400_000_000{return Err("invalid bounded fill time window".into())}
     let path=format!("/v2/products/{}/orders/leverage",product.id);
     let q=format!("?product_id={}",product.id);
-    // The verified terminal WS event replaces only the order GET. An
-    // incomplete/stale/mismatched event always falls back to REST.
-    // Position and wallet reads can start alongside the independent order,
-    // leverage and identity requests. Their results must still agree with
-    // the terminal evidence and the final independently read position.
-    let ((e,oid,diagnostics),isolated,l,actual,w)=tokio::try_join!(
+    // Independent order/fill and position/protection chains run concurrently.
+    // All evidence must still agree, and the final position check remains.
+    let ((e,oid,diagnostics,f),isolated,l,(actual,margined,orders),w)=tokio::try_join!(
         async{
-            if let Some(proof)=hint.and_then(|h|h.evidence(i,ack,start_us,now)){return Ok::<_,Box<dyn std::error::Error>>(proof)}
-            let v=match ack{
-                Some(id) if id>0=>t.request(Method::GET,&format!("/v2/orders/{id}"),"","").await.map_err(|_|"reconcile_exchange_id_lookup_failed"),
-                Some(_)=>Err("reconcile_invalid_ack"),
-                None=>t.reconcile(&i.id).await.map_err(|_|"reconcile_client_id_lookup_failed"),
-            }?;
-            let (e,oid)=order(&v,i,account,product.asset)?;
-            Ok((e,oid,order_diagnostics(result(&v)?)))
+            let (e,oid,diagnostics)=if let Some(proof)=hint.and_then(|h|h.evidence(i,ack,start_us,now)){proof}else{
+                let v=match ack{
+                    Some(id) if id>0=>t.request(Method::GET,&format!("/v2/orders/{id}"),"","").await.map_err(|_|"reconcile_exchange_id_lookup_failed"),
+                    Some(_)=>Err("reconcile_invalid_ack"),
+                    None=>t.reconcile(&i.id).await.map_err(|_|"reconcile_client_id_lookup_failed"),
+                }?;
+                let (e,oid)=order(&v,i,account,product.asset)?;
+                (e,oid,order_diagnostics(result(&v)?))
+            };
+            if ack.is_some_and(|id|id!=oid){return Err("reconcile_ack_id_mismatch".into())}
+            let end_us=crate::journal::utc_ns()?/1000;
+            let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
+            let f=all(t,"/v2/fills",&fq).await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_fills_request_failed"))?;
+            Ok::<_,Box<dyn std::error::Error>>((e,oid,diagnostics,f))
         },
         async{t.isolated_profile(account).await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_profile_request_failed"))},
         async{t.request(Method::GET,&path,"","").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_leverage_request_failed"))},
-        async{position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_position_request_failed")?)},
+        async{
+            let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await.map_err(|_|"reconcile_position_request_failed")?)?;
+            let margin_query=format!("?product_ids={}",product.id);
+            let order_query=format!("?product_ids={}&state=open,pending&page_size=100",product.id);
+            let (margined,orders)=tokio::try_join!(
+                async{t.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_margin_request_failed"))},
+                async{t.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_active_orders_request_failed"))}
+            )?;
+            Ok::<_,Box<dyn std::error::Error>>((actual,margined,orders))
+        },
         async{t.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_wallet_request_failed"))}
     )?;
     if !isolated{return Err("account profile margin mode not verified".into())}
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
-    if ack.is_some_and(|id|id!=oid){return Err("reconcile_ack_id_mismatch".into())}
     let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
     if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
-    let end_us=crate::journal::utc_ns()?/1000;
-    let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
-    let margin_query=format!("?product_ids={}",product.id);
-    let order_query=format!("?product_ids={}&state=open,pending&page_size=100",product.id);
-    let (f,margined,orders)=tokio::try_join!(
-        async{all(t,"/v2/fills",&fq).await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_fills_request_failed"))},
-        async{t.request(Method::GET,"/v2/positions/margined",&margin_query,"").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_margin_request_failed"))},
-        async{t.request(Method::GET,"/v2/orders",&order_query,"").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_active_orders_request_failed"))}
-    )?;
     let protected=protection(&margined,&orders,product,account,actual)?;
     let receipts=fills(&f,i,&e,oid,product.asset)?;
     let available=wallet(&w,account)?;

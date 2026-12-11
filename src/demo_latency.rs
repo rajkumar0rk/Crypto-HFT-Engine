@@ -20,6 +20,7 @@ pub(crate) fn route(method:&reqwest::Method,path:&str)->&'static str{
             ("GET","/v2/orders")=>"active_orders",
             ("GET","/v2/fills")=>"fills",
             ("GET",p) if p.ends_with("/orders/leverage")=>"leverage",
+            ("GET","/v2/products")=>"product_catalog",
             ("GET",p) if p.starts_with("/v2/products/")=>"product",
             ("GET",p) if p.starts_with("/v2/orders/")=>"order_lookup",
             _=>"other",

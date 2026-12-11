@@ -2,7 +2,7 @@
 //! The local executor never awaits network I/O while admitting another asset.
 //! A bounded account snapshot is invalidated on account events and journal
 //! transitions. Unknown submissions are reconciled, never retried.
-use crate::{demo_owner::{Owner,Market,Cycle},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
+use crate::{demo_owner::{Market,Cycle},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
     demo_private::Status,leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_execution::{Lane,Outcome,Intent,Direction,Terminal},
     leadlag_store::DurableRuntime,demo_order::{Prepared,Product,SignalPriceSource,SHARED_CAPITAL_MICRO},
     signal_ipc::Latest,Side};
@@ -171,16 +171,26 @@ pub struct FastOwner{
 }
 impl FastOwner{
     pub async fn connect(dir:&Path)->R<Self>{
-        let old=Owner::connect(dir).await?;
+        let reader=Reader::connect_fast(dir).await?;
+        let (account,products)=reader.identity();
+        let writer=DemoWriter::connect_fast((account,products)).await?;
+        let state=DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
+            match e.kind(){std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),_=>e.into()}
+        })?;
         let now=Instant::now();
-        let ioc_retry=old.state.last_direct_intents().map(IocRetry::restored);
-        Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
+        let ioc_retry=state.last_direct_intents().map(IocRetry::restored);
+        Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),
             cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
     pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
-    pub fn product(&self,a:Asset)->Product{self.reader.product_for(a)}
+    pub fn product(&self,a:Asset)->Option<Product>{self.reader.known_product(a)}
+    pub fn product_ready(&self)->[bool;2]{self.reader.startup_ready()}
+    pub fn paper_settings(&self)->([Option<Product>;2],[Option<u64>;2]){
+        let ready=self.product_ready();
+        (ASSETS.map(|a|if ready[index(a)]{self.product(a)}else{None}),[0,1].map(|i|self.metrics.post_latency[i].percentile(50)))
+    }
     pub fn market_state(&self)->[(&'static str,u64);2]{[0,1].map(|i|self.local[i].map(|s|s.market[i]).unwrap_or(("unknown",0)))}
     pub fn verified_active_orders(&self)->Option<[Option<u64>;2]>{
         let s=self.cache?;
@@ -204,7 +214,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.state.runtime().demo.each_ref().map(|l|!l.halted&&l.pending.is_none()),"per_asset_product_permit":false,"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":([0,1].map(|i|self.reader.startup_ready()[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none())),"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
         report["execution_matched_paper"]=self.audit.report();
         report
     }
@@ -218,8 +228,10 @@ impl FastOwner{
         // Prioritize actual order receipts over redundant diagnostic reads.
         // Existing in-flight reads finish; new background requests resume
         // after both local order lanes are resolved.
-        if self.state.runtime().demo.iter().any(|l|l.pending.is_some()){return}
+        let pending=self.state.runtime().demo.iter().any(|l|l.pending.is_some());
+        let ready=self.reader.startup_ready();
         for i in 0..5{
+            if pending&&!(i>=2&&i<=3&&!ready[i-2]){continue}
             if self.refresh[i].is_some()||Instant::now()<self.next_refresh[i]{continue}
             let reader=self.reader.clone();let writer=self.writer.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
             let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
@@ -303,6 +315,7 @@ impl FastOwner{
             if self.state.runtime().demo[i].halted{return Ok(Cycle::Halted)}
             if self.posts[i].is_none()&&self.rec[i].is_none()&&Instant::now()>=self.retry[i]&&self.state.runtime().demo[i].pending.is_some(){
                 if self.state.clear_proven_unsent(a)?{self.audit.unsent(i,crate::journal::utc_ns()?);self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();continue}
+                if self.reader.known_product(a).is_none(){continue}
                 let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
                 let intent=self.state.runtime().demo[i].pending.clone().ok_or("missing pending intent record")?;
                 let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();let completion=self.completion.clone();
@@ -387,6 +400,7 @@ impl FastOwner{
             self.last_actions[i]=next;
             self.ioc_retry[i].observe(next,production[i].is_some(),lane.pending.is_some());
             if next==Action::Hold{continue}
+            if !self.reader.startup_ready()[i]{self.audit.block(i,now,"product_lane_uninitialized");continue}
             // Only this asset's unresolved order blocks this asset. BTC and
             // ETH continue to submit/verify in independent network tasks.
             if lane.pending.is_some()||self.posts[i].is_some()||self.rec[i].is_some(){
@@ -404,7 +418,7 @@ impl FastOwner{
             }
             let Some(id)=self.ioc_retry[i].next_id(now,i)else{continue};
             let Some(intent)=lane.plan_action(next,&id,lane.owned)else{self.audit.block(i,now,"intent_ownership_or_state_gate");continue};
-            let product=self.reader.product_for(a);
+            let Some(product)=self.reader.known_product(a)else{continue};
             let Some(payload)=product.prepare_signal(&intent,sig,demo[i],now,SHARED_CAPITAL_MICRO)else{
                 self.audit.block(i,now,"signal_payload_invalid_or_expired");
                 self.metrics.payload_unavailable[i]+=1;continue
@@ -424,7 +438,7 @@ impl FastOwner{
             let persist=Instant::now();
             if now>=deadline{self.metrics.budget_rejected[i]+=1;self.audit.block(i,now,"local_deadline_expired");continue}
             let Some(p)=self.state.admit_local(a,preview,SHARED_CAPITAL_MICRO,now,deadline)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
-            let product=self.reader.product_for(a);
+            let Some(product)=self.reader.known_product(a)else{continue};
             match source{SignalPriceSource::DemoBbo=>self.metrics.demo_payloads[i]+=1,SignalPriceSource::ProductionSignalBbo=>self.metrics.signal_fallback_payloads[i]+=1}
             let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
             if self.ioc_retry[i].attempts==1{self.metrics.ioc_retry_submitted[i]+=1;}
@@ -452,7 +466,7 @@ impl FastOwner{
         }
         if launched{self.invalidate();}
         self.launch_snapshot(private);
-        Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if launched||self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else if market_fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
+        Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if launched||self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else if !self.reader.startup_ready().iter().any(|r|*r){Cycle::WaitingForExchange}else if market_fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
     }
 }
 #[cfg(test)]mod tests{
