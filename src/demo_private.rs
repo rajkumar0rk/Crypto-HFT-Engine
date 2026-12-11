@@ -19,7 +19,7 @@ impl TerminalHint{
         if num(&v["user_id"])!=Some(account)||num(&v["product_id"])!=Some(product){return None}
         let e=crate::demo_order::terminal_evidence(v)?;
         if e.product_id!=product{return None}
-        let oid=num(&v["id"]).filter(|x|*x>0)?;
+        let oid=order_id(v)?;
         // Only complete terminal messages can replace a REST lookup.
         // For cancellations require the explicit reason, otherwise REST
         // supplies the actual cancellation diagnostics.
@@ -74,9 +74,9 @@ impl Status{
 fn auth(key:&str,secret:&str,ts:u64)->Value{
     json!({"type":"key-auth","payload":{"api-key":key,"timestamp":ts,"signature":sign(secret.as_bytes(),"GET",&ts.to_string(),"/live","","")}})
 }
-fn subscriptions()->[Value;7]{
-    [("orders","BTCUSD"),("orders","ETHUSD"),("positions","BTCUSD"),("positions","ETHUSD"),("margins",""),("v2/user_trades","BTCUSD"),("v2/user_trades","ETHUSD")].map(|(name,symbol)|{
-        let channel=if symbol.is_empty(){json!({"name":name})}else{json!({"name":name,"symbols":[symbol]})};
+fn subscriptions()->[Value;4]{
+    ["orders","positions","margins","v2/user_trades"].map(|name|{
+        let channel=if name=="margins"{json!({"name":name})}else{json!({"name":name,"symbols":["BTCUSD","ETHUSD"]})};
         json!({"type":"subscribe","payload":{"channels":[channel]}})
     })
 }
@@ -103,6 +103,13 @@ fn order_shape(v:&Value)->u16{
 }
 fn idx(s:&str)->Option<usize>{match s{"BTCUSD"=>Some(0),"ETHUSD"=>Some(1),_=>None}}
 fn num(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
+// Snapshot uses id; documented incremental messages use order_id.
+// Reject conflicting aliases instead of guessing the order identity.
+fn order_id(v:&Value)->Option<u64>{
+    let a=num(&v["id"]);let b=num(&v["order_id"]);
+    if a.is_some()&&b.is_some()&&a!=b{return None}
+    a.or(b).filter(|x|*x>0)
+}
 #[derive(Default)]
 struct Tracker{status:Status,orders:[Option<u64>;2],fills:[Option<u64>;2],products:[u64;2]}
 impl Tracker{
@@ -150,7 +157,7 @@ impl Tracker{
     }
     fn track_update(&mut self,i:usize,v:&Value,account:u64){
         if !self.status.active_order_known[i]{return}
-        let Some(id)=num(&v["id"]).filter(|id|*id>0)else{self.status.active_order_known[i]=false;return};
+        let Some(id)=order_id(v)else{self.status.active_order_known[i]=false;return};
         if num(&v["user_id"])!=Some(account){self.status.active_order_known[i]=false;return}
         let old=self.status.active_order_ids[i];
         match v["state"].as_str(){
@@ -375,6 +382,12 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn order_update_id_alias_is_strict(){
+        assert_eq!(order_id(&json!({"order_id":55})),Some(55));
+        assert_eq!(order_id(&json!({"id":55,"order_id":55})),Some(55));
+        assert_eq!(order_id(&json!({"id":55,"order_id":56})),None);
+        assert_eq!(subscriptions()[0]["payload"]["channels"][0]["symbols"],json!(["BTCUSD","ETHUSD"]));
+    }
     #[test]fn terminal_hint_requires_exact_identity_and_ack_and_freshness(){
         let v=json!({"id":55,"user_id":42,"product_id":13,"client_order_id":"hft-test","size":5,"unfilled_size":5,
             "state":"cancelled","side":"sell","reduce_only":false,"time_in_force":"ioc","cancellation_reason":"no_match_at_price"});
@@ -447,7 +460,7 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         assert_eq!(t.status.diagnostic,"wallet_snapshot_identity_unavailable");
         assert!(!t.ingest(&json!({"type":"margins","action":"snapshot","result":[{"user_id":43}]}),42));
         assert!(t.ingest(&json!({"type":"margins","user_id":42}),42));
-        assert_eq!(subscriptions().len(),7);
+        assert_eq!(subscriptions().len(),4);
         assert!(t.status.ready());
     }
     #[test]fn product_id_and_unattributed_notifications(){
