@@ -51,3 +51,5 @@ jobs:
 # Queue explicit guarded activation after the separate binary-install workflow.
 
 # Activate merged post-order-only background verification change (PR #2).
+
+# Activate immutable direct signal payload with parallel Demo verification after tests.
