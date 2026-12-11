@@ -1,13 +1,13 @@
 //! Independent paper benchmark using executable Demo BBO, an explicit
 //! admission/fill delay, IOC limits and modeled fees. No writer or account
 //! credentials. Results are counterfactual and never included in actual P&L.
-use crate::{fast_demo_owner::{market_at,price_guard},demo_owner::Market,signal_ipc::Latest,
-    demo_order::Product,leadlag::{Asset,Action,MAX_AGE_NS},leadlag_execution::{Intent,Direction,LOTS},Side};
+use crate::{signal_ipc::Latest,
+    demo_order::{Product,DemoQuote},leadlag::{Asset,Action,Signal,MAX_AGE_NS},leadlag_execution::{Intent,Direction,LOTS},Side};
 use serde::{Serialize,Deserialize};
 use serde_json::{json,Value};
 use std::{path::{Path,PathBuf},fs::File};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
-const VERIFY_NS:u64=500_000_000;
+const VERIFY_NS:u64=0;
 const FILL_NS:u64=500_000_000;
 const MAX_WAIT_NS:u64=2_000_000_000;
 const CAPITAL:i128=100_000_000;
@@ -32,12 +32,12 @@ struct State{version:u32,started_ns:u64,lanes:[Lane;2]}
 pub struct Shadow{path:PathBuf,state:State}
 fn notional(a:Asset,p:i64)->i128{p as i128/if a==Asset::Btc{200}else{20}}
 fn fee(a:Asset,p:i64,ppm:u32)->i128{(notional(a,p)*ppm as i128+999_999)/1_000_000}
-fn decision(m:Market,l:Lane)->Option<Decision>{
-    if let Some(p)=l.position{
-        if p.side==Side::Long&&m.demo.mark_micro<=p.stop{return Some(Decision::StopLong)}
-        if p.side==Side::Short&&m.demo.mark_micro>=p.stop{return Some(Decision::StopShort)}
+fn decision(s:Signal,d:Option<DemoQuote>,l:Lane)->Option<Decision>{
+    if let (Some(p),Some(d))=(l.position,d){
+        if p.side==Side::Long&&d.mark_micro<=p.stop{return Some(Decision::StopLong)}
+        if p.side==Side::Short&&d.mark_micro>=p.stop{return Some(Decision::StopShort)}
     }
-    Decision::from_action(m.signal.evaluate().for_position(l.position.map(|p|p.side)))
+    Decision::from_action(s.evaluate().for_position(l.position.map(|p|p.side)))
 }
 impl Shadow{
     pub fn open(path:&Path)->R<Self>{
@@ -54,35 +54,23 @@ impl Shadow{
         Ok(Self{path:path.to_owned(),state})
     }
     pub fn report(&self)->Value{
-        json!({"mode":"counterfactual_demo_bbo_paper","started_ns":self.state.started_ns,"verification_delay_ms":VERIFY_NS/1_000_000,
+        json!({"mode":"counterfactual_demo_bbo_paper","execution_model":"direct_signal_payload_v2","started_ns":self.state.started_ns,"verification_delay_ms":VERIFY_NS/1_000_000,
             "fill_delay_ms":FILL_NS/1_000_000,"fees_include_modeled_gst":true,"funding_verified":false,"capital_usd":100,"lots":5,"leverage":10,
             "assets":ASSETS.map(|a|{let l=self.state.lanes[if a==Asset::Btc{0}else{1}];json!({"asset":if a==Asset::Btc{"BTC"}else{"ETH"},"signals":l.signals,"rejected":l.rejected,"entries":l.entries,"closed":l.closed,"wins_before_funding":l.wins,
                 "gross_micro":l.gross_micro,"fees_micro":l.fees_micro,"pnl_before_funding_micro":l.before_funding_micro,"position":l.position,"attempt_pending":l.attempt.is_some(),"simulated_stop_exits":l.stop_exits})})})
     }
     pub fn step(&mut self,latest:&Latest,products:[Product;2],now:u64)->R<bool>{
-        let before=self.state.clone();let markets=market_at(latest,now);
-        let equity=CAPITAL+self.state.lanes.iter().map(|l|l.before_funding_micro).sum::<i128>();
+        let before=self.state.clone();let signals=latest.signals(now);let demos=latest.demos(now);
         for (i,a) in ASSETS.into_iter().enumerate(){
             let other=self.state.lanes[1-i];
             let reserved=other.position.map(|p|p.reserve).unwrap_or(0) as i128+other.attempt.filter(|x|x.decision.entry()&&x.limit.is_some()).map(|x|x.reserve).unwrap_or(0) as i128;
             let l=&mut self.state.lanes[i];let product=products[i];
-            if let Some(mut x)=l.attempt{
+            if let Some(x)=l.attempt{
                 if now>x.expiry{l.rejected+=1;l.attempt=None;continue}
                 if now<x.due{continue}
-                let Some(m)=markets[i]else{continue};
-                if x.limit.is_none(){
-                    // Recheck at modeled admission; a vanished signal is
-                    // rejected rather than counted as a paper fill.
-                    if decision(m,*l)!=Some(x.decision){l.rejected+=1;l.attempt=None;continue}
-                    let before=l.position.map(|p|if p.side==Side::Long{LOTS}else{-LOTS}).unwrap_or(0);
-                    let intent=Intent{id:"shadow-only".into(),product_id:product.id,side:if x.decision.buy(){Direction::Buy}else{Direction::Sell},size:LOTS,reduce_only:!x.decision.entry(),before};
-                    let available=(equity-reserved).clamp(0,i64::MAX as i128) as i64;
-                    let Some(p)=product.prepare(&intent,m.demo,now,available)else{l.rejected+=1;l.attempt=None;continue};
-                    if !price_guard(m,x.decision.action(),product,p.limit_micro,now){l.rejected+=1;l.attempt=None;continue}
-                    x.limit=Some(p.limit_micro);x.stop=p.stop_micro.unwrap_or(0);x.reserve=p.reserve_micro;
-                    x.due=now.saturating_add(FILL_NS);x.expiry=p.valid_until_ns.min(now.saturating_add(MAX_WAIT_NS));l.attempt=Some(x);continue
-                }
-                let q=m.demo.quote;
+                let Some(d)=demos[i]else{continue};
+                if x.limit.is_none(){l.rejected+=1;l.attempt=None;continue}
+                let q=d.quote;
                 // Use only a quote observed after modeled fill latency.
                 if q.received_ns<x.due||q.exchange_ns>now||now-q.exchange_ns>MAX_AGE_NS{continue}
                 let px=if x.decision.buy(){q.ask}else{q.bid};
@@ -101,8 +89,13 @@ impl Shadow{
                 }
                 l.attempt=None;continue
             }
-            if let Some(m)=markets[i]{if let Some(d)=decision(m,*l){
-                l.signals+=1;l.attempt=Some(Attempt{decision:d,signal_at:now,due:now.saturating_add(VERIFY_NS),expiry:now.saturating_add(MAX_WAIT_NS),limit:None,stop:0,reserve:0});
+            if let Some(s)=signals[i]{if let Some(d)=decision(s,demos[i],*l){
+                l.signals+=1;
+                let before=l.position.map(|p|if p.side==Side::Long{LOTS}else{-LOTS}).unwrap_or(0);
+                let intent=Intent{id:"shadow-only".into(),product_id:product.id,side:if d.buy(){Direction::Buy}else{Direction::Sell},size:LOTS,reduce_only:!d.entry(),before};
+                let available=(CAPITAL-reserved).clamp(0,i64::MAX as i128) as i64;
+                let Some((p,_))=product.prepare_signal(&intent,s,demos[i],now,available)else{l.rejected+=1;continue};
+                l.attempt=Some(Attempt{decision:d,signal_at:now,due:now.saturating_add(FILL_NS),expiry:p.valid_until_ns.min(now.saturating_add(MAX_WAIT_NS)),limit:Some(p.limit_micro),stop:p.stop_micro.unwrap_or(0),reserve:p.reserve_micro});
             }}
         }
         let changed=self.state!=before;
