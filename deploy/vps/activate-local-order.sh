@@ -75,6 +75,8 @@ assert local["mode"]=="signal_local_admission_order_post_verify" and local["bloc
 assert local["single_payload_build"] is True and local["predicted_ack_budget_ms"]==0 and local["durable_intent"] is True
 assert local["background_verification"] is True and local["per_asset_product_permit"] is False
 assert local["background_verification_blocks_order"] is False
+assert local["extra_price_fee_guard"] is False and local["demo_quote_required"] is False
+assert local["payload_prepared_at_signal"] is True and local["parallel_asset_reconciliation"] is True
 assert len(local["local_permit_ready"])==2
 print("LOCAL_ORDER_ARCHITECTURE_VERIFIED",json.dumps(local))
 assert all("success" in x and "failure" in x for x in p["evidence_groups"])
@@ -82,7 +84,7 @@ assert "evidence_ready_fraction" in p
 m=p["execution_matched_paper"]
 assert m["mode"]=="admission_matched_ioc_paper" and m["raw_market_recording"] is False and m["receipt_storage_healthy"] is True
 assert m["paper_can_diverge"] is True and len(m["assets"])==2
-assert m["conservative_ioc_window"] is True
+assert m["conservative_ioc_window"] is True and m["post_signal_recheck"] is False
 assert p["snapshot_refresh_min_ms"]==1250 and p["snapshot_max_age_ms"]==2000 and p["configuration_refresh_ms"]==1500
 assert all("unknown_reasons" in a["paper"] and "zero_fill_exchange_reasons" in a["exchange"] for a in m["assets"])
 assert all("missed_reasons" in a and "paper" in a and "exchange" in a and "agreement" in a for a in m["assets"])
@@ -94,6 +96,8 @@ assert all(type(a) is int and 0<=a<=500 for a in s["signal_ipc_age_ms"])
 assert s["state"] in ("ready_no_intent","submitted_not_fill","reconciled","unknown_reconcile")
 assert all(not l["halted"] for l in s["lanes"])
 assert s["latency_paper_shadow"]["mode"]=="counterfactual_demo_bbo_paper"
+assert s["latency_paper_shadow"]["execution_model"]=="direct_signal_payload_v2"
+assert s["latency_paper_shadow"]["verification_delay_ms"]==0
 print("CONCURRENT_DEMO_RUNTIME_VERIFIED",json.dumps({k:s[k] for k in ("state","orders_enabled","diagnostic","execution_pipeline","latency_paper_shadow","lanes")}))
 PY
   then ok=1;break;fi
@@ -117,4 +121,4 @@ try:
 except (OSError,subprocess.SubprocessError):
     print("DEMO_TCP_RTT_UNAVAILABLE")
 PY
-echo "LOCAL_ORDER_ARCHITECTURE_ACTIVE; signal to one local durable admission to IOC; non-blocking background telemetry and post-order reconciliation; journal preserved"
+echo "LOCAL_ORDER_ARCHITECTURE_ACTIVE; immutable signal payload to one local durable admission to IOC; optional Demo quote; no extra profit gate; parallel post-order reconciliation; journal preserved"
