@@ -82,6 +82,10 @@ assert local["retry_requires_confirmed_zero_fill"] is True and local["retry_requ
 assert local["retry_budget_recovered"] is True and local["ws_terminal_confirmation_with_rest_fallback"] is True
 assert local["background_reads_deferred_during_orders"] is True
 assert len(local["local_permit_ready"])==2
+assert s["diagnostic_logging"]["enabled"] is True
+assert s["diagnostic_logging"]["dropped"]==0 and s["diagnostic_logging"]["write_failures"]==0
+assert all("last_error" in g and "consecutive_failures" in g for g in s["execution_pipeline"]["evidence_groups"])
+print("STRUCTURED_DIAGNOSTICS_VERIFIED",json.dumps(s["diagnostic_logging"]))
 print("LOCAL_ORDER_ARCHITECTURE_VERIFIED",json.dumps(local))
 assert all("success" in x and "failure" in x for x in p["evidence_groups"])
 assert "evidence_ready_fraction" in p
