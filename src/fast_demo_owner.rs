@@ -239,7 +239,12 @@ impl FastOwner{
             let flat=self.state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted);
             self.last_refresh_start[i]=Instant::now();self.next_refresh[i]=self.last_refresh_start[i]+group_interval(i);
             self.refresh[i]=Some(tokio::task::spawn_local(async move{
-                let part=tokio::time::timeout(Duration::from_nanos(MAX_AGE_NS),async{
+                // Initialization is asynchronous and may try alternate public
+                // catalog routes. Allow it a separate bounded deadline.
+                // TimedPart::valid still enforces the original 2s freshness
+                // for every coherent risk/market snapshot.
+                let budget=if (i==2||i==3)&&!ready[i-2]{Duration::from_secs(6)}else{Duration::from_nanos(MAX_AGE_NS)};
+                let part=tokio::time::timeout(budget,async{
                     Ok::<Part,Box<dyn std::error::Error>>(match i{
                         0=>{let(v,t)=reader.wallet_snapshot().await?;Part::Wallet(v,t)},
                         1=>{let(v,t)=reader.config_snapshot().await?;Part::Config(v,t)},
