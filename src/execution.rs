@@ -158,10 +158,11 @@ impl Testnet{
                 let mut value=None;
                 for query in CATALOG_QUERIES{
                     if let Ok(Ok(v))=tokio::time::timeout(Duration::from_millis(1200),self.request(Method::GET,"/v2/products",query,"")).await{
-                        // Accept only a catalog containing both required
-                        // unique symbols, or keep looking for complete data.
-                        if matches!(catalog_product(&v,"BTCUSD"),Ok(Some(_)))&&matches!(catalog_product(&v,"ETHUSD"),Ok(Some(_))){
-                            value=Some(v);break
+                        // Partial catalogs can initialize the available
+                        // asset independently; the missing lane falls back
+                        // to its individual route. Never accept duplicates.
+                        if let (Ok(b),Ok(e))=(catalog_product(&v,"BTCUSD"),catalog_product(&v,"ETHUSD")){
+                            if b.is_some()||e.is_some(){value=Some(v);break}
                         }
                     }
                 }
