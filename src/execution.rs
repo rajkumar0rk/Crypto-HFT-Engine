@@ -99,6 +99,13 @@ pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<S
     if !id_valid(id)||fixed(price,6).filter(|p|*p>0).is_none(){return Err("invalid id or limit price".into());}
     Ok(json!({"product_symbol":"BTCUSD","size":1,"side":if side==Side::Long{"buy"}else{"sell"},"order_type":"limit_order","limit_price":price,"time_in_force":if post_only{"gtc"}else{"ioc"},"post_only":post_only,"reduce_only":reduce_only,"client_order_id":id}).to_string())
 }
+const LIVE_CATALOG_QUERY:&str="?contract_types=perpetual_futures&states=live";
+const LEGACY_CATALOG_QUERY:&str="?contract_types=perpetual_futures&page_size=100";
+fn public_product_read(method:&Method,path:&str,query:&str,body:&str)->bool{
+    *method==Method::GET&&body.is_empty()&&
+        ((path=="/v2/products"&&matches!(query,LIVE_CATALOG_QUERY|LEGACY_CATALOG_QUERY))||
+        (matches!(path,"/v2/products/BTCUSD"|"/v2/products/ETHUSD")&&query.is_empty()))
+}
 fn http_error_status(s:&str)->Option<u16>{
     s.strip_prefix("testnet HTTP ").and_then(|s|s.split(|c:char|c.is_ascii_whitespace()||c==';').next()).and_then(|s|s.parse::<u16>().ok()).filter(|n|(100..=599).contains(n))
 }
@@ -145,7 +152,13 @@ impl Testnet{
         {
             let mut cache=self.catalog.lock().await;
             if cache.as_ref().is_none_or(|(at,v)|at.elapsed()>=if v.is_some(){Duration::from_secs(1)}else{Duration::from_secs(2)}){
-                let value=self.request(Method::GET,"/v2/products","?contract_types=perpetual_futures&page_size=100","").await.ok();
+                // The documented live-only catalog without page_size was
+                // independently probed on the VPS and returned both products.
+                // Try the older catalog only when the primary read fails.
+                let value=match self.request(Method::GET,"/v2/products",LIVE_CATALOG_QUERY,"").await{
+                    Ok(v) if v["result"].is_array()=>Some(v),
+                    _=>self.request(Method::GET,"/v2/products",LEGACY_CATALOG_QUERY,"").await.ok(),
+                };
                 // Share failed catalog attempts too. Never use a stale
                 // successful catalog as current market evidence.
                 *cache=Some((std::time::Instant::now(),value));
@@ -267,9 +280,16 @@ impl Testnet{
     async fn request_once(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         if method==Method::GET&&crate::status::unix_ms()<READ_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed){return Err("testnet read rate-limit cooldown".into())}
         let is_order=method==Method::POST&&path=="/v2/orders";let started=std::time::Instant::now();
-        let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
-        let sig=sign_key(&self.signing_key,method.as_str(),&ts,path,query,body);
-        let mut response=self.client.request(method,format!("{TESTNET}{path}{query}")).header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("User-Agent","crypto-hft-testnet").header("Content-Type","application/json").header("Accept","application/json").body(body.to_owned()).send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
+        let public=public_product_read(&method,path,query,body);
+        let mut request=self.client.request(method.clone(),format!("{TESTNET}{path}{query}")).header("User-Agent","crypto-hft-testnet").header("Accept","application/json");
+        // Only the exact documented public product reads are unsigned.
+        // All private wallet/position/leverage/order requests retain signing.
+        if !public{
+            let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
+            let sig=sign_key(&self.signing_key,method.as_str(),&ts,path,query,body);
+            request=request.header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("Content-Type","application/json").body(body.to_owned());
+        }
+        let mut response=request.send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
         let status=response.status();let headers_ms=started.elapsed().as_millis();
         if status.as_u16()==429{let delay=response.headers().get("x-rate-limit-reset").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(10_000).clamp(1000,300_000);READ_COOLDOWN_UNTIL_MS.fetch_max(crate::status::unix_ms().saturating_add(delay),Ordering::Relaxed);eprintln!("DEMO_READ_RATE_LIMIT_COOLDOWN delay_ms={delay}");}
         let mut buf=Vec::new();
@@ -356,6 +376,17 @@ impl Testnet{
             assert!(!fast_read_retry(&Method::GET,Duration::from_millis(250),&e));
         }
         for n in [400,401,403,404,429]{assert!(!fast_read_retry(&Method::GET,Duration::from_millis(10),&format!("testnet HTTP {n}; rejected")));}
+    }
+    #[test]fn only_documented_public_product_routes_are_unsigned(){
+        assert!(public_product_read(&Method::GET,"/v2/products",LIVE_CATALOG_QUERY,""));
+        assert!(public_product_read(&Method::GET,"/v2/products",LEGACY_CATALOG_QUERY,""));
+        assert!(public_product_read(&Method::GET,"/v2/products/BTCUSD","",""));
+        assert!(public_product_read(&Method::GET,"/v2/products/ETHUSD","",""));
+        for path in ["/v2/products/84/orders/leverage","/v2/wallet/balances","/v2/positions","/v2/positions/margined","/v2/orders","/v2/profile"]{
+            assert!(!public_product_read(&Method::GET,path,"",""));
+        }
+        assert!(!public_product_read(&Method::POST,"/v2/products",LIVE_CATALOG_QUERY,""));
+        assert!(!public_product_read(&Method::GET,"/v2/products",LIVE_CATALOG_QUERY,"body"));
     }
     #[test]fn catalog_requires_unique_exact_symbol(){
         let mut v=json!({"success":true,"result":[{"symbol":"BTCUSD","id":84},{"symbol":"ETHUSD","id":1699}]});
