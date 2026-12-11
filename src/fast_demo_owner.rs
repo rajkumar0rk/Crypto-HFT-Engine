@@ -264,6 +264,10 @@ impl FastOwner{
                 self.metrics.post_ack_ms[i]=start.elapsed().as_millis() as u64;
                 if matches!(result,Ok(Submission::Acknowledged{..})){self.metrics.post_latency[i].push(self.metrics.post_ack_ms[i]);}
                 if matches!(result,Ok(Submission::Acknowledged{..})){submitted=true;self.metrics.acknowledged[i]+=1;}
+                if !matches!(result,Ok(Submission::Acknowledged{..})){
+                    let reason=match &result{Ok(Submission::Unknown)=>"submission_unknown_reconcile_required",Err(e)=>crate::demo_diagnostics::reason(&e.to_string()),_=>"none"};
+                    crate::demo_diagnostics::emit("order_submission_unverified",json!({"asset":label(a),"client_order_id":self.state.runtime().demo[i].pending.as_ref().map(|x|x.id.as_str()),"reason":reason,"elapsed_ms":self.metrics.post_ack_ms[i]}));
+                }
                 let proven_unsent=self.state.clear_proven_unsent(a)?;
                 let at=crate::journal::utc_ns()?;
                 self.audit.posted(i,at,trace,timing,matches!(result,Ok(Submission::Acknowledged{..})),matches!(result,Ok(Submission::Unknown)),proven_unsent);
