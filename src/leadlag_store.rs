@@ -72,6 +72,15 @@ impl Drop for DurableRuntime{
 impl DurableRuntime{
     // The caller supplies the expected account identity, never credentials.
     // Use a dedicated private directory; do not point at an old paper ledger.
+    // Existing journal identity only: no authority to place orders until
+    // live account and per-product metadata/leverage are independently verified.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn existing_identity(dir:&Path)->io::Result<(u64,[u64;2])>{
+        let r:Record=read(&dir.join(filename(0)))?;
+        if r.version!=VERSION||r.seq!=0||r.account==0||r.products[0]==0||r.products[1]==0||r.products[0]==r.products[1]{return Err(err("journal identity/version mismatch"))}
+        r.state.check(r.products)?;
+        Ok((r.account,r.products))
+    }
     pub fn open(dir:&Path,account:u64,products:[u64;2])->io::Result<Self>{
         if account==0||products[0]==0||products[1]==0||products[0]==products[1]{return Err(err("invalid state identity"))}
         if !dir.is_dir(){return Err(err("private state directory must exist"))}
