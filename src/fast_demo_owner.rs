@@ -187,7 +187,7 @@ impl FastOwner{
         if !self.state.recovery_ready()||self.state.runtime().demo.iter().any(|l|l.pending.is_some()||l.halted){return None}
         Some(s.orders)
     }
-    pub fn diagnostic(&self)->Option<&str>{self.last_snapshot_error}
+    pub fn diagnostic(&self)->Option<&'static str>{self.last_snapshot_error}
     pub fn report(&self)->Value{
         let m=&self.metrics;
         let groups=(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some(),"last_error":self.group_errors[i],"last_error_ns":self.group_error_ns[i],"consecutive_failures":self.failures[i]})).collect::<Vec<_>>();
