@@ -74,7 +74,7 @@ async fn run(root:&Path)->R<()>{
         // Durable errors stop the owner. Transient REST failures are tracked
         // by the background refresh and cannot enable a stale write.
         let diagnostic=result.as_ref().err().map(|e|reason(e.as_ref())).or_else(||owner.diagnostic());
-        let (state,enabled,halted)=match result{
+        let (state,_cycle_enabled,halted)=match result{
             Ok(Cycle::IdleMonitoring)=>("idle_monitoring",false,false),
             Ok(Cycle::Halted)=>("halted",false,true),
             Ok(Cycle::WaitingForRecovery)=>("waiting_for_recovery",false,false),
@@ -86,6 +86,10 @@ async fn run(root:&Path)->R<()>{
             Ok(Cycle::NoIntent)=>("ready_no_intent",true,false),
             Err(_)=>("cycle_error",false,true),
         };
+        // The global flag reports whether either asset can admit a new
+        // intent. A pending BTC order does not disable ETH, or vice versa.
+        let lane_permits=if halted{[false;2]}else{owner.lane_permits()};
+        let enabled=lane_permits.iter().any(|r|*r);
         let report_due=previous_state!=Some(state)||last_status.elapsed()>=Duration::from_secs(1)||halted;
         if report_due{
         previous_state=Some(state);last_status=std::time::Instant::now();
@@ -102,7 +106,7 @@ async fn run(root:&Path)->R<()>{
             last_health=std::time::Instant::now();last_health_key=Some(health_key);
         }
         let market_state=owner.market_state();
-        let lanes=owner.state().runtime().demo.iter().enumerate().map(|(i,l)|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted,"product_startup_ready":owner.product_ready()[i],"exchange_trading_status":market_state[i].0,"exchange_status_observed_ns":market_state[i].1})).collect::<Vec<_>>();
+        let lanes=owner.state().runtime().demo.iter().enumerate().map(|(i,l)|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted,"product_startup_ready":owner.product_ready()[i],"orders_enabled":lane_permits[i],"exchange_trading_status":market_state[i].0,"exchange_status_observed_ns":market_state[i].1})).collect::<Vec<_>>();
         status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"diagnostic_logging":crypto_hft_engine::demo_diagnostics::report(),"cycle_ms":cycle_ms,"execution_pipeline":owner.report(),"latency_paper_shadow":shadow.borrow().clone(),"signal_transport":"unix_datagram","signal_ipc_age_ms":ipc.latest.borrow().ages_ms(journal::utc_ns()?),"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"rest_order_baseline_verified":rest_orders.is_some(),"hybrid_order_baseline_verified":hybrid_verified,"ws_order_state_matched":ws_order_state_matched,"ws_continuous_healthy_ms":healthy_ms,"ws_one_hour_soak_passed":healthy_ms>=3_600_000,"ws_heartbeat_timeouts":ws.heartbeat_timeouts,"ws_disconnects":ws.disconnects,"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
         let logged_ns=journal::utc_ns()?;
         println!("DEMO_EXECUTION logged_ns={logged_ns} state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={} hybrid_verified={} ws_order_match={} ws_healthy_ms={} ws_disconnects={} btc_market={} eth_market={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask,hybrid_verified,ws_order_state_matched,healthy_ms,ws.disconnects,market_state[0].0,market_state[1].0);
