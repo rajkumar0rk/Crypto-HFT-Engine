@@ -22,7 +22,7 @@ fn ioc(p:&Prepared,d:Option<DemoQuote>,guard_at:u64,observed:u64)->ModelFill{
     ModelFill::Fill(price)
 }
 #[derive(Clone,Copy)]
-struct Observation{at:u64,demo:Option<DemoQuote>,signal_matches:bool}
+struct Observation{at:u64,demo:Option<DemoQuote>}
 const MAX_OBSERVATIONS:usize=128;
 const MAX_SAMPLE_GAP:u64=150_000_000;
 fn conservative_ioc(p:&Prepared,t:PostTiming,samples:&VecDeque<Observation>)->(ModelFill,&'static str){
@@ -34,7 +34,7 @@ fn conservative_ioc(p:&Prepared,t:PostTiming,samples:&VecDeque<Observation>)->(M
     for x in iter{
         if x.at-last>MAX_SAMPLE_GAP{return (ModelFill::Unknown,"inflight_observation_gap")}
         last=x.at;
-        if !x.signal_matches&&!p.intent.reduce_only{return (ModelFill::Unknown,"entry_signal_changed_inflight")}
+        // An admitted IOC remains the same immutable ticket when the strategy signal changes.
         let Some(d)=x.demo else{return (ModelFill::Unknown,"inflight_quote_missing")};
         if d.quote.received_ns!=previous_quote{distinct+=1;previous_quote=d.quote.received_ns;}
         match ioc(p,Some(d),t.post_ns,x.at){
@@ -129,15 +129,12 @@ impl Audit{
         self.event(i,now,"admitted",json!({"attempt":seq,"opportunity_start_ns":episode_start,"reduce_only":p.intent.reduce_only,"lots":p.intent.size}));
     }
     pub fn sample(&mut self,now:u64,latest:&Latest){
-        let sig=latest.signals(now);let demo=latest.demos(now);
+        let demo=latest.demos(now);
         for i in 0..2{
             let Some(a)=self.lanes[i].attempt.as_mut()else{continue};
             if a.model.is_some()||a.observations.back().is_some_and(|o|now.saturating_sub(o.at)<20_000_000){continue}
-            let expected=match (a.p.intent.side,a.p.intent.reduce_only){(Direction::Buy,false)=>Action::OpenLong,(Direction::Sell,false)=>Action::OpenShort,(Direction::Buy,true)=>Action::CloseShort,(Direction::Sell,true)=>Action::CloseLong};
-            let pos=if a.p.intent.before>0{Some(crate::Side::Long)}else if a.p.intent.before<0{Some(crate::Side::Short)}else{None};
-            let signal_matches=sig[i].is_some_and(|s|s.evaluate().for_position(pos)==expected);
             if a.observations.len()==MAX_OBSERVATIONS{a.observations.pop_front();}
-            a.observations.push_back(Observation{at:now,demo:demo[i],signal_matches});
+            a.observations.push_back(Observation{at:now,demo:demo[i]});
         }
     }
     pub fn posted(&mut self,i:usize,now:u64,guard:GuardTrace,timing:PostTiming,ack:bool,unknown:bool,proven_unsent:bool){
@@ -221,7 +218,7 @@ impl Audit{
             v["agreement"]=json!({"comparable_terminal_orders":l.comparable,"matching_full_or_zero_fill":l.agreement,"actual_fill_model_no_fill":l.actual_fill_model_no_fill,"model_fill_actual_no_fill":l.model_fill_actual_no_fill});
             v
         }).collect::<Vec<_>>();
-        json!({"mode":"admission_matched_ioc_paper","started_ns":self.started,"scope":"observed owner opportunities and exact admitted intents only","latency_model":"bounded in-memory observations across measured POST-response interval; no assumed match time","conservative_ioc_window":true,"funding_verified":false,"paper_can_diverge":true,"paired_roundtrips_require_confirmed_corresponding_real_legs":true,"raw_market_recording":false,"session_counters":true,"receipt_storage_healthy":self.sink.as_ref().map(|s|!s.failed.load(Ordering::Relaxed)),"persisted_roundtrips":self.sink.as_ref().map(|s|s.written.load(Ordering::Relaxed)),"assets":lanes,"recent_events":self.recent})
+        json!({"mode":"admission_matched_ioc_paper","started_ns":self.started,"scope":"observed owner opportunities and exact admitted intents only","latency_model":"bounded in-memory observations across measured POST-response interval; no assumed match time","conservative_ioc_window":true,"post_signal_recheck":false,"funding_verified":false,"paper_can_diverge":true,"paired_roundtrips_require_confirmed_corresponding_real_legs":true,"raw_market_recording":false,"session_counters":true,"receipt_storage_healthy":self.sink.as_ref().map(|s|!s.failed.load(Ordering::Relaxed)),"persisted_roundtrips":self.sink.as_ref().map(|s|s.written.load(Ordering::Relaxed)),"assets":lanes,"recent_events":self.recent})
     }
 }
 fn notional_value(a:Asset,px:i64,lots:i32)->i128{i128::from(px)*i128::from(lots)/if a==Asset::Btc{1000}else{100}}
@@ -242,20 +239,20 @@ fn notional(a:Asset,px:i64,lots:i32)->i128{notional_value(a,px,lots)}
     d.quote.received_ns=t+5;d.quote.exchange_ns=t+5;
     let timing=PostTiming{post_ns:t+4,response_ns:t+10};
     let obs=&mut a.lanes[0].attempt.as_mut().unwrap().observations;
-    obs.push_back(Observation{at:t+5,demo:Some(d),signal_matches:true});
+    obs.push_back(Observation{at:t+5,demo:Some(d)});
     d.quote.received_ns=t+6;d.quote.exchange_ns=t+6;
-    obs.push_back(Observation{at:t+6,demo:Some(d),signal_matches:true});
+    obs.push_back(Observation{at:t+6,demo:Some(d)});
     a.posted(0,t+12,GuardTrace{at:t+4,reason:"passed"},timing,true,false,false);
     assert_eq!(a.lanes[0].actual_full,0);assert_eq!(a.lanes[0].modeled_full,1);a.terminal(0,t+13,0,5,false,None);
     assert_eq!(a.lanes[0].actual_no_fill,1);assert_eq!(a.lanes[0].model_fill_actual_no_fill,1);assert!(a.lanes[0].position.is_none());assert_eq!(a.lanes[0].closed,0);
  }
- #[test]fn vanished_signal_or_single_ack_quote_is_unknown(){
+ #[test]fn immutable_ioc_needs_two_observed_quotes_not_a_second_signal(){
     let t=10_000_000_000;let(_,p,mut d)=setup(t);let timing=PostTiming{post_ns:t,response_ns:t+100_000_000};let mut q=VecDeque::new();
     d.quote.received_ns=t+1;d.quote.exchange_ns=t+1;
-    q.push_back(Observation{at:t+1,demo:Some(d),signal_matches:true});
+    q.push_back(Observation{at:t+1,demo:Some(d)});
     assert_eq!(conservative_ioc(&p,timing,&q).0,ModelFill::Unknown);
     d.quote.received_ns=t+50_000_000;d.quote.exchange_ns=t+50_000_000;
-    q.push_back(Observation{at:t+50_000_000,demo:Some(d),signal_matches:false});
-    assert_eq!(conservative_ioc(&p,timing,&q),(ModelFill::Unknown,"entry_signal_changed_inflight"));
+    q.push_back(Observation{at:t+50_000_000,demo:Some(d)});
+    assert!(matches!(conservative_ioc(&p,timing,&q).0,ModelFill::Fill(_)));
  }
 }
