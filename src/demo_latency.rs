@@ -9,13 +9,8 @@ impl Window{
     pub fn percentile(&self,p:usize)->Option<u64>{if self.samples.is_empty(){return None}let mut s=self.samples.iter().copied().collect::<Vec<_>>();s.sort_unstable();Some(s[((s.len()*p+99)/100).saturating_sub(1).min(s.len()-1)])}
     pub fn report(&self)->Value{json!({"samples":self.count,"window_samples":self.samples.len(),"p50_ms":self.percentile(50),"p95_ms":self.percentile(95),"p99_ms":self.percentile(99)})}
 }
-#[derive(Default)]
-struct Route{ok:Window,failed:Window,cancelled:Window}
-#[derive(Default)]
-pub(crate) struct HttpMetrics{routes:std::sync::Mutex<std::collections::BTreeMap<&'static str,Route>>}
-impl HttpMetrics{
-    pub fn begin(&self,method:&reqwest::Method,path:&str)->Request<'_>{
-        let route=match (method.as_str(),path){
+pub(crate) fn route(method:&reqwest::Method,path:&str)->&'static str{
+    match (method.as_str(),path){
             ("POST","/v2/orders")=>"submit_order",
             ("GET","/v2/profile")=>"profile",
             ("GET","/v2/users/trading_preferences")=>"preferences",
@@ -28,7 +23,15 @@ impl HttpMetrics{
             ("GET",p) if p.starts_with("/v2/products/")=>"product",
             ("GET",p) if p.starts_with("/v2/orders/")=>"order_lookup",
             _=>"other",
-        };
+    }
+}
+#[derive(Default)]
+struct Route{ok:Window,failed:Window,cancelled:Window}
+#[derive(Default)]
+pub(crate) struct HttpMetrics{routes:std::sync::Mutex<std::collections::BTreeMap<&'static str,Route>>}
+impl HttpMetrics{
+    pub fn begin(&self,method:&reqwest::Method,path:&str)->Request<'_>{
+        let route=route(method,path);
         Request{metrics:self,route,start:Instant::now(),finished:false}
     }
     pub fn report(&self)->Value{

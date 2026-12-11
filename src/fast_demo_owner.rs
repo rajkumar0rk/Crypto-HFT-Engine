@@ -166,7 +166,8 @@ pub struct FastOwner{
     audit:Audit,completion:Arc<Notify>,ioc_retry:[IocRetry;2],
     rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
     retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
-    last_snapshot_error:Option<String>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],
+    group_errors:[Option<&'static str>;5],group_error_ns:[u64;5],reconcile_errors:[Option<&'static str>;2],reconcile_attempts:[u32;2],
+    last_snapshot_error:Option<&'static str>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],
 }
 impl FastOwner{
     pub async fn connect(dir:&Path)->R<Self>{
@@ -175,7 +176,7 @@ impl FastOwner{
         let ioc_retry=old.state.last_direct_intents().map(IocRetry::restored);
         Ok(Self{state:old.state,reader:Rc::new(old.backend.reader),writer:Rc::new(old.backend.writer),
             cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
-            failures:[0;5],generation:0,last_epoch:None,last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
+            failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
     pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
@@ -186,10 +187,10 @@ impl FastOwner{
         if !self.state.recovery_ready()||self.state.runtime().demo.iter().any(|l|l.pending.is_some()||l.halted){return None}
         Some(s.orders)
     }
-    pub fn diagnostic(&self)->Option<&str>{self.last_snapshot_error.as_deref()}
+    pub fn diagnostic(&self)->Option<&'static str>{self.last_snapshot_error}
     pub fn report(&self)->Value{
         let m=&self.metrics;
-        let groups=(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some()})).collect::<Vec<_>>();
+        let groups=(0..5).map(|i|json!({"group":GROUPS[i],"success":m.group_success[i],"failure":m.group_failure[i],"invalidated":m.group_invalidated[i],"latency":m.group_latency[i].report(),"in_flight":self.refresh[i].is_some(),"last_error":self.group_errors[i],"last_error_ns":self.group_error_ns[i],"consecutive_failures":self.failures[i]})).collect::<Vec<_>>();
         let mut report=json!({"architecture":"independent_network_lanes_single_durable_coordinator",
             "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":groups,"snapshot_ready_transitions":m.snapshot_ready_transitions,"evidence_ready_fraction":if self.observed_ns>0{Some(self.ready_ns as f64/self.observed_ns as f64)}else{None},"snapshot_counter_semantics":"successful evidence compositions versus failed individual groups; use per-group rates for failure comparisons","latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
             "snapshot_refresh_min_ms":FAST_REFRESH.as_millis(),"configuration_refresh_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
@@ -200,7 +201,7 @@ impl FastOwner{
                 "demo_quote_payloads":m.demo_payloads[i],"signal_fallback_payloads":m.signal_fallback_payloads[i],"payload_unavailable":m.payload_unavailable[i],"same_asset_pending_episodes":m.same_asset_pending[i],
                 "ioc_retry_eligible":m.ioc_retry_eligible[i],"ioc_retry_submitted":m.ioc_retry_submitted[i],"ioc_retry_filled":m.ioc_retry_filled[i],"ioc_retry_zero_fill":m.ioc_retry_zero[i],"ws_terminal_hints":m.ws_terminal_hints[i],
                 "blocked_by_account_recovery":m.blocked_recovery[i],"blocked_by_market_evidence":m.blocked_market[i],"prepared":m.prepared[i],"acknowledged":m.acknowledged[i],"not_sent":m.not_sent[i],"reconciled":m.reconciled[i],
-                "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
+                "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
         report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.state.runtime().demo.each_ref().map(|l|!l.halted&&l.pending.is_none()),"per_asset_product_permit":false,"durable_intent":true});
@@ -263,6 +264,10 @@ impl FastOwner{
                 self.metrics.post_ack_ms[i]=start.elapsed().as_millis() as u64;
                 if matches!(result,Ok(Submission::Acknowledged{..})){self.metrics.post_latency[i].push(self.metrics.post_ack_ms[i]);}
                 if matches!(result,Ok(Submission::Acknowledged{..})){submitted=true;self.metrics.acknowledged[i]+=1;}
+                if !matches!(result,Ok(Submission::Acknowledged{..})){
+                    let reason=match &result{Ok(Submission::Unknown)=>"submission_unknown_reconcile_required",Err(e)=>crate::demo_diagnostics::reason(&e.to_string()),_=>"none"};
+                    crate::demo_diagnostics::emit("order_submission_unverified",json!({"asset":label(a),"client_order_id":self.state.runtime().demo[i].pending.as_ref().map(|x|x.id.as_str()),"reason":reason,"elapsed_ms":self.metrics.post_ack_ms[i]}));
+                }
                 let proven_unsent=self.state.clear_proven_unsent(a)?;
                 let at=crate::journal::utc_ns()?;
                 self.audit.posted(i,at,trace,timing,matches!(result,Ok(Submission::Acknowledged{..})),matches!(result,Ok(Submission::Unknown)),proven_unsent);
@@ -286,11 +291,11 @@ impl FastOwner{
                             }
                         }
                         match outcome{
-                        Outcome::Reconciled=>{self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
-                        Outcome::Wait=>{self.audit.block(i,now,"terminal_receipt_or_position_not_verified");},
+                        Outcome::Reconciled=>{if self.reconcile_errors[i].take().is_some(){crate::demo_diagnostics::emit("reconciliation_recovered",json!({"asset":label(a),"client_order_id":e.order.id,"exchange_order_id":e.exchange_order_id,"attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i]}));}self.reconcile_attempts[i]=0;self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
+                        Outcome::Wait=>{self.reconcile_errors[i]=Some("terminal_receipt_or_position_not_verified");crate::demo_diagnostics::emit("reconciliation_wait",json!({"asset":label(a),"client_order_id":e.order.id,"exchange_order_id":e.exchange_order_id,"reason":"terminal_receipt_or_position_not_verified","attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i]}));self.audit.block(i,now,"terminal_receipt_or_position_not_verified");},
                         _=>{self.invalidate();return Ok(Cycle::Halted)}
                     }},
-                    Err(_)=>{self.metrics.reconcile_error[i]+=1;self.audit.block(i,crate::journal::utc_ns()?,"reconciliation_request_or_evidence_failed");},
+                    Err(e)=>{let reason=crate::demo_diagnostics::reason(&e.to_string());self.reconcile_errors[i]=Some(reason);self.metrics.reconcile_error[i]+=1;crate::demo_diagnostics::emit("reconciliation_failed",json!({"asset":label(a),"client_order_id":self.state.runtime().demo[i].pending.as_ref().map(|x|x.id.as_str()),"reason":reason,"attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i],"retry_delay_ms":RETRY.as_millis()}));self.audit.block(i,crate::journal::utc_ns()?,"reconciliation_request_or_evidence_failed");},
                 }
                 self.retry[i]=Instant::now()+RETRY;
                 println!("DEMO_STAGE asset={} stage=reconcile elapsed_ms={} pending={}",label(a),self.metrics.reconcile_ms[i],self.state.runtime().demo[i].pending.is_some());
@@ -303,6 +308,7 @@ impl FastOwner{
                 let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();let completion=self.completion.clone();
                 let hint=private.borrow().terminal_hint(i,crate::status::unix_ms()).filter(|h|h.evidence(&intent,ack,start,crate::journal::utc_ns().unwrap_or(0)).is_some());
                 if hint.is_some(){self.metrics.ws_terminal_hints[i]+=1;}
+                self.reconcile_attempts[i]=self.reconcile_attempts[i].saturating_add(1);
                 self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{let result=reader.pending_evidence_hint(a,&intent,start,ack,hint).await;completion.notify_one();result})));
             }
         }
@@ -313,7 +319,9 @@ impl FastOwner{
             match h.await?{
                 Ok(p)=>{
                     if p.valid(crate::journal::utc_ns()?,epoch(*private.borrow()),self.generation){
-                        self.metrics.group_success[i]+=1;self.failures[i]=0;
+                        self.metrics.group_success[i]+=1;
+                        if let Some(reason)=self.group_errors[i].take(){crate::demo_diagnostics::emit("background_recovered",json!({"group":GROUPS[i],"asset":if i==2{"BTC"}else if i==3{"ETH"}else{"shared"},"previous_reason":reason,"failures":self.failures[i],"elapsed_ms":self.last_refresh_start[i].elapsed().as_millis()}));}
+                        self.failures[i]=0;
                         self.metrics.group_latency[i].push(p.finished.saturating_sub(p.part.at())/1_000_000);
                         self.parts[i]=Some(p);updated=true;
                     }else{self.metrics.group_invalidated[i]+=1;}
@@ -325,10 +333,13 @@ impl FastOwner{
                     // can authorize an order. Retain no failed-group evidence.
                     self.parts[i]=None;self.cache=None;
                     self.metrics.group_failure[i]+=1;self.metrics.snapshot_failure+=1;
-                    self.last_snapshot_error=Some(format!("{}:{}",GROUPS[i],e));
+                    let reason=crate::demo_diagnostics::reason(&e.to_string());
+                    self.group_errors[i]=Some(reason);self.group_error_ns[i]=crate::journal::utc_ns()?;
                     self.failures[i]=self.failures[i].saturating_add(1);
                     let urgent=self.state.runtime().demo.iter().any(|l|l.owned!=0||l.pending.is_some());
-                    self.next_refresh[i]=Instant::now()+retry_delay(self.failures[i],urgent);
+                    let delay=retry_delay(self.failures[i],urgent);
+                    self.next_refresh[i]=Instant::now()+delay;
+                    crate::demo_diagnostics::emit("background_failed",json!({"group":GROUPS[i],"asset":if i==2{"BTC"}else if i==3{"ETH"}else{"shared"},"reason":reason,"elapsed_ms":self.last_refresh_start[i].elapsed().as_millis(),"consecutive_failures":self.failures[i],"retry_delay_ms":delay.as_millis()}));
                 }
             }
         }
@@ -339,8 +350,8 @@ impl FastOwner{
         if let Some(s)=self.cache{
             if updated{self.metrics.snapshot_success+=1;self.metrics.last_snapshot_ms=now.saturating_sub(s.lanes[0].3)/1_000_000;self.metrics.snapshot_latency.push(self.metrics.last_snapshot_ms);}
             if !was_ready{self.metrics.snapshot_ready_transitions+=1;}
-            self.last_snapshot_error=None;
         }
+        self.last_snapshot_error=(0..5).filter(|&i|self.group_errors[i].is_some()).max_by_key(|&i|self.group_error_ns[i]).and_then(|i|self.group_errors[i]);
         self.local=ASSETS.map(|a|local_snapshot(self.parts,a,now,ep,self.generation));
         // Background maintenance refreshes the local position validity
         // from the cached coherent risk bracket, independent of incoming signal action.

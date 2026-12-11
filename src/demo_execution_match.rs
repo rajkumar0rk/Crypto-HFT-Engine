@@ -157,6 +157,7 @@ impl Audit{
         };
         let latency=now.saturating_sub(guard.at)/1_000_000;
         let admission_ms=now.saturating_sub(a.admitted)/1_000_000;let seq=a.seq;
+        if !matches!(model,ModelFill::Fill(_)){crate::demo_diagnostics::emit("paper_matched_fill_unverified",json!({"asset":asset(i),"client_order_id":a.p.intent.id,"attempt":seq,"reason":reason,"modeled_result":modeled,"post_ns":timing.post_ns,"response_ns":timing.response_ns,"elapsed_ms":admission_ms}));}
         self.event(i,now,"submission_observed",json!({"attempt":seq,"acknowledged_not_fill":ack,"transport_unknown":unknown,"guard":guard.reason,"modeled_result":modeled,"model_evidence":reason,"post_observation_ms":if guard.at>0{Some(latency)}else{None},"http_response_ms":if timing.post_ns>0&&timing.response_ns>=timing.post_ns{Some((timing.response_ns-timing.post_ns)/1_000_000)}else{None},"response_to_owner_ms":if timing.response_ns>0{Some(now.saturating_sub(timing.response_ns)/1_000_000)}else{None},"admission_to_observation_ms":admission_ms}));
     }
     pub fn unsent(&mut self,i:usize,now:u64){
@@ -207,6 +208,7 @@ impl Audit{
             }
         }
         if let Some((seq,row))=receipt{self.receipt(i,seq,row.clone());self.event(i,now,"paired_paper_roundtrip",row);}
+        if let Some(a)=attempt.as_ref(){if filled>0&&!matches!(a.model,Some(ModelFill::Fill(_))){crate::demo_diagnostics::emit("paper_exchange_fill_difference",json!({"asset":asset(i),"client_order_id":a.p.intent.id,"attempt":a.seq,"exchange_filled_lots":filled,"paper_fill_verified":false,"reduce_only":reduce_only}));}}
         self.event(i,now,"terminal_exchange_evidence",json!({"attempt":attempt.as_ref().map(|a|a.seq),"opportunity_start_ns":attempt.as_ref().and_then(|a|a.episode_start),"filled_lots":filled,"requested_lots":size,"reduce_only":reduce_only,"matched_admission":attempt.is_some(),"order_diagnostics":diagnostics,"exchange_reported_order_lifetime_us":diagnostics.and_then(|d|d.updated_us?.checked_sub(d.created_us?)),"local_post_ns":attempt.as_ref().and_then(|a|(a.timing.post_ns>0).then_some(a.timing.post_ns)),"local_response_ns":attempt.as_ref().and_then(|a|(a.timing.response_ns>0).then_some(a.timing.response_ns))}));
     }
     pub fn report(&self)->Value{

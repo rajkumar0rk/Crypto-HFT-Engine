@@ -99,6 +99,15 @@ pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<S
     if !id_valid(id)||fixed(price,6).filter(|p|*p>0).is_none(){return Err("invalid id or limit price".into());}
     Ok(json!({"product_symbol":"BTCUSD","size":1,"side":if side==Side::Long{"buy"}else{"sell"},"order_type":"limit_order","limit_price":price,"time_in_force":if post_only{"gtc"}else{"ioc"},"post_only":post_only,"reduce_only":reduce_only,"client_order_id":id}).to_string())
 }
+fn log_http(method:&Method,path:&str,started:std::time::Instant,attempt:u8,result:&R<Value>,recovery:bool){
+    if result.is_ok()&&!recovery{return}
+    let error=result.as_ref().err().map(|e|e.to_string());
+    // Parse only the numeric status from our own fixed error format; no
+    // endpoint parameters, exchange response text or secrets are emitted.
+    let status=error.as_deref().and_then(|s|s.strip_prefix("testnet HTTP ")).and_then(|s|s.split_whitespace().next()).and_then(|s|s.parse::<u16>().ok()).filter(|n|(100..=599).contains(n));
+    let reason=error.as_deref().map(|s|if status.is_some(){"http_status_error"}else{crate::demo_diagnostics::reason(s)});
+    crate::demo_diagnostics::emit(if result.is_ok(){"http_recovered"}else{"http_failed"},json!({"endpoint":crate::demo_latency::route(method,path),"method":if *method==Method::GET{"GET"}else if *method==Method::POST{"POST"}else{"other"},"reason":reason,"http_status":status,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),"retry":recovery}));
+}
 pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics}
 impl Testnet{
     pub fn from_env()->R<Self>{
@@ -207,14 +216,17 @@ impl Testnet{
         let sample=self.latency.begin(&method,path);
         let result=self.request_once(method.clone(),path,query,body).await;
         sample.finish(result.is_ok());
+        log_http(&method,path,started,1,&result,false);
         // Only retry a rapidly failed read, never a POST, HTTP rejection,
         // rate-limit response or slow request. The caller's original
         // snapshot deadline still bounds both attempts.
         if method==Method::GET&&started.elapsed()<Duration::from_millis(150)&&result.as_ref().err().is_some_and(|e|matches!(e.to_string().as_str(),"testnet transport failure; order outcome may be unknown"|"testnet response interrupted")){
             tokio::time::sleep(Duration::from_millis(25)).await;
             let sample=self.latency.begin(&method,path);
-            let result=self.request_once(method,path,query,body).await;
+            let retry_started=std::time::Instant::now();
+            let result=self.request_once(method.clone(),path,query,body).await;
             sample.finish(result.is_ok());
+            log_http(&method,path,retry_started,2,&result,true);
             return result
         }
         result
