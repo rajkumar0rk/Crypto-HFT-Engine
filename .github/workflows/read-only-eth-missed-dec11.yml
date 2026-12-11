@@ -54,6 +54,21 @@ jobs:
                   row=json.loads(path.read_text()); e=row.get('event',{}); records.append({k:e.get(k) for k in ('kind','asset','id','admitted_ns','outcome') if k in e})
               except (OSError,ValueError): pass
           emit('JOURNAL_RECENT',records[-50:])
+          import urllib.request,urllib.error
+          ids=json.loads(sorted(d.glob('*.state.json'))[-1].read_text())['products']
+          base='https://cdn-ind.testnet.deltaex.org'
+          for route in ['/v2/products/BTCUSD','/v2/products/ETHUSD',*[f'/v2/products/{i}' for i in ids],'/v2/products?contract_types=perpetual_futures&page_size=100']:
+              try:
+                  req=urllib.request.Request(base+route,headers={'Accept':'application/json','User-Agent':'crypto-hft-testnet'})
+                  with urllib.request.urlopen(req,timeout=4) as resp:
+                      raw=resp.read(1024*1024); info={'route':route,'status':resp.status,'content_type':resp.headers.get_content_type(),'bytes':len(raw)}
+                      try:
+                          v=json.loads(raw);rows=v.get('result',[]);rows=rows if isinstance(rows,list) else [rows]
+                          info['products']=[{k:x.get(k) for k in ('id','symbol','state','trading_status','contract_value','tick_size','maintenance_margin','taker_commission_rate')} for x in rows if isinstance(x,dict) and x.get('symbol') in ('BTCUSD','ETHUSD')]
+                      except ValueError: info['json']=False
+                      emit('PRODUCT_PROBE',info)
+              except urllib.error.HTTPError as e: emit('PRODUCT_PROBE',{'route':route,'status':e.code,'content_type':e.headers.get_content_type()})
+              except Exception as e: emit('PRODUCT_PROBE',{'route':route,'error_type':type(e).__name__})
           print('STATUS_AGE_SECONDS',round((time.time_ns()-s['updated_ns'])/1e9,2))
           PY
           systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID
@@ -67,3 +82,5 @@ jobs:
 # Read-only follow-up audit at 17:06 IST, December 11.
 
 # Read-only follow-up audit after bounded retry deployment at 19:13 IST.
+
+# Probe public Demo product routes without credentials or writes.
