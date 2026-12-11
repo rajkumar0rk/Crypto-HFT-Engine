@@ -108,7 +108,15 @@ fn log_http(method:&Method,path:&str,started:std::time::Instant,attempt:u8,resul
     let reason=error.as_deref().map(|s|if status.is_some(){"http_status_error"}else{crate::demo_diagnostics::reason(s)});
     crate::demo_diagnostics::emit(if result.is_ok(){"http_recovered"}else{"http_failed"},json!({"endpoint":crate::demo_latency::route(method,path),"method":if *method==Method::GET{"GET"}else if *method==Method::POST{"POST"}else{"other"},"reason":reason,"http_status":status,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),"retry":recovery}));
 }
-pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics}
+pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics,catalog:tokio::sync::Mutex<Option<(std::time::Instant,Value)>>}
+fn catalog_product(v:&Value,symbol:&str)->R<Option<Value>>{
+    if v["success"]!=true{return Err("unsuccessful product catalog".into())}
+    let rows=v["result"].as_array().ok_or("invalid product catalog")?;
+    let mut matches=rows.iter().filter(|r|r["symbol"]==symbol);
+    let found=matches.next().cloned();
+    if matches.next().is_some(){return Err("duplicate product in catalog".into())}
+    Ok(found)
+}
 impl Testnet{
     pub fn from_env()->R<Self>{
         let key=std::env::var("HFT_TESTNET_API_KEY")?;
@@ -120,7 +128,23 @@ impl Testnet{
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
         let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(16).pool_idle_timeout(Duration::from_secs(120)).tcp_keepalive(Duration::from_secs(30)).tcp_nodelay(true).build()?;
         let signing_key=ring::hmac::Key::new(ring::hmac::HMAC_SHA256,secret.as_bytes());
-        Ok(Self{client,key,signing_key,latency:Default::default()})
+        Ok(Self{client,key,signing_key,latency:Default::default(),catalog:tokio::sync::Mutex::new(None)})
+    }
+    /// The verified product-list route is shared by both assets for one
+    /// second. If a symbol is missing or the list request fails, try its
+    /// individual endpoint. Never substitute guessed contract metadata.
+    pub(crate) async fn product_details(&self,symbol:&str)->R<Value>{
+        if !matches!(symbol,"BTCUSD"|"ETHUSD"){return Err("unsupported product symbol".into())}
+        {
+            let mut cache=self.catalog.lock().await;
+            if cache.as_ref().is_none_or(|(at,_)|at.elapsed()>=Duration::from_secs(1)){
+                *cache=match self.request(Method::GET,"/v2/products","?contract_types=perpetual_futures&page_size=100","").await{
+                    Ok(v)=>Some((std::time::Instant::now(),v)),Err(_)=>None,
+                };
+            }
+            if let Some((_,v))=cache.as_ref(){if let Some(p)=catalog_product(v,symbol)?{return Ok(json!({"success":true,"result":p}))}}
+        }
+        self.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await
     }
     /// Read-only account identity and margin mode from the matched profile.
     pub(crate) async fn isolated_profile(&self,expected:u64)->R<bool>{
@@ -149,7 +173,7 @@ impl Testnet{
         let available=usd[0].get("available_balance").and_then(number).filter(|x|x.is_finite()&&*x>=0.0).ok_or("USD balance unavailable")?;
         let mut products=Vec::new();let mut all_ten=true;let mut ids=Vec::new();
         for (symbol,contract) in [("BTCUSD",1000),("ETHUSD",10000)]{
-            let p=t.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await?;
+            let p=t.product_details(symbol).await?;
             let pid=verify_product(p.get("result").ok_or("missing product result")?,symbol,contract)?;
             ids.push(pid);
             let l=t.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await?;
@@ -186,7 +210,7 @@ impl Testnet{
         // Validate both products before making either change.
         let mut verified=Vec::new();
         for (symbol,contract) in [("BTCUSD",1000),("ETHUSD",10000)]{
-            let p=t.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await?;
+            let p=t.product_details(symbol).await?;
             let pid=verify_product(p.get("result").ok_or("missing product result")?,symbol,contract)?;
             let path=format!("/v2/products/{pid}/orders/leverage");
             let l=t.request(Method::GET,&path,"","").await?;
@@ -245,9 +269,12 @@ impl Testnet{
             if buf.len()+chunk.len()>1024*1024{return Err("testnet response exceeds limit".into());}
             buf.extend_from_slice(&chunk);
         }
+        // Retain HTTP status even when an upstream proxy returns HTML.
+        // Never serialize the response body to diagnostics.
+        if !status.is_success(){return Err(format!("testnet HTTP {status}; reconcile by client id before any retry").into());}
         let v:Value=serde_json::from_slice(&buf).map_err(|_|"invalid testnet JSON")?;
         if is_order{println!("DEMO_POST_HTTP status={} headers_ms={} body_parse_ms={} total_ms={}",status.as_u16(),headers_ms,started.elapsed().as_millis().saturating_sub(headers_ms),started.elapsed().as_millis());}
-        if !status.is_success()||v.get("success").and_then(Value::as_bool)!=Some(true){return Err(format!("testnet HTTP {status}; reconcile by client id before any retry").into());}
+        if v.get("success").and_then(Value::as_bool)!=Some(true){return Err(format!("testnet HTTP {status}; reconcile by client id before any retry").into());}
         Ok(v)
     }
     pub async fn open_orders(&self)->R<Value>{self.request(Method::GET,"/v2/orders","?state=open","").await}
@@ -310,6 +337,13 @@ impl Testnet{
         assert_eq!(read_leverage(&json!({"result":{"product_id":12,"leverage":"10"}}),12).unwrap(),10.0);
         assert!(read_leverage(&json!({"result":{"product_id":13,"leverage":10}}),12).is_err());
         assert!(read_leverage(&json!({"result":{"product_id":12,"leverage":0}}),12).is_err());
+    }
+    #[test]fn catalog_requires_unique_exact_symbol(){
+        let mut v=json!({"success":true,"result":[{"symbol":"BTCUSD","id":84},{"symbol":"ETHUSD","id":1699}]});
+        assert_eq!(catalog_product(&v,"BTCUSD").unwrap().unwrap()["id"],84);
+        assert!(catalog_product(&v,"X").unwrap().is_none());
+        v["result"].as_array_mut().unwrap().push(json!({"symbol":"BTCUSD","id":99}));
+        assert!(catalog_product(&v,"BTCUSD").is_err());
     }
     #[test]fn hmac_vector(){assert_eq!(sign(b"key","The quick brown fox jumps over the lazy dog","","","",""),"f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");}
     #[test]fn order_is_btc_one_lot_and_bounded(){let v:Value=serde_json::from_str(&intent("test-1",Side::Long,"50000",false,true).unwrap()).unwrap();assert_eq!(v["product_symbol"],"BTCUSD");assert_eq!(v["size"],1);assert_eq!(v["post_only"],true);assert!(intent("../bad",Side::Long,"1",false,true).is_err());assert!(intent("ok",Side::Long,"0",false,true).is_err());}
