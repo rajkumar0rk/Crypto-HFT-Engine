@@ -56,6 +56,7 @@ pub struct DurableRuntime{
     runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
     _owner:File,dir_handle:File,recovery:[bool;2],pending_risk:[bool;2],poisoned:bool,known_ids:HashSet<String>,
     #[cfg(feature="testnet-execution")] accounting:crate::demo_accounting::Ledger,
+    #[cfg(feature="testnet-execution")] last_direct_intents:[Option<Intent>;2],
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
@@ -95,6 +96,7 @@ impl DurableRuntime{
         }
         seqs.sort_unstable();let mut last=None;let mut known_ids=HashSet::new();
         #[cfg(feature="testnet-execution")] let mut accounting=crate::demo_accounting::Ledger::default();
+        #[cfg(feature="testnet-execution")] let mut last_direct_intents:[Option<Intent>;2]=[None,None];
         for (index,s) in seqs.iter().enumerate(){
             if *s!=index as u64{return Err(err("journal sequence gap"))}
             let r:Record=read(&dir.join(filename(*s)))?;
@@ -104,18 +106,25 @@ impl DurableRuntime{
                 if !intents.contains(&i.id)||read::<Intent>(&dir.join(format!("{}.intent.json",i.id)))?!=*i{return Err(err("pending journal missing or inconsistent"))}
                 known_ids.insert(i.id.clone());
             }}
-            #[cfg(feature="testnet-execution")] accounting.replay(&r.event)?;
+            #[cfg(feature="testnet-execution")] {
+                accounting.replay(&r.event)?;
+                if r.event["kind"]=="intent_prepared"{
+                    let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid admission asset"))? as usize;
+                    last_direct_intents[i]=r.state.demo[i].pending.clone();
+                }
+            }
             last=Some(r);
         }
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
     pub fn runtime(&self)->&Runtime{&self.runtime}
     #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{self.accounting.report()}
+    #[cfg(feature="testnet-execution")] pub(crate) fn last_direct_intents(&self)->[Option<Intent>;2]{self.last_direct_intents.clone()}
     pub fn account_identity(&self)->u64{self.account}
     pub fn product_ids(&self)->[u64;2]{self.products}
     pub fn pending_start_us(&self,a:Asset)->io::Result<Option<u64>>{
@@ -257,6 +266,7 @@ impl DurableRuntime{
             self.poisoned=true;self.invalidate_recovery();return Err(e)
         }
         self.known_ids.insert(intent.id.clone());
+        self.last_direct_intents[i]=Some(intent.clone());
         self.record(json!({"kind":"intent_prepared","asset":i,"id":intent.id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now,"admission":"local_state_only"}))?;
         Ok(Some(p))
     }

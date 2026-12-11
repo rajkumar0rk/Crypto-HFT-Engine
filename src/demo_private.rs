@@ -1,5 +1,6 @@
-//! Demo private account notification stream. Notifications only wake the owner;
-//! REST remains authoritative for identity, position, protection and receipts.
+//! Demo private account notification stream. Strict sequenced terminal events
+//! can replace the order lookup only; REST still verifies fills, position,
+//! protection, account and wallet. Incomplete messages are wake hints only.
 use crate::execution::{sign,TESTNET};
 use futures_util::{SinkExt,StreamExt};
 use serde_json::{json,Value};
@@ -7,11 +8,43 @@ use std::time::{Duration,Instant};
 use tokio::sync::watch;
 use tokio_tungstenite::{connect_async_with_config,tungstenite::{Message,protocol::WebSocketConfig}};
 pub const ENDPOINT:&str="wss://socket-ind.testnet.deltaex.org";
+use crate::{leadlag_execution::{Intent,OrderEvidence,Direction,Terminal},demo_reconcile::OrderDiagnostics};
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct TerminalHint{
+    client:[u8;32],len:u8,oid:u64,product:u64,side:Direction,size:i32,filled:i32,reduce_only:bool,
+    terminal:Terminal,no_match:bool,at_ns:u64,
+}
+impl TerminalHint{
+    fn parse(v:&Value,account:u64,product:u64)->Option<Self>{
+        if num(&v["user_id"])!=Some(account)||num(&v["product_id"])!=Some(product){return None}
+        let e=crate::demo_order::terminal_evidence(v)?;
+        if e.product_id!=product{return None}
+        let oid=num(&v["id"]).filter(|x|*x>0)?;
+        // Only complete terminal messages can replace a REST lookup.
+        // For cancellations require the explicit reason, otherwise REST
+        // supplies the actual cancellation diagnostics.
+        let no_match=v["cancellation_reason"]=="no_match_at_price";
+        if e.terminal==Terminal::Cancelled&&!(e.filled==0&&no_match){return None}
+        if v["time_in_force"]!="ioc"{return None}
+        let mut client=[0;32];let bytes=e.id.as_bytes();client[..bytes.len()].copy_from_slice(bytes);
+        Some(Self{client,len:bytes.len() as u8,oid,product,side:e.side,size:e.size,filled:e.filled,
+            reduce_only:e.reduce_only,terminal:e.terminal,no_match,at_ns:crate::journal::utc_ns().ok()?})
+    }
+    pub(crate) fn evidence(self,i:&Intent,ack:Option<u64>,start_us:u64,now:u64)->Option<(OrderEvidence,u64,OrderDiagnostics)>{
+        if ack!=Some(self.oid)||i.id.as_bytes()!=&self.client[..self.len as usize]||i.product_id!=self.product||
+            i.side!=self.side||i.size!=self.size||i.reduce_only!=self.reduce_only||
+            self.at_ns<start_us.saturating_mul(1000)||self.at_ns>now||now-self.at_ns>crate::leadlag::MAX_AGE_NS{return None}
+        Some((OrderEvidence{id:i.id.clone(),product_id:self.product,side:self.side,size:self.size,filled:self.filled,
+            reduce_only:self.reduce_only,terminal:self.terminal},self.oid,OrderDiagnostics{
+            cancellation_reason:self.no_match.then(||"no_match_at_price".to_owned()),time_in_force:Some("ioc".to_owned()),..Default::default()}))
+    }
+}
 #[derive(Clone,Copy,Default,Debug)]
 pub struct Status{
     pub authenticated:bool,pub order_snapshots:[bool;2],pub order_snapshot_seen:[bool;2],pub position_snapshot:bool,
     pub notifications:u64,pub gaps:u64,pub reconnects:u64,pub diagnostic:&'static str,pub unattributed_orders:u64,pub last_order_shape:&'static str,pub incomplete_order_snapshots:u64,pub subscription_mask:u8,pub heartbeats:u64,pub order_shape_mask:u16,
     pub active_order_ids:[Option<u64>;2],pub active_order_known:[bool;2],
+    pub(crate) terminal_hints:[Option<TerminalHint>;2],
     pub connected_at_ms:u64,pub heartbeat_at_ms:u64,pub transport_since_ms:u64,pub disconnects:u64,pub heartbeat_timeouts:u64,pub longest_healthy_ms:u64,
 }
 impl Status{
@@ -22,6 +55,10 @@ impl Status{
     pub fn healthy_ms(&self,now_ms:u64)->u64{if self.fresh_transport(now_ms)&&self.transport_since_ms>0{now_ms.saturating_sub(self.transport_since_ms)}else{0}}
     pub fn same_account_epoch(&self,other:&Self,now_ms:u64)->bool{
         self.fresh_transport(now_ms)&&other.fresh_transport(now_ms)&&self.reconnects==other.reconnects&&self.gaps==other.gaps&&self.notifications==other.notifications
+    }
+    pub(crate) fn terminal_hint(&self,i:usize,now_ms:u64)->Option<TerminalHint>{
+        if !self.fresh_transport(now_ms)||!self.order_snapshots[i]{return None}
+        self.terminal_hints[i]
     }
     pub fn order_match(&self,rest:[Option<u64>;2])->bool{
         self.ready()&&self.active_order_known==[true;2]&&self.active_order_ids==rest
@@ -99,7 +136,7 @@ impl Tracker{
     }
     fn clear_orders(&mut self){
         self.orders=[None;2];self.status.order_snapshots=[false;2];self.status.order_snapshot_seen=[false;2];
-        self.status.active_order_ids=[None;2];self.status.active_order_known=[false;2];
+        self.status.active_order_ids=[None;2];self.status.active_order_known=[false;2];self.status.terminal_hints=[None;2];
     }
     fn track_snapshot(&mut self,i:usize,rows:&[Value]){
         self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;
@@ -186,6 +223,7 @@ impl Tracker{
                 }
             };
             if snapshot{
+                self.status.terminal_hints[i]=None;
                 if v["success"]!=true{self.status.diagnostic="orders_snapshot_success_missing";return false}
                 let Some(rows)=v["result"].as_array()else{self.status.diagnostic="orders_snapshot_result_not_array";return false};
                 if !rows.iter().all(|r|num(&r["user_id"])==Some(account)){self.status.diagnostic="orders_snapshot_identity_invalid";return false}
@@ -220,6 +258,9 @@ impl Tracker{
                     self.status.order_snapshots[i]=false;
                 }
                 self.orders[i]=Some(seq);self.track_update(i,v,account);
+                if self.status.order_snapshots[i]{
+                    if let Some(h)=TerminalHint::parse(v,account,self.products[i]){self.status.terminal_hints[i]=Some(h);}
+                }else{self.status.terminal_hints[i]=None;}
             }
         }else if kind=="v2/user_trades"{
             if num(&v["u"])!=Some(account){return false}
@@ -265,7 +306,7 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         let mut total=Status::default();let mut backoff=5;
         loop{
             if tx.is_closed(){return}
-            total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.unattributed_orders=0;total.incomplete_order_snapshots=0;total.subscription_mask=0;total.heartbeats=0;total.order_shape_mask=0;total.last_order_shape="none";total.active_order_known=[false;2];total.active_order_ids=[None;2];total.connected_at_ms=0;total.heartbeat_at_ms=0;total.transport_since_ms=0;
+            total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.unattributed_orders=0;total.incomplete_order_snapshots=0;total.subscription_mask=0;total.heartbeats=0;total.order_shape_mask=0;total.last_order_shape="none";total.active_order_known=[false;2];total.active_order_ids=[None;2];total.terminal_hints=[None;2];total.connected_at_ms=0;total.heartbeat_at_ms=0;total.transport_since_ms=0;
             total.reconnects=total.reconnects.saturating_add(1);
             if total.diagnostic.is_empty(){total.diagnostic="connecting";}
             let _=tx.send(total);
@@ -326,7 +367,7 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
                     }
                 }
             }
-            total.disconnects=total.disconnects.saturating_add(1);total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.active_order_known=[false;2];total.active_order_ids=[None;2];total.transport_since_ms=0;total.subscription_mask=0;let _=tx.send(total);
+            total.disconnects=total.disconnects.saturating_add(1);total.authenticated=false;total.order_snapshots=[false;2];total.order_snapshot_seen=[false;2];total.position_snapshot=false;total.active_order_known=[false;2];total.active_order_ids=[None;2];total.terminal_hints=[None;2];total.transport_since_ms=0;total.subscription_mask=0;let _=tx.send(total);
             tokio::time::sleep(Duration::from_secs(backoff)).await;backoff=(backoff*2).min(300);
         }
     });
@@ -334,6 +375,19 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn terminal_hint_requires_exact_identity_and_ack_and_freshness(){
+        let v=json!({"id":55,"user_id":42,"product_id":13,"client_order_id":"hft-test","size":5,"unfilled_size":5,
+            "state":"cancelled","side":"sell","reduce_only":false,"time_in_force":"ioc","cancellation_reason":"no_match_at_price"});
+        let h=TerminalHint::parse(&v,42,13).unwrap();
+        let i=Intent{id:"hft-test".into(),product_id:13,side:Direction::Sell,size:5,reduce_only:false,before:0};
+        assert_eq!(h.evidence(&i,Some(55),h.at_ns/1000,h.at_ns).unwrap().0.filled,0);
+        assert!(h.evidence(&i,None,h.at_ns/1000,h.at_ns).is_none());
+        assert!(h.evidence(&i,Some(56),h.at_ns/1000,h.at_ns).is_none());
+        assert!(h.evidence(&i,Some(55),h.at_ns/1000,h.at_ns+crate::leadlag::MAX_AGE_NS+1).is_none());
+        assert!(TerminalHint::parse(&v,43,13).is_none());
+        let mut bad=v.clone();bad["cancellation_reason"]=Value::Null;assert!(TerminalHint::parse(&bad,42,13).is_none());
+        let status=Status::default();assert!(status.terminal_hint(1,crate::status::unix_ms()).is_none());
+    }
     #[test]fn subscription_ack_and_transport_are_distinct_from_sequence_readiness(){
         let mut t=Tracker{products:[12,13],..Default::default()};t.status.authenticated=true;
         let ack=json!({"type":"subscriptions","channels":[{"name":"orders","symbols":["BTCUSD","ETHUSD"]},{"name":"positions","symbols":["BTCUSD","ETHUSD"]},{"name":"margins"},{"name":"v2/user_trades","symbols":["BTCUSD","ETHUSD"]}]});
