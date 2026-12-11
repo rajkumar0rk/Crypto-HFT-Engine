@@ -37,8 +37,11 @@ impl Reader{
         let symbol=if a==Asset::Btc{"BTCUSD"}else{"ETHUSD"};
         let reply=transport.product_details(symbol).await.map_err(|_|"product_status_request_failed")?;
         let v=result(&reply)?;
-        let p=product(v,a)?;
         let i=index(a);
+        let p=match product(v,a){
+            Ok(p)=>p,
+            Err(e)=>{let mut ready=self.startup_ready.get();ready[i]=false;self.startup_ready.set(ready);return Err(e)}
+        };
         let mut ready=self.startup_ready.get();
         let mut products=self.products.get();
         let changed=p.id!=self.ids[i]||products[i].is_some_and(|old|p.tick_micro!=old.tick_micro||p.maintenance_ppm!=old.maintenance_ppm||p.fee_gst_ppm!=old.fee_gst_ppm);
