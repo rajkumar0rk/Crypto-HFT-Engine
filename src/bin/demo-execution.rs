@@ -69,7 +69,7 @@ async fn run(root:&Path)->R<()>{
         let cycle_ms=started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         // Durable errors stop the owner. Transient REST failures are tracked
         // by the background refresh and cannot enable a stale write.
-        let diagnostic=result.as_ref().err().map(|e|reason(e.as_ref())).or_else(||owner.diagnostic().map(crypto_hft_engine::demo_diagnostics::reason));
+        let diagnostic=result.as_ref().err().map(|e|reason(e.as_ref())).or_else(||owner.diagnostic());
         let (state,enabled,halted)=match result{
             Ok(Cycle::IdleMonitoring)=>("idle_monitoring",false,false),
             Ok(Cycle::Halted)=>("halted",false,true),
