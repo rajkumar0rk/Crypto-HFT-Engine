@@ -1,0 +1,53 @@
+name: Read-only ETH missed trade audit
+on:
+  push:
+    branches: [diagnostics/eth-missed-dec11]
+    paths: ['.github/workflows/read-only-eth-missed-dec11.yml']
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Inspect current Demo status and journal without modifying services
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          python3 - <<'PY'
+          import json,pathlib,time,datetime
+          r=pathlib.Path.home()/'.local/share/crypto-hft-engine/data'
+          def emit(k,x): print(k,json.dumps(x,separators=(',',':')))
+          s=json.loads((r/'demo-execution-status.json').read_text())
+          p=s.get('execution_pipeline',{})
+          a=p.get('execution_matched_paper',{})
+          emit('CURRENT_STATUS',{k:s.get(k) for k in ('state','updated_ns','orders_enabled','write_armed','diagnostic','lanes','signal_ipc_age_ms')})
+          emit('PIPELINE',{k:p.get(k) for k in ('local_order_path','assets','evidence_ready_fraction')})
+          emit('SAME_SESSION_AUDIT',{k:a.get(k) for k in ('started_ns','assets','recent_events','persisted_roundtrips')})
+          emit('PAPER_SHADOW',s.get('latency_paper_shadow'))
+          d=r/'demo-execution-journal'
+          records=[]
+          for path in sorted(d.glob('*.state.json'))[-200:]:
+              try:
+                  row=json.loads(path.read_text()); e=row.get('event',{}); records.append({k:e.get(k) for k in ('kind','asset','id','admitted_ns','outcome') if k in e})
+              except (OSError,ValueError): pass
+          emit('JOURNAL_RECENT',records[-50:])
+          print('STATUS_AGE_SECONDS',round((time.time_ns()-s['updated_ns'])/1e9,2))
+          PY
+          systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID
+          cat "$HOME/.local/share/crypto-hft-engine/DEMO_EXECUTION_COMMIT"
+          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-10 16:38:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=ETH ' | tail -80 || true
+          REMOTE
