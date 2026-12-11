@@ -168,7 +168,7 @@ async fn run(root:&Path)->R<()>{
     let ipc=Receiver::bind(&root.join("data"))?;
     let mut market_events=ipc.latest.clone();
     let completion=owner.completion_notify();
-    let shadow=crypto_hft_engine::demo_latency_shadow::start(root.join("data/demo-latency-shadow.json"),ipc.latest.clone(),[owner.product(Asset::Btc),owner.product(Asset::Eth)]);
+    let shadow=crypto_hft_engine::demo_latency_shadow::start(root.join("data/demo-direct-latency-shadow.json"),ipc.latest.clone(),[owner.product(Asset::Btc),owner.product(Asset::Eth)]);
     let mut private=crypto_hft_engine::demo_private::start(owner.state().account_identity(),owner.state().product_ids());
     let health_path=root.join("data/demo-private-health.json");
     let mut last_health=std::time::Instant::now()-Duration::from_secs(60);
