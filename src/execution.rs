@@ -116,6 +116,16 @@ fn log_http(method:&Method,path:&str,started:std::time::Instant,attempt:u8,resul
     crate::demo_diagnostics::emit(if result.is_ok(){"http_recovered"}else{"http_failed"},json!({"endpoint":crate::demo_latency::route(method,path),"method":if *method==Method::GET{"GET"}else if *method==Method::POST{"POST"}else{"other"},"reason":reason,"http_status":status,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),"retry":recovery}));
 }
 pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics,catalog:tokio::sync::Mutex<Option<(std::time::Instant,Option<Value>)>>}
+// Only these explicitly public GET routes omit credentials. Account and
+// leverage requests always retain the authenticated path.
+fn public_product_route(method:&Method,path:&str)->bool{
+    *method==Method::GET&&matches!(path,"/v2/products"|"/v2/products/BTCUSD"|"/v2/products/ETHUSD")
+}
+const CATALOG_QUERIES:[&str;3]=[
+    "?contract_types=perpetual_futures&states=live",
+    "?contract_types=perpetual_futures&states=live&page_size=100",
+    "?contract_types=perpetual_futures&page_size=100",
+];
 fn catalog_product(v:&Value,symbol:&str)->R<Option<Value>>{
     if v["success"]!=true{return Err("unsuccessful product catalog".into())}
     let rows=v["result"].as_array().ok_or("invalid product catalog")?;
@@ -145,7 +155,17 @@ impl Testnet{
         {
             let mut cache=self.catalog.lock().await;
             if cache.as_ref().is_none_or(|(at,v)|at.elapsed()>=if v.is_some(){Duration::from_secs(1)}else{Duration::from_secs(2)}){
-                let value=self.request(Method::GET,"/v2/products","?contract_types=perpetual_futures&page_size=100","").await.ok();
+                let mut value=None;
+                for query in CATALOG_QUERIES{
+                    if let Ok(Ok(v))=tokio::time::timeout(Duration::from_millis(1200),self.request(Method::GET,"/v2/products",query,"")).await{
+                        // Partial catalogs can initialize the available
+                        // asset independently; the missing lane falls back
+                        // to its individual route. Never accept duplicates.
+                        if let (Ok(b),Ok(e))=(catalog_product(&v,"BTCUSD"),catalog_product(&v,"ETHUSD")){
+                            if b.is_some()||e.is_some(){value=Some(v);break}
+                        }
+                    }
+                }
                 // Share failed catalog attempts too. Never use a stale
                 // successful catalog as current market evidence.
                 *cache=Some((std::time::Instant::now(),value));
@@ -267,9 +287,14 @@ impl Testnet{
     async fn request_once(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         if method==Method::GET&&crate::status::unix_ms()<READ_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed){return Err("testnet read rate-limit cooldown".into())}
         let is_order=method==Method::POST&&path=="/v2/orders";let started=std::time::Instant::now();
-        let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
-        let sig=sign_key(&self.signing_key,method.as_str(),&ts,path,query,body);
-        let mut response=self.client.request(method,format!("{TESTNET}{path}{query}")).header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("User-Agent","crypto-hft-testnet").header("Content-Type","application/json").header("Accept","application/json").body(body.to_owned()).send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
+        let public=public_product_route(&method,path);
+        let mut req=self.client.request(method.clone(),format!("{TESTNET}{path}{query}")).header("User-Agent","crypto-hft-testnet").header("Accept","application/json");
+        if !public{
+            let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
+            let sig=sign_key(&self.signing_key,method.as_str(),&ts,path,query,body);
+            req=req.header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("Content-Type","application/json").body(body.to_owned());
+        }
+        let mut response=req.send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
         let status=response.status();let headers_ms=started.elapsed().as_millis();
         if status.as_u16()==429{let delay=response.headers().get("x-rate-limit-reset").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(10_000).clamp(1000,300_000);READ_COOLDOWN_UNTIL_MS.fetch_max(crate::status::unix_ms().saturating_add(delay),Ordering::Relaxed);eprintln!("DEMO_READ_RATE_LIMIT_COOLDOWN delay_ms={delay}");}
         let mut buf=Vec::new();
@@ -356,6 +381,15 @@ impl Testnet{
             assert!(!fast_read_retry(&Method::GET,Duration::from_millis(250),&e));
         }
         for n in [400,401,403,404,429]{assert!(!fast_read_retry(&Method::GET,Duration::from_millis(10),&format!("testnet HTTP {n}; rejected")));}
+    }
+    #[test]fn public_metadata_routes_never_strip_private_auth(){
+        assert!(public_product_route(&Method::GET,"/v2/products"));
+        assert!(public_product_route(&Method::GET,"/v2/products/BTCUSD"));
+        assert!(!public_product_route(&Method::POST,"/v2/products"));
+        for p in ["/v2/products/12/orders/leverage","/v2/wallet/balances","/v2/positions","/v2/orders"]{
+            assert!(!public_product_route(&Method::GET,p));
+        }
+        assert_eq!(CATALOG_QUERIES[0],"?contract_types=perpetual_futures&states=live");
     }
     #[test]fn catalog_requires_unique_exact_symbol(){
         let mut v=json!({"success":true,"result":[{"symbol":"BTCUSD","id":84},{"symbol":"ETHUSD","id":1699}]});

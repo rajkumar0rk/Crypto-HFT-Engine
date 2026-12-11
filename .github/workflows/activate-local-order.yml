@@ -61,3 +61,5 @@ jobs:
 # Activate verified catalog recovery, independent lane startup and calibrated paper evidence.
 
 # Activate bounded upstream read recovery, per-intent receipt cache and WS compatibility.
+
+# Activate verified public live-catalog fallback and independent bounded startup recovery.
