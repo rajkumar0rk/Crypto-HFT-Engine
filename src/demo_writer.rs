@@ -104,7 +104,7 @@ impl DemoWriter{
     /// Local runtime only. This method does not submit orders.
     pub async fn connect()->R<Self>{Self::connect_impl(false).await}
     pub(crate) async fn connect_recovery()->R<Self>{Self::connect_impl(true).await}
-    async fn connect_impl(recovery:bool)->R<Self>{
+    async fn authenticated_transport()->R<(Testnet,u64)>{
         if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo-only endpoint required".into())}
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES"){return Err("Demo write gate closed".into())}
         let id=|key:&str|->R<u64>{std::env::var(key).ok().and_then(|x|x.parse::<u64>().ok()).filter(|n|*n>0).ok_or_else(||"invalid expected account identity".into())};
@@ -112,9 +112,20 @@ impl DemoWriter{
         if account==main||account==other||main==other{return Err("account identity collision".into())}
         let transport=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
         if !transport.isolated_profile(account).await.map_err(|_|"startup_writer_profile_request_failed")?{return Err("isolated margin not verified by Demo profile".into())}
+        Ok((transport,account))
+    }
+    pub(crate) async fn connect_fast(expected:(u64,[u64;2]))->R<Self>{
+        let (transport,account)=Self::authenticated_transport().await?;
+        if account!=expected.0||expected.1[0]==0||expected.1[1]==0||expected.1[0]==expected.1[1]{return Err("Demo reader/writer identity mismatch".into())}
+        // FastOwner independently initializes metadata and leverage for each
+        // asset before admitting that lane. The writer never guesses IDs.
+        Ok(Self{transport,account,products:expected.1})
+    }
+    async fn connect_impl(recovery:bool)->R<Self>{
+        let (transport,account)=Self::authenticated_transport().await?;
         let mut products=[0;2];
         for (index,(s,contract)) in [("BTCUSD",1000),("ETHUSD",10000)].into_iter().enumerate(){
-            let p=transport.request(Method::GET,&format!("/v2/products/{s}"),"","").await.map_err(|_|"startup_writer_product_request_failed")?;
+            let p=transport.product_details(s).await.map_err(|_|"startup_writer_product_request_failed")?;
             let v=p.get("result").ok_or("missing product")?;
             let pid=if recovery{verify_live_product_identity(v,s,contract)?}else{verify_product(v,s,contract)?};
             let l=transport.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await.map_err(|_|"startup_writer_leverage_request_failed")?;
