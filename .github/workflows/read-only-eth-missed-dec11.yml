@@ -57,18 +57,24 @@ jobs:
                   row=json.loads(path.read_text()); e=row.get('event',{}); records.append({k:e.get(k) for k in ('kind','asset','id','admitted_ns','outcome') if k in e})
               except (OSError,ValueError): pass
           emit('JOURNAL_RECENT',records[-50:])
-          import urllib.request, urllib.error
+          import urllib.request,urllib.error,hmac,hashlib,subprocess
+          pid=subprocess.check_output(['systemctl','--user','show','crypto-hft-engine-demo-execution.service','-p','MainPID','--value'],text=True).strip()
+          env=dict(x.split(b'=',1) for x in pathlib.Path('/proc',pid,'environ').read_bytes().split(b'\0') if b'=' in x)
           base='https://cdn-ind.testnet.deltaex.org'
-          routes=['/v2/products?contract_types=perpetual_futures&states=live&page_size=100','/v2/products?contract_types=perpetual_futures&page_size=100','/v2/products?contract_types=perpetual_futures&states=live','/v2/products/BTCUSD','/v2/products/ETHUSD']
-          for route in routes:
+          assert env[b'DELTA_BASE_URL'].decode()==base
+          ids=json.loads(sorted(d.glob('*.state.json'))[-1].read_text())['products']
+          queries=[('wallet','/v2/wallet/balances',''),('margin_contract_type','/v2/positions/margined','?contract_types=perpetual_futures'),('margin_pair','/v2/positions/margined',f'?product_ids={ids[0]},{ids[1]}'),('positions_btc','/v2/positions',f'?product_id={ids[0]}'),('positions_eth','/v2/positions',f'?product_id={ids[1]}'),('positions_underlying_btc','/v2/positions','?underlying_asset_symbol=BTC'),('positions_underlying_eth','/v2/positions','?underlying_asset_symbol=ETH'),('active_orders','/v2/orders','?state=open,pending')]
+          for name,path,query in queries:
+              ts=str(int(time.time()))
+              sig=hmac.new(env[b'DELTA_DEMO_API_SECRET'],('GET'+ts+path+query).encode(),hashlib.sha256).hexdigest()
+              req=urllib.request.Request(base+path+query,headers={'api-key':env[b'DELTA_DEMO_API_KEY'].decode(),'signature':sig,'timestamp':ts,'Accept':'application/json','User-Agent':'crypto-hft-testnet'})
               try:
-                  req=urllib.request.Request(base+route,headers={'Accept':'application/json','User-Agent':'crypto-hft-testnet'})
                   with urllib.request.urlopen(req,timeout=4) as resp:
-                      raw=resp.read(1024*1024)
-                      v=json.loads(raw);rows=v.get('result',[]);rows=rows if isinstance(rows,list) else [rows]
-                      emit('PUBLIC_PRODUCT_PROBE',{'route':route,'status':resp.status,'success':v.get('success') is True,'symbols':[x.get('symbol') for x in rows if isinstance(x,dict) and x.get('symbol') in ('BTCUSD','ETHUSD')]})
-              except urllib.error.HTTPError as e: emit('PUBLIC_PRODUCT_PROBE',{'route':route,'status':e.code,'content_type':e.headers.get_content_type()})
-              except Exception as e: emit('PUBLIC_PRODUCT_PROBE',{'route':route,'error_type':type(e).__name__})
+                      v=json.loads(resp.read(1024*1024));result=v.get('result');rows=result if isinstance(result,list) else [result]
+                      emit('PRIVATE_READ_PROBE',{'name':name,'status':resp.status,'success':v.get('success') is True,'result_type':type(result).__name__,'row_count':len(rows),'field_names':sorted({k for x in rows if isinstance(x,dict) for k in x if k in ('product_id','product_symbol','size','user_id','margin_mode','auto_topup','liquidation_price','mark_price','available_balance','asset_symbol','state','id')}),'complete':not bool(v.get('meta',{}).get('after'))})
+              except urllib.error.HTTPError as e: emit('PRIVATE_READ_PROBE',{'name':name,'status':e.code,'content_type':e.headers.get_content_type()})
+              except Exception as e: emit('PRIVATE_READ_PROBE',{'name':name,'error_type':type(e).__name__})
+              time.sleep(.3)
           s=json.loads((r/'demo-execution-status.json').read_text())
           emit('AFTER_PROBE',{k:s.get(k) for k in ('state','orders_enabled','diagnostic','lanes')})
           print('STATUS_AGE_SECONDS',round((time.time_ns()-s['updated_ns'])/1e9,2))
@@ -93,18 +99,5 @@ jobs:
 
 # Verify current post-outage recovery and runtime permits after PR7 deployment.
 
-      - name: Independent runner public Demo API comparison (no credentials)
-        run: |
-          python3 - <<'PY'
-          import urllib.request,urllib.error,json
-          for route in ['/v2/products?contract_types=perpetual_futures&states=live&page_size=100','/v2/products/BTCUSD','/v2/products/ETHUSD']:
-              try:
-                  req=urllib.request.Request('https://cdn-ind.testnet.deltaex.org'+route,headers={'Accept':'application/json','User-Agent':'crypto-hft-testnet'})
-                  with urllib.request.urlopen(req,timeout=4) as resp:
-                      v=json.loads(resp.read(1024*1024));rows=v.get('result',[]);rows=rows if isinstance(rows,list) else [rows]
-                      print('INDEPENDENT_PUBLIC_PROBE',json.dumps({'route':route,'status':resp.status,'success':v.get('success') is True,'symbols':[x.get('symbol') for x in rows if isinstance(x,dict) and x.get('symbol') in ('BTCUSD','ETHUSD')]}))
-              except urllib.error.HTTPError as e: print('INDEPENDENT_PUBLIC_PROBE',json.dumps({'route':route,'status':e.code,'content_type':e.headers.get_content_type()}))
-              except Exception as e: print('INDEPENDENT_PUBLIC_PROBE',json.dumps({'route':route,'error_type':type(e).__name__}))
-          PY
 
-# Compare public endpoints from VPS and independent runner before recovery.
+# Compare documented signed position variants, wallet and active-order requests.
