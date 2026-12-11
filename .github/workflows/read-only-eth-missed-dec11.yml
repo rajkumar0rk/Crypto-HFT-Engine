@@ -51,3 +51,5 @@ jobs:
           cat "$HOME/.local/share/crypto-hft-engine/DEMO_EXECUTION_COMMIT"
           journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 00:56:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=' | tail -80 || true
           REMOTE
+
+# Read-only follow-up audit at 14:40 IST, December 11.
