@@ -26,7 +26,7 @@ fn product(v:&Value,a:Asset)->R<Product>{
     let fee_gst_ppm=u32::try_from((fee*118+99)/100)?;
     Ok(Product{asset:a,id,tick_micro,maintenance_ppm,fee_gst_ppm})
 }
-pub struct Reader{transport:Testnet,account:u64,products:std::cell::Cell<[Option<Product>;2]>,ids:[u64;2],startup_ready:std::cell::Cell<[bool;2]>,active_orders:std::cell::Cell<[Option<u64>;2]>,market_state:std::cell::Cell<[(&'static str,u64);2]>}
+pub struct Reader{transport:Testnet,account:u64,products:std::cell::Cell<[Option<Product>;2]>,ids:[u64;2],startup_ready:std::cell::Cell<[bool;2]>,receipt_cache:[std::cell::RefCell<demo_reconcile::ReceiptCache>;2],active_orders:std::cell::Cell<[Option<u64>;2]>,market_state:std::cell::Cell<[(&'static str,u64);2]>}
 impl Reader{
     pub(crate) fn latency_report(&self)->Value{self.transport.latency_report()}
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,self.ids)}
@@ -72,7 +72,7 @@ impl Reader{
         demo_reconcile::reconcile_ack(&self.transport,self.account,self.require_product(a)?,i,start,ack).await
     }
     pub(crate) async fn pending_evidence_hint(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>,hint:Option<crate::demo_private::TerminalHint>)->R<demo_reconcile::Evidence>{
-        demo_reconcile::reconcile_ack_hint(&self.transport,self.account,self.require_product(a)?,i,start,ack,hint).await
+        demo_reconcile::reconcile_cached(&self.transport,self.account,self.require_product(a)?,i,start,ack,hint,&self.receipt_cache[index(a)]).await
     }
     async fn preferences(&self)->R<bool>{
         self.transport.isolated_profile(self.account).await
@@ -106,7 +106,7 @@ impl Reader{
         Ok(Self::with_products(t,account,ids,[None;2],[false;2]))
     }
     fn with_products(transport:Testnet,account:u64,ids:[u64;2],products:[Option<Product>;2],startup_ready:[bool;2])->Self{
-        Self{transport,account,ids,products:std::cell::Cell::new(products),startup_ready:std::cell::Cell::new(startup_ready),active_orders:std::cell::Cell::new([None;2]),market_state:std::cell::Cell::new([("unknown",0);2])}
+        Self{transport,account,ids,products:std::cell::Cell::new(products),startup_ready:std::cell::Cell::new(startup_ready),receipt_cache:std::array::from_fn(|_|std::cell::RefCell::new(demo_reconcile::ReceiptCache::default())),active_orders:std::cell::Cell::new([None;2]),market_state:std::cell::Cell::new([("unknown",0);2])}
     }
     async fn position(&self,a:Asset)->R<i32>{
         let p=self.require_product(a)?;

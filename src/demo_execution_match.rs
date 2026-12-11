@@ -23,7 +23,12 @@ fn ioc(p:&Prepared,d:Option<DemoQuote>,guard_at:u64,observed:u64)->ModelFill{
 }
 #[derive(Clone,Copy)]
 struct Observation{at:u64,demo:Option<DemoQuote>}
-const MAX_OBSERVATIONS:usize=128;
+const MAX_OBSERVATIONS:usize=256;
+fn should_sample(previous:Option<&Observation>,now:u64,demo:Option<DemoQuote>)->bool{
+    // Preserve a new quote or availability transition immediately; repeated
+    // unchanged observations are still sampled at the bounded heartbeat.
+    previous.is_none_or(|p|now.saturating_sub(p.at)>=20_000_000||p.demo.map(|d|d.quote.received_ns)!=demo.map(|d|d.quote.received_ns))
+}
 const MAX_SAMPLE_GAP:u64=150_000_000;
 fn conservative_ioc(p:&Prepared,t:PostTiming,samples:&VecDeque<Observation>)->(ModelFill,&'static str){
     if t.post_ns==0||t.response_ns<=t.post_ns||t.response_ns-t.post_ns>MAX_AGE_NS{return (ModelFill::Unknown,"missing_or_unbounded_transport_window")}
@@ -139,7 +144,7 @@ impl Audit{
         let demo=latest.demos(now);
         for i in 0..2{
             let Some(a)=self.lanes[i].attempt.as_mut()else{continue};
-            if a.model.is_some()||a.observations.back().is_some_and(|o|now.saturating_sub(o.at)<20_000_000){continue}
+            if a.model.is_some()||!should_sample(a.observations.back(),now,demo[i]){continue}
             if a.observations.len()==MAX_OBSERVATIONS{a.observations.pop_front();}
             a.observations.push_back(Observation{at:now,demo:demo[i]});
         }
@@ -156,6 +161,8 @@ impl Audit{
         // Unknown transport outcomes stay unknown on the real side. The
         // paper side may model the IOC only if the guard actually passed.
         let (model,reason)=if (ack||unknown)&&guard.reason=="passed"{conservative_ioc(&a.p,timing,&a.observations)}else{(ModelFill::Unknown,"post_not_verified")};
+        let post_quotes=a.observations.iter().filter(|o|o.at>=timing.post_ns&&o.at<=timing.response_ns&&o.demo.is_some_and(|d|d.quote.received_ns>=timing.post_ns)).count();
+        let first_fresh=a.observations.iter().find(|o|o.at>=timing.post_ns&&o.at<=timing.response_ns&&o.demo.is_some_and(|d|d.quote.received_ns>=timing.post_ns)).map(|o|o.at.saturating_sub(timing.post_ns)/1_000_000);
         a.model=Some(model);a.modeled_at=if timing.response_ns>0{timing.response_ns}else{now};a.observations.clear();
         let modeled=match model{
             ModelFill::Fill(_)=>{l.modeled_full+=1;if a.p.intent.reduce_only{l.model_exit+=1;}else{l.model_entry+=1;}"modeled_full_fill"},
@@ -164,7 +171,7 @@ impl Audit{
         };
         let latency=now.saturating_sub(guard.at)/1_000_000;
         let admission_ms=now.saturating_sub(a.admitted)/1_000_000;let seq=a.seq;
-        if !matches!(model,ModelFill::Fill(_)){crate::demo_diagnostics::emit("paper_matched_fill_unverified",json!({"asset":asset(i),"client_order_id":a.p.intent.id,"attempt":seq,"reason":reason,"modeled_result":modeled,"post_ns":timing.post_ns,"response_ns":timing.response_ns,"elapsed_ms":admission_ms}));}
+        if !matches!(model,ModelFill::Fill(_)){crate::demo_diagnostics::emit("paper_matched_fill_unverified",json!({"asset":asset(i),"client_order_id":a.p.intent.id,"attempt":seq,"reason":reason,"modeled_result":modeled,"post_ns":timing.post_ns,"response_ns":timing.response_ns,"elapsed_ms":admission_ms,"post_quote_samples":post_quotes,"first_fresh_quote_ms":first_fresh}));}
         self.event(i,now,"submission_observed",json!({"attempt":seq,"acknowledged_not_fill":ack,"transport_unknown":unknown,"guard":guard.reason,"modeled_result":modeled,"model_evidence":reason,"post_observation_ms":if guard.at>0{Some(latency)}else{None},"http_response_ms":if timing.post_ns>0&&timing.response_ns>=timing.post_ns{Some((timing.response_ns-timing.post_ns)/1_000_000)}else{None},"response_to_owner_ms":if timing.response_ns>0{Some(now.saturating_sub(timing.response_ns)/1_000_000)}else{None},"admission_to_observation_ms":admission_ms}));
     }
     pub fn unsent(&mut self,i:usize,now:u64){
@@ -224,7 +231,7 @@ impl Audit{
             let mut v=json!({"asset":asset(i),"opportunities":l.opportunities,"admitted_opportunities":l.admitted_episodes,"missed_opportunities":l.missed,"missed_reasons":l.missed_reasons,"active_opportunity":l.episode.map(|e|json!({"start_ns":e.start,"action":action_label(e.action),"last_observed_blocker":e.last_blocker,"admitted":e.admitted})),"admitted_intents":l.admitted,"prepost_rejected":l.prepost_rejected,"acknowledged_not_fill":l.acknowledged,"unknown_submissions":l.unknown_submission,"unresolved_intent":l.attempt.is_some()});
             v["paper"]=json!({"modeled_full_order_fills":l.modeled_full,"modeled_no_fills":l.modeled_no_fill,"unknown_fills":l.modeled_unknown,"unknown_reasons":l.model_unknown_reasons,"entry_legs":l.model_entry,"exit_legs":l.model_exit,"unpaired_legs":l.model_unpaired,"incomplete_pairs":l.incomplete_pairs,"closed_roundtrips":l.closed,"position_open":l.position.is_some(),"gross_micro":l.gross,"fees_micro":l.fees,"net_before_funding_micro":l.net,"unknown_funding_pairs":l.unknown_funding_pairs});
             v["exchange"]=json!({"verified_full_fills":l.actual_full,"verified_partial_fills":l.actual_partial,"verified_no_fills":l.actual_no_fill,"zero_fill_exchange_reasons":l.cancel_reasons,"entry_legs":l.actual_entry,"exit_legs":l.actual_exit,"unpaired_exit_legs":l.actual_unpaired,"closed_roundtrips":l.actual_closed,"cohort_open":l.actual_open});
-            v["agreement"]=json!({"comparable_terminal_orders":l.comparable,"matching_full_or_zero_fill":l.agreement,"actual_fill_model_no_fill":l.actual_fill_model_no_fill,"model_fill_actual_no_fill":l.model_fill_actual_no_fill});
+            v["agreement"]=json!({"comparable_terminal_orders":l.comparable,"matching_full_or_zero_fill":l.agreement,"comparison_coverage":if l.actual_full+l.actual_no_fill+l.actual_partial>0{Some(l.comparable as f64/(l.actual_full+l.actual_no_fill+l.actual_partial) as f64)}else{None},"actual_fill_model_no_fill":l.actual_fill_model_no_fill,"model_fill_actual_no_fill":l.model_fill_actual_no_fill});
             v
         }).collect::<Vec<_>>();
         json!({"mode":"admission_matched_ioc_paper","started_ns":self.started,"scope":"observed owner opportunities and exact admitted intents only","latency_model":"bounded in-memory observations across measured POST-response interval; no assumed match time","conservative_ioc_window":true,"post_signal_recheck":false,"funding_verified":false,"paper_can_diverge":true,"paired_roundtrips_require_confirmed_corresponding_real_legs":true,"raw_market_recording":false,"session_counters":true,"receipt_storage_healthy":self.sink.as_ref().map(|s|!s.failed.load(Ordering::Relaxed)),"persisted_roundtrips":self.sink.as_ref().map(|s|s.written.load(Ordering::Relaxed)),"assets":lanes,"recent_events":self.recent})
@@ -264,4 +271,11 @@ fn notional(a:Asset,px:i64,lots:i32)->i128{notional_value(a,px,lots)}
     q.push_back(Observation{at:t+50_000_000,demo:Some(d)});
     assert!(matches!(conservative_ioc(&p,timing,&q).0,ModelFill::Fill(_)));
  }
+    #[test]fn fresh_quote_is_not_dropped_by_sampling_throttle(){
+        let t=10_000_000_000;let(_,_,mut d)=setup(t);
+        let old=Observation{at:t,demo:Some(d)};
+        assert!(!should_sample(Some(&old),t+1,Some(d)));
+        d.quote.received_ns=t+1;assert!(should_sample(Some(&old),t+1,Some(d)));
+        assert!(should_sample(Some(&old),t+1,None));
+    }
 }

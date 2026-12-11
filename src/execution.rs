@@ -99,16 +99,23 @@ pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<S
     if !id_valid(id)||fixed(price,6).filter(|p|*p>0).is_none(){return Err("invalid id or limit price".into());}
     Ok(json!({"product_symbol":"BTCUSD","size":1,"side":if side==Side::Long{"buy"}else{"sell"},"order_type":"limit_order","limit_price":price,"time_in_force":if post_only{"gtc"}else{"ioc"},"post_only":post_only,"reduce_only":reduce_only,"client_order_id":id}).to_string())
 }
+fn http_error_status(s:&str)->Option<u16>{
+    s.strip_prefix("testnet HTTP ").and_then(|s|s.split(|c:char|c.is_ascii_whitespace()||c==';').next()).and_then(|s|s.parse::<u16>().ok()).filter(|n|(100..=599).contains(n))
+}
+fn fast_read_retry(method:&Method,elapsed:Duration,error:&str)->bool{
+    *method==Method::GET&&elapsed<Duration::from_millis(250)&&
+        (matches!(error,"testnet transport failure; order outcome may be unknown"|"testnet response interrupted")||matches!(http_error_status(error),Some(502|503|504)))
+}
 fn log_http(method:&Method,path:&str,started:std::time::Instant,attempt:u8,result:&R<Value>,recovery:bool){
     if result.is_ok()&&!recovery{return}
     let error=result.as_ref().err().map(|e|e.to_string());
     // Parse only the numeric status from our own fixed error format; no
     // endpoint parameters, exchange response text or secrets are emitted.
-    let status=error.as_deref().and_then(|s|s.strip_prefix("testnet HTTP ")).and_then(|s|s.split_whitespace().next()).and_then(|s|s.parse::<u16>().ok()).filter(|n|(100..=599).contains(n));
+    let status=error.as_deref().and_then(http_error_status);
     let reason=error.as_deref().map(|s|if status.is_some(){"http_status_error"}else{crate::demo_diagnostics::reason(s)});
     crate::demo_diagnostics::emit(if result.is_ok(){"http_recovered"}else{"http_failed"},json!({"endpoint":crate::demo_latency::route(method,path),"method":if *method==Method::GET{"GET"}else if *method==Method::POST{"POST"}else{"other"},"reason":reason,"http_status":status,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),"retry":recovery}));
 }
-pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics,catalog:tokio::sync::Mutex<Option<(std::time::Instant,Value)>>}
+pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics,catalog:tokio::sync::Mutex<Option<(std::time::Instant,Option<Value>)>>}
 fn catalog_product(v:&Value,symbol:&str)->R<Option<Value>>{
     if v["success"]!=true{return Err("unsuccessful product catalog".into())}
     let rows=v["result"].as_array().ok_or("invalid product catalog")?;
@@ -137,12 +144,13 @@ impl Testnet{
         if !matches!(symbol,"BTCUSD"|"ETHUSD"){return Err("unsupported product symbol".into())}
         {
             let mut cache=self.catalog.lock().await;
-            if cache.as_ref().is_none_or(|(at,_)|at.elapsed()>=Duration::from_secs(1)){
-                *cache=match self.request(Method::GET,"/v2/products","?contract_types=perpetual_futures&page_size=100","").await{
-                    Ok(v)=>Some((std::time::Instant::now(),v)),Err(_)=>None,
-                };
+            if cache.as_ref().is_none_or(|(at,v)|at.elapsed()>=if v.is_some(){Duration::from_secs(1)}else{Duration::from_secs(2)}){
+                let value=self.request(Method::GET,"/v2/products","?contract_types=perpetual_futures&page_size=100","").await.ok();
+                // Share failed catalog attempts too. Never use a stale
+                // successful catalog as current market evidence.
+                *cache=Some((std::time::Instant::now(),value));
             }
-            if let Some((_,v))=cache.as_ref(){if let Some(p)=catalog_product(v,symbol)?{return Ok(json!({"success":true,"result":p}))}}
+            if let Some((_,Some(v)))=cache.as_ref(){if let Some(p)=catalog_product(v,symbol)?{return Ok(json!({"success":true,"result":p}))}}
         }
         self.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await
     }
@@ -241,11 +249,11 @@ impl Testnet{
         let result=self.request_once(method.clone(),path,query,body).await;
         sample.finish(result.is_ok());
         log_http(&method,path,started,1,&result,false);
-        // Only retry a rapidly failed read, never a POST, HTTP rejection,
-        // rate-limit response or slow request. The caller's original
-        // snapshot deadline still bounds both attempts.
-        if method==Method::GET&&started.elapsed()<Duration::from_millis(150)&&result.as_ref().err().is_some_and(|e|matches!(e.to_string().as_str(),"testnet transport failure; order outcome may be unknown"|"testnet response interrupted")){
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        // A single bounded read retry handles brief gateway failures.
+        // Never retry POST, 429, authentication errors or slow requests.
+        // Existing caller deadlines and background backoff remain in force.
+        if result.as_ref().err().is_some_and(|e|fast_read_retry(&method,started.elapsed(),&e.to_string())){
+            tokio::time::sleep(Duration::from_millis(75)).await;
             let sample=self.latency.begin(&method,path);
             let retry_started=std::time::Instant::now();
             let result=self.request_once(method.clone(),path,query,body).await;
@@ -337,6 +345,17 @@ impl Testnet{
         assert_eq!(read_leverage(&json!({"result":{"product_id":12,"leverage":"10"}}),12).unwrap(),10.0);
         assert!(read_leverage(&json!({"result":{"product_id":13,"leverage":10}}),12).is_err());
         assert!(read_leverage(&json!({"result":{"product_id":12,"leverage":0}}),12).is_err());
+    }
+    #[test]fn read_retry_is_bounded_and_never_retries_order_writes(){
+        assert_eq!(http_error_status("testnet HTTP 503 Service Unavailable; reconcile by client id before any retry"),Some(503));
+        assert_eq!(http_error_status("testnet HTTP 503; reconcile by client id before any retry"),Some(503));
+        for n in [502,503,504]{
+            let e=format!("testnet HTTP {n}; reconcile by client id before any retry");
+            assert!(fast_read_retry(&Method::GET,Duration::from_millis(160),&e));
+            assert!(!fast_read_retry(&Method::POST,Duration::from_millis(160),&e));
+            assert!(!fast_read_retry(&Method::GET,Duration::from_millis(250),&e));
+        }
+        for n in [400,401,403,404,429]{assert!(!fast_read_retry(&Method::GET,Duration::from_millis(10),&format!("testnet HTTP {n}; rejected")));}
     }
     #[test]fn catalog_requires_unique_exact_symbol(){
         let mut v=json!({"success":true,"result":[{"symbol":"BTCUSD","id":84},{"symbol":"ETHUSD","id":1699}]});

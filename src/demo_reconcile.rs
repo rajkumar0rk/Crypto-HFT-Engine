@@ -29,7 +29,7 @@ fn complete(v:&Value)->R<bool>{
         _=>Err("invalid pagination cursor".into())
     }
 }
-#[derive(Debug,serde::Serialize,serde::Deserialize)]
+#[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
 pub struct FillReceipt{pub id:String,pub lots:i32,pub price_e8:i64,pub commission_e8:i64,pub created_at:String}
 #[derive(Debug,serde::Serialize,serde::Deserialize)]
 pub struct FundingReceipt{pub id:u64,pub product_id:u64,pub amount_e8:i64,pub created_at:String}
@@ -206,7 +206,26 @@ pub(crate) async fn reconcile(t:&Testnet,account:u64,product:Product,i:&Intent,s
 pub(crate) async fn reconcile_ack(t:&Testnet,account:u64,product:Product,i:&Intent,start_us:u64,ack:Option<u64>)->R<Evidence>{
     reconcile_ack_hint(t,account,product,i,start_us,ack,None).await
 }
+// Cache only immutable, identity-checked terminal order and complete fill
+// receipts. Never cache wallet, position, leverage or stop evidence across
+// attempts. A different intent, account, start or acknowledgement invalidates it.
+#[derive(Default)]
+pub(crate) struct ReceiptCache{
+    key:Option<(u64,Intent,u64,Option<u64>)>,
+    terminal:Option<(OrderEvidence,u64,OrderDiagnostics)>,
+    fills:Option<Vec<FillReceipt>>,
+}
+impl ReceiptCache{
+    fn bind(&mut self,account:u64,i:&Intent,start:u64,ack:Option<u64>){
+        let key=(account,i.clone(),start,ack);
+        if self.key.as_ref()!=Some(&key){*self=Self{key:Some(key),..Default::default()};}
+    }
+}
 pub(crate) async fn reconcile_ack_hint(t:&Testnet,account:u64,product:Product,i:&Intent,start_us:u64,ack:Option<u64>,hint:Option<crate::demo_private::TerminalHint>)->R<Evidence>{
+    let cache=std::cell::RefCell::new(ReceiptCache::default());
+    reconcile_cached(t,account,product,i,start_us,ack,hint,&cache).await
+}
+pub(crate) async fn reconcile_cached(t:&Testnet,account:u64,product:Product,i:&Intent,start_us:u64,ack:Option<u64>,hint:Option<crate::demo_private::TerminalHint>,cache:&std::cell::RefCell<ReceiptCache>)->R<Evidence>{
     if i.product_id!=product.id||i.id.is_empty()||i.id.len()>32||!i.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'){return Err("invalid reconciliation identity".into())}
     let now=crate::journal::utc_ns()?;
     if start_us==0||start_us>=now/1000||now/1000-start_us>86_400_000_000{return Err("invalid bounded fill time window".into())}
@@ -214,9 +233,13 @@ pub(crate) async fn reconcile_ack_hint(t:&Testnet,account:u64,product:Product,i:
     let q=format!("?product_id={}",product.id);
     // Independent order/fill and position/protection chains run concurrently.
     // All evidence must still agree, and the final position check remains.
-    let ((e,oid,diagnostics,f),isolated,l,(actual,margined,orders),w)=tokio::try_join!(
+    cache.borrow_mut().bind(account,i,start_us,ack);
+    // join! deliberately keeps the receipt chain alive if a mutable
+    // evidence request fails. The next attempt reuses only immutable proof.
+    let (receipt_result,isolated_result,leverage_result,risk_result,wallet_result)=tokio::join!(
         async{
-            let (e,oid,diagnostics)=if let Some(proof)=hint.and_then(|h|h.evidence(i,ack,start_us,now)){proof}else{
+            let cached=cache.borrow().terminal.clone();
+            let (e,oid,diagnostics)=if let Some(proof)=cached{proof}else if let Some(proof)=hint.and_then(|h|h.evidence(i,ack,start_us,now)){proof}else{
                 let v=match ack{
                     Some(id) if id>0=>t.request(Method::GET,&format!("/v2/orders/{id}"),"","").await.map_err(|_|"reconcile_exchange_id_lookup_failed"),
                     Some(_)=>Err("reconcile_invalid_ack"),
@@ -226,10 +249,17 @@ pub(crate) async fn reconcile_ack_hint(t:&Testnet,account:u64,product:Product,i:
                 (e,oid,order_diagnostics(result(&v)?))
             };
             if ack.is_some_and(|id|id!=oid){return Err("reconcile_ack_id_mismatch".into())}
-            let end_us=crate::journal::utc_ns()?/1000;
-            let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
-            let f=all(t,"/v2/fills",&fq).await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_fills_request_failed"))?;
-            Ok::<_,Box<dyn std::error::Error>>((e,oid,diagnostics,f))
+            cache.borrow_mut().terminal=Some((e.clone(),oid,diagnostics.clone()));
+            let cached=cache.borrow().fills.clone();
+            let receipts=if let Some(receipts)=cached{receipts}else{
+                let end_us=crate::journal::utc_ns()?/1000;
+                let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
+                let f=all(t,"/v2/fills",&fq).await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_fills_request_failed"))?;
+                let receipts=fills(&f,i,&e,oid,product.asset)?;
+                cache.borrow_mut().fills=Some(receipts.clone());
+                receipts
+            };
+            Ok::<_,Box<dyn std::error::Error>>((e,oid,diagnostics,receipts))
         },
         async{t.isolated_profile(account).await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_profile_request_failed"))},
         async{t.request(Method::GET,&path,"","").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_leverage_request_failed"))},
@@ -244,13 +274,14 @@ pub(crate) async fn reconcile_ack_hint(t:&Testnet,account:u64,product:Product,i:
             Ok::<_,Box<dyn std::error::Error>>((actual,margined,orders))
         },
         async{t.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|Box::<dyn std::error::Error>::from("reconcile_wallet_request_failed"))}
-    )?;
+    );
+    let (e,oid,diagnostics,receipts)=receipt_result?;
+    let isolated=isolated_result?;let l=leverage_result?;let (actual,margined,orders)=risk_result?;let w=wallet_result?;
     if !isolated{return Err("account profile margin mode not verified".into())}
     if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
     let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
     if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
     let protected=protection(&margined,&orders,product,account,actual)?;
-    let receipts=fills(&f,i,&e,oid,product.asset)?;
     let available=wallet(&w,account)?;
     // Keep a final independently observed position after the receipts and
     // wallet have arrived, so long fill pagination cannot age out the bracket.
@@ -269,6 +300,15 @@ pub(crate) async fn funding_window(t:&Testnet,account:u64,pid:u64,start_us:u64,e
     fn intent()->Intent{Intent{id:"entry".into(),product_id:12,side:Direction::Buy,size:5,reduce_only:false,before:0}}
     fn terminal()->Value{json!({"success":true,"result":{"id":77,"user_id":42,"product_id":12,"product_symbol":"BTCUSD","client_order_id":"entry","size":5,"unfilled_size":0,"state":"closed","side":"buy","reduce_only":false}})}
     fn fill(id:&str,lots:i32)->Value{json!({"id":id,"order_id":"77","product_id":12,"product_symbol":"BTCUSD","side":"buy","size":lots.to_string(),"fill_type":"normal","settling_asset_symbol":"USD","price":"50000.5","commission":"0.025","created_at":"2026-12-07T09:00:00Z"})}
+    #[test]fn receipt_cache_is_bound_to_exact_pending_intent(){
+        let i=intent();let mut c=ReceiptCache::default();c.bind(42,&i,123,Some(77));
+        let (o,id)=order(&terminal(),&i,42,Asset::Btc).unwrap();
+        c.terminal=Some((o,id,OrderDiagnostics::default()));c.fills=Some(vec![]);
+        c.bind(42,&i,123,Some(77));assert!(c.terminal.is_some()&&c.fills.is_some());
+        c.bind(42,&i,123,Some(78));assert!(c.terminal.is_none()&&c.fills.is_none());
+        c.terminal=Some((order(&terminal(),&i,42,Asset::Btc).unwrap().0,77,OrderDiagnostics::default()));
+        c.bind(43,&i,123,Some(78));assert!(c.terminal.is_none());
+    }
     #[test]fn terminal_diagnostics_do_not_invent_fields(){
         let d=order_diagnostics(&json!({"state":"cancelled","cancellation_reason":"order_size_exceed_available","created_at":"1796866617560000","updated_at":"1796866617561000","time_in_force":"ioc"}));
         assert_eq!(d.cancellation_reason.as_deref(),Some("order_size_exceed_available"));assert_eq!(d.created_us,Some(1796866617560000));assert_eq!(d.updated_us,Some(1796866617561000));
