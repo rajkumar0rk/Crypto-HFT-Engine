@@ -9,10 +9,14 @@ pub const TESTNET:&str="https://cdn-ind.testnet.deltaex.org";
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 pub fn sign(secret:&[u8],method:&str,ts:&str,path:&str,query:&str,body:&str)->String{
     let key=ring::hmac::Key::new(ring::hmac::HMAC_SHA256,secret);
-    let mut h=ring::hmac::Context::with_key(&key);
+    sign_key(&key,method,ts,path,query,body)
+}
+fn sign_key(key:&ring::hmac::Key,method:&str,ts:&str,path:&str,query:&str,body:&str)->String{
+    let mut h=ring::hmac::Context::with_key(key);
     for s in [method,ts,path,query,body]{h.update(s.as_bytes());}
     let tag=h.sign();let mut out=String::with_capacity(64);
-    for b in tag.as_ref(){use std::fmt::Write;let _=write!(out,"{b:02x}");}out
+    const HEX:&[u8;16]=b"0123456789abcdef";
+    for &b in tag.as_ref(){out.push(HEX[(b>>4) as usize] as char);out.push(HEX[(b&15) as usize] as char);}out
 }
 fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
 pub(crate) fn verify_preferences(v:&Value,expected:u64)->R<()>{
@@ -95,7 +99,7 @@ pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<S
     if !id_valid(id)||fixed(price,6).filter(|p|*p>0).is_none(){return Err("invalid id or limit price".into());}
     Ok(json!({"product_symbol":"BTCUSD","size":1,"side":if side==Side::Long{"buy"}else{"sell"},"order_type":"limit_order","limit_price":price,"time_in_force":if post_only{"gtc"}else{"ioc"},"post_only":post_only,"reduce_only":reduce_only,"client_order_id":id}).to_string())
 }
-pub struct Testnet{client:Client,key:String,secret:String,latency:crate::demo_latency::HttpMetrics}
+pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics}
 impl Testnet{
     pub fn from_env()->R<Self>{
         let key=std::env::var("HFT_TESTNET_API_KEY")?;
@@ -105,8 +109,9 @@ impl Testnet{
     }
     pub(crate) fn new(key:String,secret:String)->R<Self>{
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
-        let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(16).tcp_nodelay(true).build()?;
-        Ok(Self{client,key,secret,latency:Default::default()})
+        let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(16).pool_idle_timeout(Duration::from_secs(120)).tcp_keepalive(Duration::from_secs(30)).tcp_nodelay(true).build()?;
+        let signing_key=ring::hmac::Key::new(ring::hmac::HMAC_SHA256,secret.as_bytes());
+        Ok(Self{client,key,signing_key,latency:Default::default()})
     }
     /// Read-only account identity and margin mode from the matched profile.
     pub(crate) async fn isolated_profile(&self,expected:u64)->R<bool>{
@@ -219,7 +224,7 @@ impl Testnet{
         if method==Method::GET&&crate::status::unix_ms()<READ_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed){return Err("testnet read rate-limit cooldown".into())}
         let is_order=method==Method::POST&&path=="/v2/orders";let started=std::time::Instant::now();
         let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
-        let sig=sign(self.secret.as_bytes(),method.as_str(),&ts,path,query,body);
+        let sig=sign_key(&self.signing_key,method.as_str(),&ts,path,query,body);
         let mut response=self.client.request(method,format!("{TESTNET}{path}{query}")).header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("User-Agent","crypto-hft-testnet").header("Content-Type","application/json").header("Accept","application/json").body(body.to_owned()).send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
         let status=response.status();let headers_ms=started.elapsed().as_millis();
         if status.as_u16()==429{let delay=response.headers().get("x-rate-limit-reset").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(10_000).clamp(1000,300_000);READ_COOLDOWN_UNTIL_MS.fetch_max(crate::status::unix_ms().saturating_add(delay),Ordering::Relaxed);eprintln!("DEMO_READ_RATE_LIMIT_COOLDOWN delay_ms={delay}");}
