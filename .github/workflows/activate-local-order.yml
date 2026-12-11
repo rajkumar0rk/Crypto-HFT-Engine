@@ -53,3 +53,5 @@ jobs:
 # Activate merged post-order-only background verification change (PR #2).
 
 # Activate immutable direct signal payload with parallel Demo verification after tests.
+
+# Activate bounded one-shot IOC retry and strict WS-aware post-order latency path.
