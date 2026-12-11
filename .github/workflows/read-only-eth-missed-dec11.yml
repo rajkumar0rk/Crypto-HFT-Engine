@@ -49,9 +49,11 @@ jobs:
           PY
           systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID
           cat "$HOME/.local/share/crypto-hft-engine/DEMO_EXECUTION_COMMIT"
-          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 00:56:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=' | tail -80 || true
+          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 11:43:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=' | tail -80 || true
           REMOTE
 
 # Read-only follow-up audit at 14:40 IST, December 11.
 
 # Read-only follow-up audit at 17:06 IST, December 11.
+
+# Read-only follow-up audit after bounded retry deployment at 19:13 IST.
