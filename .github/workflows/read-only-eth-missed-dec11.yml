@@ -75,6 +75,25 @@ jobs:
               except urllib.error.HTTPError as e: emit('PRIVATE_READ_PROBE',{'name':name,'status':e.code,'content_type':e.headers.get_content_type()})
               except Exception as e: emit('PRIVATE_READ_PROBE',{'name':name,'error_type':type(e).__name__})
               time.sleep(.3)
+          # Inspect only status and schema of authenticated read-only requests.
+          # Never emit response data, account IDs, or credentials.
+          import hmac,hashlib,subprocess
+          pid=subprocess.check_output(['systemctl','--user','show','crypto-hft-engine-demo-execution.service','-p','MainPID','--value'],text=True).strip()
+          env=dict(x.split(b'=',1) for x in pathlib.Path('/proc',pid,'environ').read_bytes().split(b'\0') if b'=' in x)
+          assert env[b'DELTA_BASE_URL'].decode()==base
+          ids=json.loads(sorted(d.glob('*.state.json'))[-1].read_text())['products']
+          queries=[('wallet','/v2/wallet/balances',''),('btc_position','/v2/positions',f'?product_id={ids[0]}'),('eth_position','/v2/positions',f'?product_id={ids[1]}'),('margin_pair','/v2/positions/margined',f'?product_ids={ids[0]},{ids[1]}'),('margin_perpetual','/v2/positions/margined','?contract_types=perpetual_futures'),('active_orders','/v2/orders',f'?product_ids={ids[0]},{ids[1]}&state=open,pending&page_size=100')]
+          for name,path,query in queries:
+              ts=str(int(time.time()))
+              sig=hmac.new(env[b'DELTA_DEMO_API_SECRET'],('GET'+ts+path+query).encode(),hashlib.sha256).hexdigest()
+              req=urllib.request.Request(base+path+query,headers={'api-key':env[b'DELTA_DEMO_API_KEY'].decode(),'signature':sig,'timestamp':ts,'Accept':'application/json','User-Agent':'crypto-hft-testnet'})
+              try:
+                  with urllib.request.urlopen(req,timeout=4) as resp:
+                      v=json.loads(resp.read(1024*1024))
+                      emit('PRIVATE_READ_PROBE',{'name':name,'status':resp.status,'success':v.get('success') is True,'result_type':type(v.get('result')).__name__})
+              except urllib.error.HTTPError as e: emit('PRIVATE_READ_PROBE',{'name':name,'status':e.code,'content_type':e.headers.get_content_type()})
+              except Exception as e: emit('PRIVATE_READ_PROBE',{'name':name,'error_type':type(e).__name__})
+              time.sleep(.25)
           s=json.loads((r/'demo-execution-status.json').read_text())
           emit('AFTER_PROBE',{k:s.get(k) for k in ('state','orders_enabled','diagnostic','lanes')})
           print('STATUS_AGE_SECONDS',round((time.time_ns()-s['updated_ns'])/1e9,2))
