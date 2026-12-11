@@ -53,6 +53,9 @@ impl Reader{
     pub(crate) async fn pending_evidence_ack(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>)->R<demo_reconcile::Evidence>{
         demo_reconcile::reconcile_ack(&self.transport,self.account,self.products[index(a)],i,start,ack).await
     }
+    pub(crate) async fn pending_evidence_hint(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>,hint:Option<crate::demo_private::TerminalHint>)->R<demo_reconcile::Evidence>{
+        demo_reconcile::reconcile_ack_hint(&self.transport,self.account,self.products[index(a)],i,start,ack,hint).await
+    }
     async fn preferences(&self)->R<bool>{
         self.transport.isolated_profile(self.account).await
     }
