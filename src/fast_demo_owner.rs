@@ -203,7 +203,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"local_permit_ready":self.state.runtime().demo.each_ref().map(|l|!l.halted&&l.pending.is_none()),"per_asset_product_permit":false,"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.state.runtime().demo.each_ref().map(|l|!l.halted&&l.pending.is_none()),"per_asset_product_permit":false,"durable_intent":true});
         report["execution_matched_paper"]=self.audit.report();
         report
     }
@@ -214,6 +214,10 @@ impl FastOwner{
         // rejected; no POST or reconciliation task is cancelled.
     }
     fn launch_snapshot(&mut self,private:&watch::Receiver<Status>){
+        // Prioritize actual order receipts over redundant diagnostic reads.
+        // Existing in-flight reads finish; new background requests resume
+        // after both local order lanes are resolved.
+        if self.state.runtime().demo.iter().any(|l|l.pending.is_some()){return}
         for i in 0..5{
             if self.refresh[i].is_some()||Instant::now()<self.next_refresh[i]{continue}
             let reader=self.reader.clone();let writer=self.writer.clone();let ws=private.clone();let generation=self.generation;let ep=epoch(*ws.borrow());
@@ -244,6 +248,10 @@ impl FastOwner{
             // Wake pending reconciliation on notifications without hammering
             // the history API while an existing read is running.
             for i in 0..2{self.retry[i]=self.retry[i].min(Instant::now()+Duration::from_millis(100));}
+            let ws=*private.borrow();
+            for i in 0..2{
+                if ws.terminal_hint(i,crate::status::unix_ms()).is_some(){self.retry[i]=Instant::now();}
+            }
         }
         if self.cache.is_some_and(|s|!s.valid(now,ep,self.generation)){self.cache=None;}
         self.audit.sample(now,&latest.borrow());
@@ -293,7 +301,9 @@ impl FastOwner{
                 let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
                 let intent=self.state.runtime().demo[i].pending.clone().ok_or("missing pending intent record")?;
                 let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();let completion=self.completion.clone();
-                self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{let result=reader.pending_evidence_ack(a,&intent,start,ack).await;completion.notify_one();result})));
+                let hint=private.borrow().terminal_hint(i,crate::status::unix_ms()).filter(|h|h.evidence(&intent,ack,start,crate::journal::utc_ns().unwrap_or(0)).is_some());
+                if hint.is_some(){self.metrics.ws_terminal_hints[i]+=1;}
+                self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{let result=reader.pending_evidence_hint(a,&intent,start,ack,hint).await;completion.notify_one();result})));
             }
         }
         let mut updated=false;
