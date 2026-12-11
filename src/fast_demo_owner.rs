@@ -19,6 +19,7 @@ const REFRESH:Duration=Duration::from_millis(1500);
 const FAST_REFRESH:Duration=Duration::from_millis(1250);
 fn group_interval(i:usize)->Duration{if i==1{REFRESH}else{FAST_REFRESH}}
 const RETRY:Duration=Duration::from_millis(500);
+fn reconcile_retry(attempts:u32)->Duration{Duration::from_millis(500u64<<attempts.saturating_sub(1).min(3))}
 fn retry_delay(failures:u32,urgent:bool)->Duration{
     // Keep the bounded background polling cadence for fresh signals or
     // owned exposure; exponential delay is useful only when completely idle.
@@ -187,6 +188,7 @@ impl FastOwner{
     pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
     pub fn product(&self,a:Asset)->Option<Product>{self.reader.known_product(a)}
     pub fn product_ready(&self)->[bool;2]{self.reader.startup_ready()}
+    pub fn lane_permits(&self)->[bool;2]{let ready=self.product_ready();[0,1].map(|i|ready[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none())}
     pub fn paper_settings(&self)->([Option<Product>;2],[Option<u64>;2]){
         let ready=self.product_ready();
         (ASSETS.map(|a|if ready[index(a)]{self.product(a)}else{None}),[0,1].map(|i|self.metrics.post_latency[i].percentile(50)))
@@ -214,7 +216,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":([0,1].map(|i|self.reader.startup_ready()[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none())),"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
         report["execution_matched_paper"]=self.audit.report();
         report
     }
@@ -307,9 +309,9 @@ impl FastOwner{
                         Outcome::Wait=>{self.reconcile_errors[i]=Some("terminal_receipt_or_position_not_verified");crate::demo_diagnostics::emit("reconciliation_wait",json!({"asset":label(a),"client_order_id":e.order.id,"exchange_order_id":e.exchange_order_id,"reason":"terminal_receipt_or_position_not_verified","attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i]}));self.audit.block(i,now,"terminal_receipt_or_position_not_verified");},
                         _=>{self.invalidate();return Ok(Cycle::Halted)}
                     }},
-                    Err(e)=>{let reason=crate::demo_diagnostics::reason(&e.to_string());self.reconcile_errors[i]=Some(reason);self.metrics.reconcile_error[i]+=1;crate::demo_diagnostics::emit("reconciliation_failed",json!({"asset":label(a),"client_order_id":self.state.runtime().demo[i].pending.as_ref().map(|x|x.id.as_str()),"reason":reason,"attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i],"retry_delay_ms":RETRY.as_millis()}));self.audit.block(i,crate::journal::utc_ns()?,"reconciliation_request_or_evidence_failed");},
+                    Err(e)=>{let reason=crate::demo_diagnostics::reason(&e.to_string());self.reconcile_errors[i]=Some(reason);self.metrics.reconcile_error[i]+=1;crate::demo_diagnostics::emit("reconciliation_failed",json!({"asset":label(a),"client_order_id":self.state.runtime().demo[i].pending.as_ref().map(|x|x.id.as_str()),"reason":reason,"attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i],"retry_delay_ms":reconcile_retry(self.reconcile_attempts[i]).as_millis()}));self.audit.block(i,crate::journal::utc_ns()?,"reconciliation_request_or_evidence_failed");},
                 }
-                self.retry[i]=Instant::now()+RETRY;
+                self.retry[i]=Instant::now()+if self.reconcile_errors[i].is_some(){reconcile_retry(self.reconcile_attempts[i])}else{RETRY};
                 println!("DEMO_STAGE asset={} stage=reconcile elapsed_ms={} pending={}",label(a),self.metrics.reconcile_ms[i],self.state.runtime().demo[i].pending.is_some());
             }
             if self.state.runtime().demo[i].halted{return Ok(Cycle::Halted)}
@@ -472,6 +474,7 @@ impl FastOwner{
 #[cfg(test)]mod tests{
     use super::*;
     fn q(bid:i64,ask:i64,t:u64)->crate::Quote{crate::Quote{bid,ask,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1}}
+    #[test]fn reconciliation_backoff_is_bounded(){assert_eq!(reconcile_retry(1),Duration::from_millis(500));assert_eq!(reconcile_retry(2),Duration::from_secs(1));assert_eq!(reconcile_retry(100),Duration::from_secs(4));}
     #[test]fn ioc_retry_is_bounded_to_confirmed_zero_fill_and_fresh_price(){
         use crate::leadlag_execution::OrderEvidence;
         use crate::demo_reconcile::{Evidence,OrderDiagnostics};
