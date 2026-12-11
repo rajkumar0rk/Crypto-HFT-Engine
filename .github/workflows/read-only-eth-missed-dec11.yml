@@ -106,3 +106,5 @@ jobs:
               except urllib.error.HTTPError as e: print('INDEPENDENT_PUBLIC_PROBE',json.dumps({'route':route,'status':e.code,'content_type':e.headers.get_content_type()}))
               except Exception as e: print('INDEPENDENT_PUBLIC_PROBE',json.dumps({'route':route,'error_type':type(e).__name__}))
           PY
+
+# Compare public endpoints from VPS and independent runner before recovery.
