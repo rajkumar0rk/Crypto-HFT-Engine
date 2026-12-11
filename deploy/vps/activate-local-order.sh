@@ -92,6 +92,7 @@ assert local["retry_requires_confirmed_zero_fill"] is True and local["retry_requ
 assert local["retry_budget_recovered"] is True and local["ws_terminal_confirmation_with_rest_fallback"] is True
 assert local["background_reads_deferred_during_orders"] is True
 assert local["independent_product_startup"] is True
+assert local["immutable_receipt_recovery_cache"] is True and local["reconciliation_backoff_max_ms"]==4000
 assert local["product_startup_ready"]==[True,True]
 assert len(local["local_permit_ready"])==2
 assert s["diagnostic_logging"]["enabled"] is True
