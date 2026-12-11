@@ -1,6 +1,6 @@
 //! Demo order payload and stop evidence, shared with mock tests.
 //! Order placement must be performed by a dedicated verified testnet owner.
-use crate::{Quote,leadlag::{Asset,MAX_AGE_NS},leadlag_execution::{Intent,Direction,LOTS,OrderEvidence,Terminal}};
+use crate::{Quote,leadlag::{Asset,Signal,MAX_AGE_NS},leadlag_execution::{Intent,Direction,LOTS,OrderEvidence,Terminal}};
 use serde_json::{Value,json};
 const SCALE:i128=1_000_000;
 pub const SHARED_CAPITAL_MICRO:i64=100_000_000;
@@ -36,16 +36,42 @@ pub struct Product{pub asset:Asset,pub id:u64,pub tick_micro:i64,pub maintenance
 pub struct DemoQuote{pub quote:Quote,pub mark_micro:i64,pub mark_at:u64}
 #[derive(Clone,Debug)]
 pub struct Prepared{pub intent:Intent,pub body:Value,pub limit_micro:i64,pub stop_micro:Option<i64>,pub valid_until_ns:u64,pub reserve_micro:i64}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum SignalPriceSource{DemoBbo,ProductionSignalBbo}
+impl SignalPriceSource{
+    pub fn label(self)->&'static str{match self{Self::DemoBbo=>"demo_bbo",Self::ProductionSignalBbo=>"production_signal_bbo"}}
+}
 impl Product{
     pub fn prepare(self,i:&Intent,d:DemoQuote,now:u64,available_micro:i64)->Option<Prepared>{
-        let q=d.quote;let tick=self.tick_micro as i128;
+        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true)
+    }
+    /// Build a bounded IOC directly from the accepted production signal.
+    /// A fresh Demo BBO/mark is optional, not a separate permission. In its
+    /// absence use the production Delta BBO and its midpoint as a *provisional
+    /// reference*, never as an observed Demo mark or fill. The exchange may
+    /// reject this limit/stop, and actual protection is verified after fill.
+    /// Book depth is not an admission gate: IOC determines executable size.
+    pub fn prepare_signal(self,i:&Intent,s:Signal,d:Option<DemoQuote>,now:u64,available_micro:i64)->Option<(Prepared,SignalPriceSource)>{
+        if s.asset!=self.asset||Signal::new(s.asset,s.binance,s.delta,now).is_none(){return None}
+        let (q,reference,at,source)=match d{
+            Some(d) if d.quote.bid>0&&d.quote.ask>=d.quote.bid&&d.quote.exchange_ns<=d.quote.received_ns&&d.quote.received_ns<=now&&now-d.quote.exchange_ns<=MAX_AGE_NS&&d.mark_micro>0&&d.mark_at<=now&&now-d.mark_at<=MAX_AGE_NS=>
+                (d.quote,d.mark_micro,d.mark_at,SignalPriceSource::DemoBbo),
+            _=>{let q=s.delta;let midpoint=q.bid+(q.ask-q.bid)/2;(q,midpoint,q.exchange_ns,SignalPriceSource::ProductionSignalBbo)}
+        };
+        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false)?;
+        p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(s.delta.exchange_ns).saturating_add(MAX_AGE_NS));
+        if p.valid_until_ns<=now{return None}
+        Some((p,source))
+    }
+    fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool)->Option<Prepared>{
+        let tick=self.tick_micro as i128;
         if self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>LOTS||
            q.bid<=0||q.ask<q.bid||q.exchange_ns>q.received_ns||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||
-           d.mark_micro<=0||d.mark_at>now||now-d.mark_at>MAX_AGE_NS||
+           reference_micro<=0||reference_at>now||now-reference_at>MAX_AGE_NS||
            self.maintenance_ppm==0||self.maintenance_ppm>=100_000||self.fee_gst_ppm>100_000{return None}
         let buy=i.side==Direction::Buy;
         let depth=if buy{q.ask_size}else{q.bid_size};
-        if depth<(i.size as i64)*100_000_000{return None}
+        if require_depth&&depth<(i.size as i64)*100_000_000{return None}
         if i.reduce_only{
             if !((i.before>0&&!buy&&i.size==i.before)||(i.before<0&&buy&&i.size==-i.before)){return None}
         }else if i.before!=0||i.size!=LOTS{return None}
@@ -65,18 +91,18 @@ impl Product{
             reserve_micro=required as i64;
             // Conservative provisional estimate, not exchange liquidation.
             // 0.5% extra cushion; verify exchange-reported liquidation after fill.
-            let r=if buy{limit.max(d.mark_micro as i128)}else{limit.min(d.mark_micro as i128)};
+            let r=if buy{limit.max(reference_micro as i128)}else{limit.min(reference_micro as i128)};
             let m=self.maintenance_ppm as i128;
             let buffer=if self.asset==Asset::Btc{1_000_000}else{200_000};
             let cushion=(r*5+999)/1000+buffer;
             let p=if buy{up(r*(900_000+m)/SCALE+cushion,tick)}
                 else{down(r*(1_100_000-m)/SCALE-cushion,tick)};
-            if p<=0||p>i64::MAX as i128||(buy&&(p>=d.mark_micro as i128||p>=limit))||(!buy&&(p<=d.mark_micro as i128||p<=limit)){return None}
+            if p<=0||p>i64::MAX as i128||(buy&&(p>=reference_micro as i128||p>=limit))||(!buy&&(p<=reference_micro as i128||p<=limit)){return None}
             body["bracket_stop_loss_price"]=json!(decimal(p));
             body["bracket_stop_trigger_method"]=json!("mark_price");
             stop=Some(p as i64);
         }
-        let valid_until=q.exchange_ns.min(d.mark_at).saturating_add(MAX_AGE_NS);
+        let valid_until=q.exchange_ns.min(reference_at).saturating_add(MAX_AGE_NS);
         Some(Prepared{intent:i.clone(),body,limit_micro:limit as i64,stop_micro:stop,valid_until_ns:valid_until,reserve_micro})
     }
     // Native stop must be reduce-only, correct instrument, full owned size,
@@ -135,6 +161,26 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
         assert!(p.prepare(&i(Direction::Buy,0,false),q,MAX_AGE_NS+2,100_000_000).is_none());
         assert!(p.prepare(&i(Direction::Buy,0,false),q,1,1).is_none());
         q.quote.ask_size=1;assert!(p.prepare(&i(Direction::Buy,0,false),q,1,100_000_000).is_none());
+    }
+    #[test]fn signal_payload_does_not_require_demo_market_or_depth(){
+        for (a,px) in [(Asset::Btc,50_000_000_000),(Asset::Eth,2_000_000_000)]{
+            let p=prod(a);let mut d=quote(px);let t=1;
+            let s=Signal::new(a,quote(px+200_000_000).quote,d.quote,t).unwrap();
+            for side in [Direction::Buy,Direction::Sell]{
+                let intent=i(side,0,false);
+                let (fallback,source)=p.prepare_signal(&intent,s,None,t,SHARED_CAPITAL_MICRO).unwrap();
+                assert_eq!(source,SignalPriceSource::ProductionSignalBbo);
+                assert_eq!(fallback.body["time_in_force"],"ioc");
+                assert!(fallback.stop_micro.is_some());
+                d.quote.bid_size=1;d.quote.ask_size=1;
+                assert!(p.prepare(&intent,d,t,SHARED_CAPITAL_MICRO).is_none());
+                let (direct,source)=p.prepare_signal(&intent,s,Some(d),t,SHARED_CAPITAL_MICRO).unwrap();
+                assert_eq!(source,SignalPriceSource::DemoBbo);
+                assert_eq!(direct.limit_micro,fallback.limit_micro);
+                assert!(p.prepare_signal(&intent,s,None,t+MAX_AGE_NS+1,SHARED_CAPITAL_MICRO).is_none());
+                assert!(p.prepare_signal(&intent,s,None,t,1).is_none());
+            }
+        }
     }
     #[test]fn reduce_only_exit_no_new_bracket(){
         let x=prod(Asset::Eth).prepare(&i(Direction::Sell,5,true),quote(2_000_000_000),1,0).unwrap();
