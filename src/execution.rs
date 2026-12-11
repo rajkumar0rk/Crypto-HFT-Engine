@@ -100,7 +100,7 @@ pub fn intent(id:&str,side:Side,price:&str,reduce_only:bool,post_only:bool)->R<S
     Ok(json!({"product_symbol":"BTCUSD","size":1,"side":if side==Side::Long{"buy"}else{"sell"},"order_type":"limit_order","limit_price":price,"time_in_force":if post_only{"gtc"}else{"ioc"},"post_only":post_only,"reduce_only":reduce_only,"client_order_id":id}).to_string())
 }
 fn http_error_status(s:&str)->Option<u16>{
-    s.strip_prefix("testnet HTTP ").and_then(|s|s.split_whitespace().next()).and_then(|s|s.parse::<u16>().ok()).filter(|n|(100..=599).contains(n))
+    s.strip_prefix("testnet HTTP ").and_then(|s|s.split(|c:char|c.is_ascii_whitespace()||c==';').next()).and_then(|s|s.parse::<u16>().ok()).filter(|n|(100..=599).contains(n))
 }
 fn fast_read_retry(method:&Method,elapsed:Duration,error:&str)->bool{
     *method==Method::GET&&elapsed<Duration::from_millis(250)&&
@@ -347,6 +347,8 @@ impl Testnet{
         assert!(read_leverage(&json!({"result":{"product_id":12,"leverage":0}}),12).is_err());
     }
     #[test]fn read_retry_is_bounded_and_never_retries_order_writes(){
+        assert_eq!(http_error_status("testnet HTTP 503 Service Unavailable; reconcile by client id before any retry"),Some(503));
+        assert_eq!(http_error_status("testnet HTTP 503; reconcile by client id before any retry"),Some(503));
         for n in [502,503,504]{
             let e=format!("testnet HTTP {n}; reconcile by client id before any retry");
             assert!(fast_read_retry(&Method::GET,Duration::from_millis(160),&e));
