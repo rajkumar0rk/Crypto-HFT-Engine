@@ -77,6 +77,10 @@ assert local["background_verification"] is True and local["per_asset_product_per
 assert local["background_verification_blocks_order"] is False
 assert local["extra_price_fee_guard"] is False and local["demo_quote_required"] is False
 assert local["payload_prepared_at_signal"] is True and local["parallel_asset_reconciliation"] is True
+assert local["max_ioc_retries"]==1 and local["ioc_price_tolerance_bps"]==5
+assert local["retry_requires_confirmed_zero_fill"] is True and local["retry_requires_fresh_signal_and_demo_price"] is True
+assert local["retry_budget_recovered"] is True and local["ws_terminal_confirmation_with_rest_fallback"] is True
+assert local["background_reads_deferred_during_orders"] is True
 assert len(local["local_permit_ready"])==2
 print("LOCAL_ORDER_ARCHITECTURE_VERIFIED",json.dumps(local))
 assert all("success" in x and "failure" in x for x in p["evidence_groups"])
@@ -121,4 +125,4 @@ try:
 except (OSError,subprocess.SubprocessError):
     print("DEMO_TCP_RTT_UNAVAILABLE")
 PY
-echo "LOCAL_ORDER_ARCHITECTURE_ACTIVE; immutable signal payload to one local durable admission to IOC; optional Demo quote; no extra profit gate; parallel post-order reconciliation; journal preserved"
+echo "LOCAL_ORDER_ARCHITECTURE_ACTIVE; immutable signal payload to one local durable admission to IOC; optional Demo quote; no extra profit gate; parallel post-order reconciliation; bounded zero-fill retry; strict WS terminal proof with REST fallback; journal preserved"
