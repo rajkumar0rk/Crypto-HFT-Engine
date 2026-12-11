@@ -30,6 +30,9 @@ struct Lane{position:Option<Position>,attempt:Option<Attempt>,signals:u64,reject
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 struct State{version:u32,started_ns:u64,lanes:[Lane;2]}
 pub struct Shadow{path:PathBuf,state:State}
+fn rejected(a:Asset,at:u64,decision:Decision,reason:&'static str,now:u64){
+    crate::demo_diagnostics::emit("paper_shadow_rejected",json!({"asset":if a==Asset::Btc{"BTC"}else{"ETH"},"signal_ns":at,"decision":decision,"reason":reason,"elapsed_ms":now.saturating_sub(at)/1_000_000}));
+}
 fn notional(a:Asset,p:i64)->i128{p as i128/if a==Asset::Btc{200}else{20}}
 fn fee(a:Asset,p:i64,ppm:u32)->i128{(notional(a,p)*ppm as i128+999_999)/1_000_000}
 fn decision(s:Signal,d:Option<DemoQuote>,l:Lane)->Option<Decision>{
@@ -66,10 +69,10 @@ impl Shadow{
             let reserved=other.position.map(|p|p.reserve).unwrap_or(0) as i128+other.attempt.filter(|x|x.decision.entry()&&x.limit.is_some()).map(|x|x.reserve).unwrap_or(0) as i128;
             let l=&mut self.state.lanes[i];let product=products[i];
             if let Some(x)=l.attempt{
-                if now>x.expiry{l.rejected+=1;l.attempt=None;continue}
+                if now>x.expiry{rejected(a,x.signal_at,x.decision,if demos[i].is_none(){"demo_quote_unavailable_before_expiry"}else{"fill_observation_expired"},now);l.rejected+=1;l.attempt=None;continue}
                 if now<x.due{continue}
                 let Some(d)=demos[i]else{continue};
-                if x.limit.is_none(){l.rejected+=1;l.attempt=None;continue}
+                if x.limit.is_none(){rejected(a,x.signal_at,x.decision,"missing_simulated_limit",now);l.rejected+=1;l.attempt=None;continue}
                 let q=d.quote;
                 // Use only a quote observed after modeled fill latency.
                 if q.received_ns<x.due||q.exchange_ns>now||now-q.exchange_ns>MAX_AGE_NS{continue}
@@ -77,10 +80,10 @@ impl Shadow{
                 let depth=if x.decision.buy(){q.ask_size}else{q.bid_size};
                 let limit=x.limit.unwrap();
                 let can_fill=depth>=LOTS as i64*100_000_000&&(x.decision.stop()||if x.decision.buy(){px<=limit}else{px>=limit});
-                if !can_fill{l.rejected+=1;l.attempt=None;continue}
+                if !can_fill{rejected(a,x.signal_at,x.decision,if depth<LOTS as i64*100_000_000{"ioc_depth_insufficient"}else{"ioc_limit_not_executable"},now);l.rejected+=1;l.attempt=None;continue}
                 let f=fee(a,px,product.fee_gst_ppm);
                 if x.decision.entry(){
-                    if l.position.is_some()||x.stop<=0{l.rejected+=1;l.attempt=None;continue}
+                    if l.position.is_some()||x.stop<=0{rejected(a,x.signal_at,x.decision,if l.position.is_some(){"paper_position_already_open"}else{"invalid_native_stop"},now);l.rejected+=1;l.attempt=None;continue}
                     l.position=Some(Position{side:if x.decision.buy(){Side::Long}else{Side::Short},price:px,at:now,stop:x.stop,reserve:x.reserve,fee:f});l.entries+=1;
                 }else if let Some(p)=l.position.take(){
                     let gross=if p.side==Side::Long{notional(a,px)-notional(a,p.price)}else{notional(a,p.price)-notional(a,px)};
@@ -94,7 +97,7 @@ impl Shadow{
                 let before=l.position.map(|p|if p.side==Side::Long{LOTS}else{-LOTS}).unwrap_or(0);
                 let intent=Intent{id:"shadow-only".into(),product_id:product.id,side:if d.buy(){Direction::Buy}else{Direction::Sell},size:LOTS,reduce_only:!d.entry(),before};
                 let available=(CAPITAL-reserved).clamp(0,i64::MAX as i128) as i64;
-                let Some((p,_))=product.prepare_signal(&intent,s,demos[i],now,available)else{l.rejected+=1;continue};
+                let Some((p,_))=product.prepare_signal(&intent,s,demos[i],now,available)else{rejected(a,now,d,"signal_payload_invalid_or_insufficient_reservation",now);l.rejected+=1;continue};
                 l.attempt=Some(Attempt{decision:d,signal_at:now,due:now.saturating_add(FILL_NS),expiry:p.valid_until_ns.min(now.saturating_add(MAX_WAIT_NS)),limit:Some(p.limit_micro),stop:p.stop_micro.unwrap_or(0),reserve:p.reserve_micro});
             }}
         }
