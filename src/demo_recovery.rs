@@ -26,60 +26,93 @@ fn product(v:&Value,a:Asset)->R<Product>{
     let fee_gst_ppm=u32::try_from((fee*118+99)/100)?;
     Ok(Product{asset:a,id,tick_micro,maintenance_ppm,fee_gst_ppm})
 }
-pub struct Reader{transport:Testnet,account:u64,products:[Product;2],active_orders:std::cell::Cell<[Option<u64>;2]>,market_state:std::cell::Cell<[(&'static str,u64);2]>}
+pub struct Reader{transport:Testnet,account:u64,products:std::cell::Cell<[Option<Product>;2]>,ids:[u64;2],startup_ready:std::cell::Cell<[bool;2]>,active_orders:std::cell::Cell<[Option<u64>;2]>,market_state:std::cell::Cell<[(&'static str,u64);2]>}
 impl Reader{
     pub(crate) fn latency_report(&self)->Value{self.transport.latency_report()}
-    pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,[self.products[0].id,self.products[1].id])}
+    pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,self.ids)}
     pub(crate) fn active_order_ids(&self)->[Option<u64>;2]{self.active_orders.get()}
     pub(crate) fn market_state(&self)->[(&'static str,u64);2]{self.market_state.get()}
     async fn product_status(&self,a:Asset,transport:&Testnet)->R<(&'static str,u64)>{
         let begin=crate::journal::utc_ns()?;
         let symbol=if a==Asset::Btc{"BTCUSD"}else{"ETHUSD"};
-        let reply=transport.request(Method::GET,&format!("/v2/products/{symbol}"),"","").await.map_err(|_|"product_status_request_failed")?;
+        let reply=transport.product_details(symbol).await.map_err(|_|"product_status_request_failed")?;
         let v=result(&reply)?;
         let p=product(v,a)?;
-        let old=self.products[index(a)];
-        if p.id!=old.id||p.tick_micro!=old.tick_micro||p.maintenance_ppm!=old.maintenance_ppm||p.fee_gst_ppm!=old.fee_gst_ppm{return Err("Demo product terms changed".into())}
+        let i=index(a);
+        let mut ready=self.startup_ready.get();
+        let mut products=self.products.get();
+        let changed=p.id!=self.ids[i]||products[i].is_some_and(|old|p.tick_micro!=old.tick_micro||p.maintenance_ppm!=old.maintenance_ppm||p.fee_gst_ppm!=old.fee_gst_ppm);
+        if changed{ready[i]=false;self.startup_ready.set(ready);return Err("Demo product terms changed".into())}
+        if !ready[i]{
+            let l=transport.request(Method::GET,&format!("/v2/products/{}/orders/leverage",p.id),"","").await.map_err(|_|"startup_writer_leverage_request_failed")?;
+            if read_leverage(&l,p.id)?!=10.0{return Err("Demo leverage changed".into())}
+            // The two async lane tasks may have updated the other cell
+            // while this lane awaited leverage; merge only our own slot.
+            products=self.products.get();ready=self.startup_ready.get();
+            products[i]=Some(p);ready[i]=true;self.products.set(products);self.startup_ready.set(ready);
+            crate::demo_diagnostics::emit("product_lane_initialized",json!({"asset":symbol,"product_id":p.id,"leverage":10}));
+        }
         Ok((demo_trading_status(v),begin))
     }
-    pub(crate) fn product_for(&self,a:Asset)->Product{self.products[index(a)]}
+    pub(crate) fn product_for(&self,a:Asset)->Product{self.products.get()[index(a)].expect("legacy reader requires verified products")}
+    pub(crate) fn known_product(&self,a:Asset)->Option<Product>{self.products.get()[index(a)]}
+    pub(crate) fn startup_ready(&self)->[bool;2]{self.startup_ready.get()}
+    fn require_product(&self,a:Asset)->R<Product>{self.known_product(a).ok_or_else(||"product_lane_uninitialized".into())}
     pub(crate) async fn available_micro(&self)->R<i64>{
         let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await.map_err(|_|"wallet_request_failed")?;
         Ok(demo_reconcile::wallet(&w,self.account)?/100)
     }
     pub(crate) async fn pending_evidence(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64)->R<demo_reconcile::Evidence>{
-        demo_reconcile::reconcile(&self.transport,self.account,self.products[index(a)],i,start).await
+        demo_reconcile::reconcile(&self.transport,self.account,self.require_product(a)?,i,start).await
     }
     pub(crate) async fn pending_evidence_ack(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>)->R<demo_reconcile::Evidence>{
-        demo_reconcile::reconcile_ack(&self.transport,self.account,self.products[index(a)],i,start,ack).await
+        demo_reconcile::reconcile_ack(&self.transport,self.account,self.require_product(a)?,i,start,ack).await
     }
     pub(crate) async fn pending_evidence_hint(&self,a:Asset,i:&crate::leadlag_execution::Intent,start:u64,ack:Option<u64>,hint:Option<crate::demo_private::TerminalHint>)->R<demo_reconcile::Evidence>{
-        demo_reconcile::reconcile_ack_hint(&self.transport,self.account,self.products[index(a)],i,start,ack,hint).await
+        demo_reconcile::reconcile_ack_hint(&self.transport,self.account,self.require_product(a)?,i,start,ack,hint).await
     }
     async fn preferences(&self)->R<bool>{
         self.transport.isolated_profile(self.account).await
     }
-    pub async fn connect()->R<Self>{
+    async fn authenticated_transport()->R<(Testnet,u64)>{
         if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("explicit Demo endpoint required".into())}
         let id=|k:&str|->R<u64>{std::env::var(k).ok().and_then(|x|x.parse().ok()).filter(|x|*x>0).ok_or_else(||"invalid expected account identity".into())};
         let account=id("EXPECTED_DELTA_ACCOUNT_ID")?;let main=id("EXPECTED_DELTA_MAIN_ACCOUNT_ID")?;let other=id("EXPECTED_DELTA_OTHER_ACCOUNT_ID")?;
         if account==main||account==other||main==other{return Err("account isolation mismatch".into())}
         let t=Testnet::new(std::env::var("DELTA_DEMO_API_KEY").map_err(|_|"missing Demo key")?,std::env::var("DELTA_DEMO_API_SECRET").map_err(|_|"missing Demo secret")?)?;
         if !t.isolated_profile(account).await.map_err(|_|"startup_reader_profile_request_failed")?{return Err("account profile is not isolated".into())}
-        let b=t.request(Method::GET,"/v2/products/BTCUSD","","").await.map_err(|_|"startup_reader_btc_product_request_failed")?;
-        let e=t.request(Method::GET,"/v2/products/ETHUSD","","").await.map_err(|_|"startup_reader_eth_product_request_failed")?;
+        Ok((t,account))
+    }
+    pub async fn connect()->R<Self>{
+        let (t,account)=Self::authenticated_transport().await?;
+        let (b,e)=tokio::try_join!(
+            async{t.product_details("BTCUSD").await.map_err(|_|"startup_reader_btc_product_request_failed")},
+            async{t.product_details("ETHUSD").await.map_err(|_|"startup_reader_eth_product_request_failed")}
+        )?;
         let products=[product(result(&b)?,Asset::Btc)?,product(result(&e)?,Asset::Eth)?];
-        if products[0].id==products[1].id{return Err("product collision".into())}
-        Ok(Self{transport:t,account,products,active_orders:std::cell::Cell::new([None;2]),market_state:std::cell::Cell::new([("unknown",0);2])})
+        let ids=products.map(|p|p.id);
+        if ids[0]==ids[1]{return Err("product collision".into())}
+        Ok(Self::with_products(t,account,ids,products.map(Some),[true;2]))
+    }
+    // Fast owner loads identity from its existing journal, authenticates the
+    // shared account, then initializes each asset independently in background.
+    pub(crate) async fn connect_fast(dir:&Path)->R<Self>{
+        let (expected,ids)=DurableRuntime::existing_identity(dir)?;
+        let (t,account)=Self::authenticated_transport().await?;
+        if expected!=account{return Err("account identity collision".into())}
+        Ok(Self::with_products(t,account,ids,[None;2],[false;2]))
+    }
+    fn with_products(transport:Testnet,account:u64,ids:[u64;2],products:[Option<Product>;2],startup_ready:[bool;2])->Self{
+        Self{transport,account,ids,products:std::cell::Cell::new(products),startup_ready:std::cell::Cell::new(startup_ready),active_orders:std::cell::Cell::new([None;2]),market_state:std::cell::Cell::new([("unknown",0);2])}
     }
     async fn position(&self,a:Asset)->R<i32>{
-        let p=self.products[index(a)];
+        let p=self.require_product(a)?;
         demo_reconcile::position(&self.transport.request(Method::GET,"/v2/positions",&format!("?product_id={}",p.id),"").await?)
     }
     // Both assets share the same account-level profile and wallet reads.
     // The position checks still bracket each asset's risk evidence.
     async fn position_snapshot(&self,a:Asset)->R<(i32,bool,bool)>{
-        let p=self.products[index(a)];
+        let p=self.require_product(a)?;
         let leverage_path=format!("/v2/products/{}/orders/leverage",p.id);
         let margin_query=format!("?product_ids={}",p.id);
         let order_query=format!("?product_ids={}&state=open,pending&page_size=100",p.id);
@@ -126,14 +159,14 @@ impl Reader{
         self.market_state.set([("unknown",0);2]);
         self.active_orders.set([None;2]);
         let begin=crate::journal::utc_ns()?;
-        let ids=[self.products[0].id,self.products[1].id];
+        let ids=self.ids;
         let mq=format!("?product_ids={},{}",ids[0],ids[1]);
         let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
         tokio::time::timeout(std::time::Duration::from_nanos(crate::leadlag::MAX_AGE_NS),async{
             let (actual,(m,o))=tokio::try_join!(self.positions_pair(),self.risk_pair(ids,&mq,&oq))?;
             if actual!=[0,0]{return Err("flat_snapshot_unexpected_exposure".into())}
             for i in 0..2{
-                demo_reconcile::protection(&m[i],&o[i],self.products[i],self.account,0)
+                demo_reconcile::protection(&m[i],&o[i],self.require_product([Asset::Btc,Asset::Eth][i])?,self.account,0)
                     .map_err(|_|"position_protection_evidence_invalid")?;
             }
             if self.positions_pair().await?!=actual{return Err("position_changed_during_snapshot".into())}
@@ -146,12 +179,12 @@ impl Reader{
     // combines only same-epoch, same-generation evidence younger than 2s.
     pub(crate) async fn config_snapshot(&self)->R<([bool;2],u64)>{
         let begin=crate::journal::utc_ns()?;
-        let lp=self.products.map(|p|format!("/v2/products/{}/orders/leverage",p.id));
+        let lp=self.ids.map(|id|format!("/v2/products/{id}/orders/leverage"));
         let (isolated,l0,l1)=tokio::try_join!(
             async{self.preferences().await.map_err(|_|"isolated_profile_failed")},
             async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed")},
             async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed")})?;
-        let verified=[isolated&&read_leverage(&l0,self.products[0].id)?==10.0,isolated&&read_leverage(&l1,self.products[1].id)?==10.0];
+        let verified=[isolated&&read_leverage(&l0,self.ids[0])?==10.0,isolated&&read_leverage(&l1,self.ids[1])?==10.0];
         if !verified.iter().all(|v|*v){return Err("account_configuration_not_verified".into())}
         check_snapshot_age(begin,crate::journal::utc_ns()?)?;
         Ok((verified,begin))
@@ -163,7 +196,7 @@ impl Reader{
     pub(crate) async fn market_snapshot(&self,a:Asset,transport:&Testnet)->R<(&'static str,u64)>{self.product_status(a,transport).await}
     pub(crate) async fn risk_snapshot(&self,flat_hint:bool)->R<([i32;2],[bool;2],[Option<u64>;2],u64)>{
         let begin=crate::journal::utc_ns()?;
-        let ids=self.products.map(|p|p.id);
+        let ids=self.ids;
         let mq=format!("?product_ids={},{}",ids[0],ids[1]);
         let oq=format!("?product_ids={},{}&state=open,pending&page_size=100",ids[0],ids[1]);
         let (actual,(m,o))=if flat_hint{
@@ -178,7 +211,7 @@ impl Reader{
         };
         let mut protected=[false;2];let mut active=[None;2];
         for i in 0..2{
-            protected[i]=demo_reconcile::protection(&m[i],&o[i],self.products[i],self.account,actual[i]).map_err(|_|"position_protection_evidence_invalid")?;
+            protected[i]=demo_reconcile::protection(&m[i],&o[i],self.require_product([Asset::Btc,Asset::Eth][i])?,self.account,actual[i]).map_err(|_|"position_protection_evidence_invalid")?;
             let rows=o[i]["result"].as_array().ok_or("position_protection_evidence_invalid")?;
             if rows.len()>1{return Err("position_protection_evidence_invalid".into())}
             if let Some(row)=rows.first(){active[i]=Some(row["id"].as_u64().or_else(||row["id"].as_str()?.parse().ok()).filter(|id|*id>0).ok_or("position_protection_evidence_invalid")?);}
@@ -203,7 +236,7 @@ impl Reader{
     /// no order submission, and no release on uncertain exchange evidence.
     pub async fn recover_existing(&self,dir:&Path)->R<Value>{
         if !dir.join("00000000000000000000.state.json").is_file(){return Err("existing Demo journal required; no account state initialized".into())}
-        let mut d=DurableRuntime::open(dir,self.account,[self.products[0].id,self.products[1].id])?;
+        let mut d=DurableRuntime::open(dir,self.account,self.ids)?;
         let mut rows=Vec::new();
         for a in [Asset::Btc,Asset::Eth]{
             let i=index(a);let mut outcome="no_pending";
