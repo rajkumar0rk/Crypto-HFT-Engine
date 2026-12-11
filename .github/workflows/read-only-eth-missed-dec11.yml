@@ -36,6 +36,7 @@ jobs:
           a=p.get('execution_matched_paper',{})
           emit('CURRENT_STATUS',{k:s.get(k) for k in ('state','updated_ns','orders_enabled','write_armed','diagnostic','lanes','signal_ipc_age_ms')})
           emit('LOGGER',s.get('diagnostic_logging'))
+          emit('LOCAL_PERMITS',p.get('local_order_path'))
           emit('WS_HEALTH',{k:s.get(k) for k in ('private_ws_authenticated','private_ws_ready','private_ws_diagnostic','private_ws_order_shape_mask','private_ws_order_sequence_verified','private_ws_order_snapshot_seen','ws_order_state_matched','ws_continuous_healthy_ms')})
           emit('HTTP_METRICS',{k:p.get(k) for k in ('http_reader_latency','http_writer_latency')})
           emit('EVIDENCE_GROUPS',p.get('evidence_groups'))
@@ -56,33 +57,12 @@ jobs:
                   row=json.loads(path.read_text()); e=row.get('event',{}); records.append({k:e.get(k) for k in ('kind','asset','id','admitted_ns','outcome') if k in e})
               except (OSError,ValueError): pass
           emit('JOURNAL_RECENT',records[-50:])
-          # Read-only signed probes; never print credentials, bodies, account
-          # identifiers or query responses. Same pinned India Demo endpoint.
-          import urllib.request,urllib.error,hmac,hashlib,subprocess
-          pid=subprocess.check_output(['systemctl','--user','show','crypto-hft-engine-demo-execution.service','-p','MainPID','--value'],text=True).strip()
-          env=dict(x.split(b'=',1) for x in pathlib.Path('/proc',pid,'environ').read_bytes().split(b'\0') if b'=' in x)
-          base='https://cdn-ind.testnet.deltaex.org'
-          assert env[b'DELTA_BASE_URL'].decode()==base
-          ids=json.loads(sorted(d.glob('*.state.json'))[-1].read_text())['products']
-          queries=[('wallet','/v2/wallet/balances',''),('margin_all','/v2/positions/margined',''),('margin_pair','/v2/positions/margined',f'?product_ids={ids[0]},{ids[1]}'),('margin_btc','/v2/positions/margined',f'?product_ids={ids[0]}'),('margin_eth','/v2/positions/margined',f'?product_ids={ids[1]}'),('orders_all','/v2/orders','?state=open,pending&page_size=100'),('orders_pair','/v2/orders',f'?product_ids={ids[0]},{ids[1]}&state=open,pending&page_size=100')]
-          for name,path,query in queries:
-              ts=str(int(time.time()))
-              sig=hmac.new(env[b'DELTA_DEMO_API_SECRET'],('GET'+ts+path+query).encode(),hashlib.sha256).hexdigest()
-              req=urllib.request.Request(base+path+query,headers={'api-key':env[b'DELTA_DEMO_API_KEY'].decode(),'signature':sig,'timestamp':ts,'Accept':'application/json','User-Agent':'crypto-hft-testnet'})
-              try:
-                  with urllib.request.urlopen(req,timeout=4) as resp:
-                      raw=resp.read(1024*1024)
-                      v=json.loads(raw)
-                      emit('READ_PROBE',{'name':name,'status':resp.status,'success':v.get('success') is True,'result_type':type(v.get('result')).__name__})
-              except urllib.error.HTTPError as e: emit('READ_PROBE',{'name':name,'status':e.code,'content_type':e.headers.get_content_type()})
-              except Exception as e: emit('READ_PROBE',{'name':name,'error_type':type(e).__name__})
-              time.sleep(.25)
           print('STATUS_AGE_SECONDS',round((time.time_ns()-s['updated_ns'])/1e9,2))
           PY
           systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID
           cat "$HOME/.local/share/crypto-hft-engine/DEMO_EXECUTION_COMMIT"
-          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 15:43:00 UTC' --no-pager -o cat | grep -E '^DEMO_EXECUTION_STARTUP|^DEMO_EXECUTION_FAILED|^DEMO_DIAGNOSTICS' | tail -30 || true
-          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 15:43:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=' | tail -80 || true
+          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 16:20:00 UTC' --no-pager -o cat | grep -E '^DEMO_EXECUTION_STARTUP|^DEMO_EXECUTION_FAILED|^DEMO_DIAGNOSTICS' | tail -30 || true
+          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 16:20:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=' | tail -80 || true
           REMOTE
 
 # Read-only follow-up audit at 14:40 IST, December 11.
@@ -94,3 +74,5 @@ jobs:
 # Probe public Demo product routes without credentials or writes.
 
 # Audit restored deployment for authenticated read failures and order validation.
+
+# Inspect installed PR7 binary and independent product readiness after activation timeout.
