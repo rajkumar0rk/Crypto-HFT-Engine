@@ -24,9 +24,19 @@ env=dict(x.split(b"=",1) for x in pathlib.Path("/proc",pid,"environ").read_bytes
 assert env.get(b"DELTA_BASE_URL")==b"https://cdn-ind.testnet.deltaex.org"
 assert env.get(b"HFT_DEMO_WRITE")==b"YES"
 s=json.loads((r/"data/demo-execution-status.json").read_text())
-assert s["mode"]=="demo_execution" and s["write_armed"] is True
+assert s["mode"]=="demo_execution"
 assert 0<=time.time_ns()-s.get("status_heartbeat_ns",s["updated_ns"])<30_000_000_000
-assert all(x["owned_lots"]==0 and not x["pending"] and not x["halted"] for x in s["lanes"]), "existing positions or pending order: defer restart"
+if s["state"] in ("connecting","startup_retry","startup_failed"):
+    # A failed startup is not an armed trading loop. Require explicit Demo
+    # environment above, no order permission and the existing flat journal.
+    assert s["orders_enabled"] is False
+    rows=sorted((r/"data/demo-execution-journal").glob("*.state.json"))
+    assert rows
+    lanes=json.loads(rows[-1].read_text())["state"]["demo"]
+    assert len(lanes)==2 and all(x["owned"]==0 and x["pending"] is None and not x["halted"] for x in lanes), "startup journal not flat"
+else:
+    assert s["write_armed"] is True
+    assert all(x["owned_lots"]==0 and not x["pending"] and not x["halted"] for x in s["lanes"]), "existing positions or pending order: defer restart"
 print("DEMO_CONCURRENT_RESTART_PREFLIGHT",s["state"])
 PY
 backup="$root/backup-concurrent-demo-$run"
@@ -81,6 +91,8 @@ assert local["max_ioc_retries"]==1 and local["ioc_price_tolerance_bps"]==5
 assert local["retry_requires_confirmed_zero_fill"] is True and local["retry_requires_fresh_signal_and_demo_price"] is True
 assert local["retry_budget_recovered"] is True and local["ws_terminal_confirmation_with_rest_fallback"] is True
 assert local["background_reads_deferred_during_orders"] is True
+assert local["independent_product_startup"] is True
+assert local["product_startup_ready"]==[True,True]
 assert len(local["local_permit_ready"])==2
 assert s["diagnostic_logging"]["enabled"] is True
 assert s["diagnostic_logging"]["dropped"]==0 and s["diagnostic_logging"]["write_failures"]==0
@@ -97,14 +109,15 @@ assert p["snapshot_refresh_min_ms"]==1250 and p["snapshot_max_age_ms"]==2000 and
 assert all("unknown_reasons" in a["paper"] and "zero_fill_exchange_reasons" in a["exchange"] for a in m["assets"])
 assert all("missed_reasons" in a and "paper" in a and "exchange" in a and "agreement" in a for a in m["assets"])
 print("EXECUTION_MATCH_VERIFIED",json.dumps(m))
-assert "product" in p["http_writer_latency"] and "positions" in p["http_reader_latency"]
+assert "product_catalog" in p["http_writer_latency"] and "positions" in p["http_reader_latency"]
 assert all("submit_task_latency" in x and "entry_freshness_budget_ms" in x for x in p["assets"])
 assert "snapshot_age_ms" in p
 assert all(type(a) is int and 0<=a<=500 for a in s["signal_ipc_age_ms"])
 assert s["state"] in ("ready_no_intent","submitted_not_fill","reconciled","unknown_reconcile")
 assert all(not l["halted"] for l in s["lanes"])
 assert s["latency_paper_shadow"]["mode"]=="counterfactual_demo_bbo_paper"
-assert s["latency_paper_shadow"]["execution_model"]=="direct_signal_payload_v2"
+assert s["latency_paper_shadow"]["execution_model"]=="direct_signal_payload_v3"
+assert len(s["latency_paper_shadow"]["fill_delay_ms"])==2
 assert s["latency_paper_shadow"]["verification_delay_ms"]==0
 print("CONCURRENT_DEMO_RUNTIME_VERIFIED",json.dumps({k:s[k] for k in ("state","orders_enabled","diagnostic","execution_pipeline","latency_paper_shadow","lanes")}))
 PY
