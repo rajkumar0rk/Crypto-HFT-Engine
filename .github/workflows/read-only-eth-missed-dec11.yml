@@ -36,6 +36,8 @@ jobs:
           a=p.get('execution_matched_paper',{})
           emit('CURRENT_STATUS',{k:s.get(k) for k in ('state','updated_ns','orders_enabled','write_armed','diagnostic','lanes','signal_ipc_age_ms')})
           emit('LOGGER',s.get('diagnostic_logging'))
+          emit('WS_HEALTH',{k:s.get(k) for k in ('private_ws_authenticated','private_ws_ready','private_ws_diagnostic','private_ws_order_shape_mask','private_ws_order_sequence_verified','private_ws_order_snapshot_seen','ws_order_state_matched','ws_continuous_healthy_ms')})
+          emit('HTTP_METRICS',{k:p.get(k) for k in ('http_reader_latency','http_writer_latency')})
           emit('EVIDENCE_GROUPS',p.get('evidence_groups'))
           logs=r/'demo-diagnostics.jsonl'
           if logs.is_file():
@@ -54,27 +56,12 @@ jobs:
                   row=json.loads(path.read_text()); e=row.get('event',{}); records.append({k:e.get(k) for k in ('kind','asset','id','admitted_ns','outcome') if k in e})
               except (OSError,ValueError): pass
           emit('JOURNAL_RECENT',records[-50:])
-          import urllib.request,urllib.error
-          ids=json.loads(sorted(d.glob('*.state.json'))[-1].read_text())['products']
-          base='https://cdn-ind.testnet.deltaex.org'
-          for route in ['/v2/products/BTCUSD','/v2/products/ETHUSD',*[f'/v2/products/{i}' for i in ids],'/v2/products?contract_types=perpetual_futures&page_size=100']:
-              try:
-                  req=urllib.request.Request(base+route,headers={'Accept':'application/json','User-Agent':'crypto-hft-testnet'})
-                  with urllib.request.urlopen(req,timeout=4) as resp:
-                      raw=resp.read(1024*1024); info={'route':route,'status':resp.status,'content_type':resp.headers.get_content_type(),'bytes':len(raw)}
-                      try:
-                          v=json.loads(raw);rows=v.get('result',[]);rows=rows if isinstance(rows,list) else [rows]
-                          info['products']=[{k:x.get(k) for k in ('id','symbol','state','trading_status','contract_value','tick_size','maintenance_margin','taker_commission_rate')} for x in rows if isinstance(x,dict) and x.get('symbol') in ('BTCUSD','ETHUSD')]
-                      except ValueError: info['json']=False
-                      emit('PRODUCT_PROBE',info)
-              except urllib.error.HTTPError as e: emit('PRODUCT_PROBE',{'route':route,'status':e.code,'content_type':e.headers.get_content_type()})
-              except Exception as e: emit('PRODUCT_PROBE',{'route':route,'error_type':type(e).__name__})
           print('STATUS_AGE_SECONDS',round((time.time_ns()-s['updated_ns'])/1e9,2))
           PY
           systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID
           cat "$HOME/.local/share/crypto-hft-engine/DEMO_EXECUTION_COMMIT"
-          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 15:03:00 UTC' --no-pager -o cat | grep -E '^DEMO_EXECUTION_STARTUP|^DEMO_EXECUTION_FAILED|^DEMO_DIAGNOSTICS' | tail -30 || true
-          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 15:03:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=' | tail -80 || true
+          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 15:43:00 UTC' --no-pager -o cat | grep -E '^DEMO_EXECUTION_STARTUP|^DEMO_EXECUTION_FAILED|^DEMO_DIAGNOSTICS' | tail -30 || true
+          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-11 15:43:00 UTC' --no-pager -o cat | grep '^DEMO_STAGE asset=' | tail -80 || true
           REMOTE
 
 # Read-only follow-up audit at 14:40 IST, December 11.
@@ -84,3 +71,5 @@ jobs:
 # Read-only follow-up audit after bounded retry deployment at 19:13 IST.
 
 # Probe public Demo product routes without credentials or writes.
+
+# Audit restored deployment for authenticated read failures and order validation.
