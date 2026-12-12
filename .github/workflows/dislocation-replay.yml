@@ -65,7 +65,14 @@ jobs:
           r=json.load(open(sys.argv[1]))
           assert r['checksums_verified'] is True and len(r['strategies'])==20
           assert all(a['strategy_version']=='dislocation-convergence-v2' and not a['live_orders'] for a in r['strategies'])
-          print('REPLAY_COVERAGE',json.dumps({k:v for k,v in r.items() if k!='strategies'}))
+          print('REPLAY_COVERAGE',json.dumps({k:v for k,v in r.items() if k not in ('strategies','entry_diagnostics')}))
+          d=r['entry_diagnostics']
+          assert d['delta_evaluations']==d['common_view_ready']+sum(d['common_first_rejection'].values())
+          print('GATE_COMMON',json.dumps({k:v for k,v in d.items() if k not in ('strategy_gates','original_leadlag')}))
+          print('ORIGINAL_LEADLAG',json.dumps(d['original_leadlag']))
+          for g in d['strategy_gates']:
+              assert d['common_view_ready']==g['all_pass']+sum(g['first_rejection'].values())
+              print('GATE_STRATEGY',json.dumps(g))
           for a in r['strategies']:
               print('REPLAY_RESULT',json.dumps({k:a.get(k) for k in ('strategy','mode','entries','closed','wins','net_micro','fees_micro','unresolved','max_drawdown_usd','signals','state')}))
           PY
