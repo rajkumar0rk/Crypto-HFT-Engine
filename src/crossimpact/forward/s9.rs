@@ -51,16 +51,19 @@ impl Style{
 pub(super) struct Variant{
     style:Style,pub account:Account,
     #[serde(skip)] learner:Learner,#[serde(skip)] residual_sq:f64,#[serde(skip)] residual_n:u64,
+    #[serde(skip)] pending_forecasts:BTreeMap<u64,f64>,#[serde(skip)] last_delta:Option<Quote>,
     #[serde(default)] exit_order:Option<Resting>,#[serde(default)] exit_ready:Option<u64>,
+    #[serde(default)] exit_intent:Option<(u64,i64)>,#[serde(default)] exit_reason:Option<String>,
     #[serde(default)] target_bps:f64,#[serde(default)] repriced:bool,
 }
 pub(super) fn variants()->Vec<Variant>{
     [Style::MakerExit,Style::Target,Style::Trailing,Style::Confidence,Style::Reprice,Style::Hold60,Style::Hold120,Style::Hold600,Style::FastLearning,Style::SlowLearning,Style::Volatility,Style::DeltaOnly].into_iter().map(Variant::new).collect()
 }
 impl Variant{
-    fn new(style:Style)->Self{Self{style,account:Account::new(Mode::MakerEntry),learner:Learner::new(Kind::Reversion),residual_sq:0.0,residual_n:0,exit_order:None,exit_ready:None,target_bps:0.0,repriced:false}}
-    pub fn reset_market(&mut self){self.learner=Learner::new(Kind::Reversion);self.residual_sq=0.0;self.residual_n=0;self.account.gap();self.exit_order=None;self.exit_ready=None;}
-    fn gap(&mut self){self.learner.gap();self.account.gap();self.exit_order=None;self.exit_ready=None;}
+    fn new(style:Style)->Self{Self{style,account:Account::new(Mode::MakerEntry),learner:Learner::new(Kind::Reversion),residual_sq:0.0,residual_n:0,pending_forecasts:BTreeMap::new(),last_delta:None,exit_order:None,exit_ready:None,exit_intent:None,exit_reason:None,target_bps:0.0,repriced:false}}
+    pub fn reset_market(&mut self){self.learner=Learner::new(Kind::Reversion);self.residual_sq=0.0;self.residual_n=0;self.gap();}
+    fn gap(&mut self){self.learner.gap();self.pending_forecasts.clear();self.last_delta=None;self.account.gap();self.exit_order=None;self.exit_ready=None;self.exit_intent=None;self.exit_reason=None;}
+    pub fn feed_regression(&mut self,v:Venue){if v==Venue::Delta||self.style!=Style::DeltaOnly{self.gap();}}
     fn predict_signal(&mut self,at:u64,q:Quote,x:[f64;N],coeff:[f64;N],labels:u64,confidence:Option<f64>){
         let f=predict(&coeff,&x);
         let threshold=(q.ask-q.bid)as f64/q.mid()as f64*10000.0+(MAKER_FEE+FEE+2.0*SLIP)*10000.0+BUFFER_BPS;
@@ -72,6 +75,7 @@ impl Variant{
         if self.account.signals>before{
             self.target_bps=f.abs();self.repriced=false;
             self.account.evidence.signal(at,q,side,f,threshold,&coeff,&x,labels);
+            if let Some(rmse)=confidence{self.account.evidence.event("confidence",at,json!({"prequential_rmse_bps":rmse}));}
         }
     }
     pub fn shared_sample(&mut self,at:u64,q:Quote,x:[f64;N],base:&Learner){
@@ -80,7 +84,7 @@ impl Variant{
             // Different hold horizons are trained against their own matured
             // labels, not against a reused 300-second outcome.
             let l=&mut self.learner;l.last_features=at;l.evaluations+=1;
-            if l.pending.len()<128{let mut t=Trial::for_kind(at,x,q,Kind::Reversion);t.hold_ns=self.style.hold();l.pending.push_back(t);}
+            if l.pending.len()<128{let mut t=Trial::for_kind(at,x,q,Kind::Reversion);t.hold_ns=self.style.hold();l.pending.push_back(t);if self.style==Style::Confidence{if let Some(b)=l.coeff{self.pending_forecasts.insert(at,predict(&b,&x));}}}
             if l.fresh(at){if let Some(b)=l.coeff{let n=l.labels;let rmse=(self.residual_n>=100).then(||(self.residual_sq/self.residual_n as f64).sqrt());self.predict_signal(at,q,x,b,n,rmse);}}
         }else if base.fresh(at){if let Some(b)=base.coeff{self.predict_signal(at,q,x,b,base.labels,None)}}
     }
@@ -89,9 +93,10 @@ impl Variant{
         for (i,t) in self.learner.pending.iter_mut().enumerate(){if let Some(r)=t.advance(q){done.push((i,r));}}
         for (i,_) in done.iter().rev(){self.learner.pending.remove(*i);}
         for (_,r) in done{
+            let prediction=self.pending_forecasts.remove(&r.trial.start);
             let Some(y)=r.label()else{continue};if !y.is_finite(){continue}
             let l=&mut self.learner;
-            if let Some(b)=l.coeff{let err=y-predict(&b,&r.trial.x);self.residual_sq+=err*err;self.residual_n+=1;}
+            if let Some(f)=prediction{let err=y-f;self.residual_sq+=err*err;self.residual_n+=1;}
             let decay=self.style.decay();
             for i in 0..N{l.b[i]=l.b[i]*decay+r.trial.x[i]*y;for j in 0..N{l.a[i][j]=l.a[i][j]*decay+r.trial.x[i]*r.trial.x[j];}}
             l.labels+=1;l.last_label=r.end;
@@ -122,26 +127,40 @@ impl Variant{
             let px=if p.side>0{q.bid as f64*(1.0-SLIP)}else{q.ask as f64*(1.0+SLIP)};
             let net_bps=((px-p.entry_price)*p.side as f64-p.entry_fee*1e9-px*FEE)/p.entry_price*10000.0;
             let hold=self.style.hold();let timed=at>=p.entry_at.saturating_add(hold);
-            if self.style==Style::MakerExit&&timed&&self.exit_ready.is_none()&&!a.gap_exit&&at/FUNDING==at.saturating_add(MAKER_WAIT+2*SEC)/FUNDING{
-                if self.exit_order.is_none(){let side=if p.side>0{Side::Short}else{Side::Long};let limit=if p.side>0{q.ask}else{q.bid};
-                    // Begin resting only after the configured arrival delay.
-                    if at>=p.entry_at.saturating_add(hold+LATENCY){self.exit_order=Resting::activate(side,limit,q,at+MAKER_WAIT,0,0);}
-                }
-                if let Some(r)=self.exit_order{
-                    let same=if p.side>0{q.ask==r.price}else{q.bid==r.price};
-                    if same&&at<=r.expires{return}
-                    self.exit_order=None;self.exit_ready=Some(at+LATENCY);
-                }else{return}
-            }
             let target=self.style==Style::Target&&net_bps>= (self.target_bps-9.26).max(1.0);
             let peak_bps=a.evidence.mfe*1e6/p.entry_price*10000.0-(MAKER_FEE+FEE)*10000.0;
             let trail=self.style==Style::Trailing&&peak_bps>=5.0&&net_bps<=peak_bps-3.0;
             let stop=net_bps<=-25.0;
-            let due=timed||target||trail||stop||a.gap_exit;
-            if due&&self.exit_ready.is_none(){self.exit_ready=Some(at+LATENCY);self.exit_order=None;}
+            let funding_near=at/FUNDING!=at.saturating_add(MAKER_WAIT+2*SEC)/FUNDING;
+            if self.style==Style::MakerExit&&timed&&self.exit_ready.is_none()&&!a.gap_exit&&!stop&&!funding_near{
+                if self.exit_intent.is_none()&&self.exit_order.is_none(){
+                    let limit=if p.side>0{q.ask}else{q.bid};
+                    self.exit_intent=Some((at+LATENCY,limit));
+                    a.evidence.event("maker_exit_signal",at,json!({"limit":limit,"quote":q}));return
+                }
+                if let Some((ready,limit))=self.exit_intent{
+                    if at<ready{return}
+                    self.exit_intent=None;
+                    let side=if p.side>0{Side::Short}else{Side::Long};
+                    self.exit_order=Resting::activate(side,limit,q,at+MAKER_WAIT,0,0);
+                    if let Some(r)=self.exit_order{a.evidence.event("maker_exit_resting",at,json!({"queue_ahead":r.ahead,"quote":q}));return}
+                }
+                if let Some(r)=self.exit_order{
+                    let same=if p.side>0{q.ask==r.price}else{q.bid==r.price};
+                    if same&&at<=r.expires{return}
+                }
+                a.evidence.event("maker_exit_fallback",at,json!({"quote":q,"reason":"passive_price_changed_or_expired"}));
+                self.exit_order=None;self.exit_ready=Some(at+LATENCY);self.exit_reason=Some("maker_exit_fallback".into());
+            }
+            let due=timed||target||trail||stop||a.gap_exit||funding_near;
+            if due&&self.exit_ready.is_none(){
+                self.exit_ready=Some(at+LATENCY);self.exit_order=None;self.exit_intent=None;
+                self.exit_reason=Some(if a.gap_exit{"gap_recovery_exit"}else if funding_near{"funding_guard"}else if stop{"risk_stop_25bps"}else if target{"adaptive_target"}else if trail{"fee_protected_trail"}else{"timed_exit"}.into());
+                a.evidence.event("exit_signal",at,json!({"reason":self.exit_reason,"quote":q}));
+            }
             if self.exit_ready.is_some_and(|t|at>=t)&&(if p.side>0{q.bid_size}else{q.ask_size})>=SIZE_SCALE{
-                a.close(at,px,if a.gap_exit{"gap_recovery_exit"}else if stop{"risk_stop_25bps"}else if target{"adaptive_target"}else if trail{"fee_protected_trail"}else{"timed_exit"});
-                self.exit_ready=None;self.exit_order=None;
+                a.close(at,px,self.exit_reason.as_deref().unwrap_or("timed_exit"));
+                self.exit_ready=None;self.exit_order=None;self.exit_intent=None;self.exit_reason=None;
             }
             return
         }
@@ -149,7 +168,7 @@ impl Variant{
             if let Some(mut o)=a.order{
                 let new=if o.side>0{q.bid}else{q.ask};
                 let adverse=(new-o.limit)as f64*o.side as f64/o.limit as f64*10000.0;
-                if at>=o.ready&&at+LATENCY<o.expires&&new!=o.limit&&adverse<=1.0{
+                if at>=o.ready&&at+LATENCY<o.expires&&new!=o.limit&&adverse.abs()<=1.0{
                     self.repriced=true;o.limit=new;o.ready=at+LATENCY;o.resting=None;a.order=Some(o);
                     a.evidence.event("reprice",at,json!({"limit":new,"quote":q}));return
                 }
@@ -167,7 +186,8 @@ impl Variant{
         match d{
             Decoded::Quote(Venue::Delta,q)=>{
                 let q=Quote{received_ns:at,..*q};if !valid(q,at){return}
-                observed=Some(q);self.quote(at,q);
+                if self.last_delta.is_some_and(|p|q.exchange_ns<p.exchange_ns||q.received_ns<p.received_ns||(q.sequence!=0&&p.sequence!=0&&q.sequence<p.sequence)){self.gap();return}
+                self.last_delta=Some(q);observed=Some(q);self.quote(at,q);
                 if self.style.own()||self.style==Style::Confidence{self.mature(q);}
                 if self.style==Style::DeltaOnly{self.local_sample(at,q);}
             }
@@ -175,14 +195,14 @@ impl Variant{
                 if t.exchange_ns>at||at-t.exchange_ns>2*SEC{return}
                 printed=true;
                 if let Some(mut r)=self.exit_order{
-                    if r.trade(Trade{at_ns:at,..*t}){self.account.close_with_fee(at,r.price as f64,"maker_exit",MAKER_FEE);self.exit_order=None;self.exit_ready=None;}
+                    if r.trade(Trade{at_ns:at,..*t}){self.account.close_with_fee(at,r.price as f64,"maker_exit",MAKER_FEE);self.exit_order=None;self.exit_ready=None;self.exit_intent=None;self.exit_reason=None;}
                     else{self.exit_order=Some(r);}
                 }else{self.account.trade(at,t);}
             }
             _=>return
         }
         let a=&mut self.account;
-        a.evidence.transition(at,before,order,p,a.marker(),a.order,a.position,a.last_receipt.as_ref(),observed,printed);
+        let after=a.marker();a.evidence.transition(at,before,order,p,after,a.order,a.position,a.last_receipt.as_ref(),observed,printed);
     }
     pub fn report(&self,base:&Learner,at:u64)->Value{
         let learner=if self.style.own()||self.style==Style::Confidence{&self.learner}else{base};
