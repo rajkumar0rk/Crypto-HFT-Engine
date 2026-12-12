@@ -8,7 +8,7 @@
 <h2>Account &amp; signal readiness</h2><div class="grid" id="account"></div>
 <h2>Order preview — never submitted</h2><div class="grid" id="preview"></div>
 <h2>Actual live trade accounting</h2><div class="grid" id="actual"></div>
-<footer>Read-only commissioning. Previews are not fills. No actual trade count or profit is inferred.</footer>
+<footer>Previews are not fills. Actual live P&L requires reconciled exchange wallet cashflows. Unverified evidence is not counted.</footer>
 <script>
 const money=v=>v==null?'Unavailable':(Number(v)/1e6).toFixed(4)+' USD';
 const yes=v=>v===true?'Verified':v===false?'Not verified':'Unavailable';
@@ -16,11 +16,11 @@ function render(id,items){const root=document.getElementById(id);root.replaceChi
 async function update(){try{
 const r=await fetch('live-btc.json',{cache:'no-store'});if(!r.ok)throw Error();
 const s=await r.json();const age=Date.now()-s.updated_ms;
-if(s.mode!=='live_btc_preflight'||s.asset!=='BTC'||!Number.isFinite(age)||age<0||age>40000)throw Error();
+if(!['live_btc_preflight','live_btc_execution'].includes(s.mode)||s.asset!=='BTC'||!Number.isFinite(age)||age<0||age>40000)throw Error();
 document.getElementById('health').textContent=s.state+' · '+new Date(s.updated_ms).toLocaleString();
 render('account',[['Capital',money(s.capital_micro)],['Lots',s.lots],['Leverage',s.leverage+'×'],['Account preflight',yes(s.account_preflight_verified)],['Available margin',money(s.available_micro)],['Shared signal',yes(s.signal_fresh)],['Order submission',s.orders_enabled?'Enabled':'Disabled']]);
 const p=s.order_candidate;render('preview',p?[['Side',p.side],['Lots',p.size],['Limit price',money(p.limit_micro)],['Margin reserve',money(p.reserve_micro)],['Provisional stop',money(p.stop_micro)]]:[['Candidate','None']]);
-render('actual',[['Entries',s.actual_entries],['Closed trades',s.actual_closed],['Net P&L',money(s.actual_net_micro)]]);
+render('actual',[['Entries',s.actual_entries],['Closed trades',s.actual_closed],['Net P&L',money(s.actual_net_micro)],['Position lots',s.owned_lots],['Pending reconciliation',s.pending],['Protection verified',yes(s.stop_verified)],['Daily loss halt',s.daily_loss_halted],['Integrity halt',s.integrity_halted]]);
 }catch(_){document.getElementById('health').textContent='Live status unavailable or stale';for(const id of ['account','preview','actual'])render(id,[['Status','Unavailable']])}}
 update();setInterval(update,2000);
 </script></html>
