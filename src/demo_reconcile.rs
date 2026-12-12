@@ -221,6 +221,81 @@ impl ReceiptCache{
         if self.key.as_ref()!=Some(&key){*self=Self{key:Some(key),..Default::default()};}
     }
 }
+/// Immutable terminal order identity, independent of wallet or fee evidence.
+#[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
+pub(crate) struct TerminalReceipt{
+    pub order:OrderEvidence,pub exchange_order_id:u64,pub diagnostics:OrderDiagnostics,
+}
+impl TerminalReceipt{
+    pub(crate) fn matches(&self,i:&Intent)->bool{
+        let o=&self.order;
+        self.exchange_order_id>0&&o.id==i.id&&o.product_id==i.product_id&&o.side==i.side&&o.size==i.size&&o.reduce_only==i.reduce_only&&
+        o.filled>=0&&o.filled<=o.size&&match o.terminal{
+            crate::leadlag_execution::Terminal::Filled=>o.filled==o.size,
+            crate::leadlag_execution::Terminal::Cancelled=>o.filled<o.size,
+        }
+    }
+}
+pub(crate) fn terminal_receipt(v:&Value,i:&Intent,account:u64,asset:Asset)->R<TerminalReceipt>{
+    let (o,id)=order(v,i,account,asset)?;
+    let receipt=TerminalReceipt{order:o,exchange_order_id:id,diagnostics:order_diagnostics(result(v)?)};
+    if !receipt.matches(i){return Err("invalid terminal receipt".into())}Ok(receipt)
+}
+#[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
+pub(crate) struct ExecutionProof{
+    pub receipt:TerminalReceipt,pub actual_lots:i32,pub observed_ns:u64,pub zero_fills_verified:bool,
+}
+#[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
+pub(crate) struct DeferredReceipt{
+    pub intent:Intent,pub receipt:TerminalReceipt,pub start_us:u64,pub end_us:u64,
+}
+impl DeferredReceipt{
+    pub(crate) fn valid(&self)->bool{
+        self.receipt.matches(&self.intent)&&self.receipt.order.filled>0&&self.start_us>0&&self.end_us>self.start_us&&self.end_us-self.start_us<=86_400_000_000
+    }
+}
+/// Verify the exact terminal IOC and independently read the current position.
+/// No wallet, margin, fee or fill-history dependency for a confirmed full fill.
+pub(crate) async fn confirm_execution(t:&Testnet,account:u64,product:Product,i:&Intent,start_us:u64,ack:Option<u64>,posted:Option<TerminalReceipt>,hint:Option<crate::demo_private::TerminalHint>,cache:&std::cell::RefCell<ReceiptCache>)->R<ExecutionProof>{
+    if i.product_id!=product.id{return Err("invalid reconciliation identity".into())}
+    let now=crate::journal::utc_ns()?;
+    if start_us==0||start_us>=now/1000||now/1000-start_us>86_400_000_000{return Err("invalid bounded fill time window".into())}
+    cache.borrow_mut().bind(account,i,start_us,ack);
+    let cached=cache.borrow().terminal.clone();
+    let receipt=if let Some((order,exchange_order_id,diagnostics))=cached{TerminalReceipt{order,exchange_order_id,diagnostics}}
+        else if let Some(p)=posted{p}
+        else if let Some((order,exchange_order_id,diagnostics))=hint.and_then(|h|h.evidence(i,ack,start_us,now)){TerminalReceipt{order,exchange_order_id,diagnostics}}
+        else{
+            let v=match ack{
+                Some(id) if id>0=>t.request(Method::GET,&format!("/v2/orders/{id}"),"","").await?,
+                Some(_)=>return Err("reconcile_invalid_ack".into()),
+                None=>t.reconcile(&i.id).await?,
+            };
+            terminal_receipt(&v,i,account,product.asset)?
+        };
+    if !receipt.matches(i)||ack.is_some_and(|id|id!=receipt.exchange_order_id){return Err("reconcile_ack_id_mismatch".into())}
+    cache.borrow_mut().terminal=Some((receipt.order.clone(),receipt.exchange_order_id,receipt.diagnostics.clone()));
+    let zero=receipt.order.filled==0;
+    if zero{
+        // Retain the strict zero-fill retry rule. A cancelled status alone
+        // does not establish a complete absence of fill receipts.
+        let end_us=crate::journal::utc_ns()?/1000;
+        let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
+        let rows=all(t,"/v2/fills",&fq).await?;
+        fills(&rows,i,&receipt.order,receipt.exchange_order_id,product.asset)?;
+    }
+    let q=format!("?product_id={}",product.id);
+    let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await?)?;
+    let expected=i.before+if i.side==Direction::Buy{receipt.order.filled}else{-receipt.order.filled};
+    if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
+    Ok(ExecutionProof{receipt,actual_lots:actual,observed_ns:crate::journal::utc_ns()?,zero_fills_verified:zero})
+}
+pub(crate) async fn deferred_fills(t:&Testnet,a:Asset,d:&DeferredReceipt)->R<Vec<FillReceipt>>{
+    if !d.valid(){return Err("invalid deferred receipt".into())}
+    let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",d.intent.product_id,d.start_us,d.end_us);
+    let rows=all(t,"/v2/fills",&fq).await?;
+    fills(&rows,&d.intent,&d.receipt.order,d.receipt.exchange_order_id,a)
+}
 pub(crate) async fn reconcile_ack_hint(t:&Testnet,account:u64,product:Product,i:&Intent,start_us:u64,ack:Option<u64>,hint:Option<crate::demo_private::TerminalHint>)->R<Evidence>{
     let cache=std::cell::RefCell::new(ReceiptCache::default());
     reconcile_cached(t,account,product,i,start_us,ack,hint,&cache).await
