@@ -123,7 +123,7 @@ impl Portfolio{
     }
     pub fn enable_forward(&mut self){
         for kind in crate::crossimpact::Kind::ALL{if !self.forward.iter().any(|f|f.kind()==kind){self.forward.push(crate::crossimpact::Forward::new(kind));}}
-        for f in &mut self.forward{f.reset_market();}
+        for f in &mut self.forward{f.reset_market();f.focus_s9();}
         self.depth.reset();self.forward_last_depth=0;
     }
     pub fn checkpoint_json(&self,raw:bool)->R<String>{
@@ -175,7 +175,9 @@ impl Portfolio{
         let retired_count=if self.retired{rows.len()}else{0};
         let retired_rows=if self.retired{rows.clone()}else{vec![]};
         let rows=if self.retired{self.candidate.iter().chain(self.additional.iter()).map(|c|c.report()).collect()}else{rows};
-        let forward=self.forward.iter().flat_map(|f|f.report(self.anchor.saturating_add(now))).collect::<Vec<_>>();
+        let all_forward=self.forward.iter().flat_map(|f|f.report(self.anchor.saturating_add(now))).collect::<Vec<_>>();
+        let (forward,retired_forward):(Vec<_>,Vec<_>)=all_forward.into_iter().partition(|r|r["retired"]!=true);
+        let mut retired_rows=retired_rows;let retired_count=retired_count+retired_forward.len();retired_rows.extend(retired_forward);
         let age=self.last_quote.map(|v|v.map(|t|now.saturating_sub(t)/1_000_000));
         json!({"mode":"continuous_tick_paper","state":state,"session":run,"anchor_ns":self.anchor.to_string(),"updated_ms":crate::status::unix_ms(),"uptime_ms":now/1_000_000,"events":self.events,"quotes":self.quotes,"quote_age_ms":age,"all_venues_received":self.quotes.iter().all(|q|*q>0),"all_venues_fresh":age.iter().all(|a|a.is_some_and(|x|x<=3000)),"raw_frames":self.frames,"disconnects":self.gaps,"evaluation_p95_ns_upper":self.eval.quantile(95),"evaluation_p99_ns_upper":self.eval.quantile(99),"ingress_p95_ns_upper":self.ingress.quantile(95),"funding_settlement_coverage":false,"funding_model":if self.funding.enabled{"scheduled_public_rate_and_mark_estimate"}else{"disabled"},"funding_epoch_ns":self.funding.epoch.to_string(),"next_funding_ns":self.funding.next.to_string(),"funding_boundaries":self.funding.boundaries,"flat_funding_boundaries":self.funding.flat_boundaries,"funding_rate_observed":self.funding.quote.is_some(),"mark_price_observed":self.funding.mark.is_some(),"strategies":rows,"forward_strategies":forward,"forward_mode":!self.forward.is_empty(),"forward_market_data_persisted":false,"forward_active_configurations":self.forward.iter().map(|f|f.active()).sum::<usize>(),"forward_depth":{"valid":self.forward_depth_ok,"invalid":self.forward_depth_invalid,"age_ms":if self.forward_last_depth>0{Some(now.saturating_sub(self.forward_last_depth)/1_000_000)}else{None}},"retired_configurations":retired_count,"retired_strategies":retired_rows,"active_paper_configurations":if self.retired{self.candidate.iter().chain(self.additional.iter()).filter(|c|c.enabled()).count()}else{21},"research_validation_required":self.retired,"toxicity_monitor":self.toxicity.report(now),"pending_research":[{"strategy":"inventory-aware-market-making","reason":"inventory skew, multi-order maker queue/cancel and adverse-selection validation required"},{"strategy":"cross-asset-lead-lag","reason":"synchronized ETH feeds and validation required"},{"strategy":"spot-futures-basis-arbitrage","reason":"executable spot quote, cash/borrow and two-leg fills required"},{"strategy":"funding-rate-arbitrage","reason":"verified funding settlements and simultaneous two-leg execution required"}]})
     }
