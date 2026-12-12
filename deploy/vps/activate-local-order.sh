@@ -93,6 +93,9 @@ assert local["retry_budget_recovered"] is True and local["ws_terminal_confirmati
 assert local["background_reads_deferred_during_orders"] is True
 assert local["independent_product_startup"] is True
 assert local["immutable_receipt_recovery_cache"] is True and local["reconciliation_backoff_max_ms"]==4000
+assert local["same_asset_exit_independent_of_accounting"] is True and local["terminal_order_and_position_required"] is True
+assert local["new_entry_waits_for_deferred_accounting"] is True and len(p["accounting_pending"])==2
+assert len(p["accounting_in_flight"])==2
 assert local["product_startup_ready"]==[True,True]
 assert len(local["local_permit_ready"])==2
 assert s["diagnostic_logging"]["enabled"] is True
