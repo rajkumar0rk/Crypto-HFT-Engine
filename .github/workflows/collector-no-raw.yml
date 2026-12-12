@@ -25,6 +25,14 @@ jobs:
           cp target/release/crypto-hft-engine deploy/vps/live.sh package/
           (cd package && sha256sum crypto-hft-engine live.sh > SHA256SUMS)
           tar -czf collector.tar.gz -C package .
+          # Deploy ONLY the read-only binary. Production-order code has its
+          # own opt-in feature and is compiled/tested in CI, not installed.
+          cargo build --release --features testnet-execution --bin live-btc-execution
+          bash -n deploy/vps/live-btc-commission.sh
+          mkdir live-btc-package
+          cp target/release/live-btc-execution dashboard/live-btc.html deploy/vps/live-btc-execution.service live-btc-package/
+          (cd live-btc-package && sha256sum live-btc-execution live-btc.html live-btc-execution.service > SHA256SUMS)
+          tar -czf live-btc.tar.gz -C live-btc-package .
       - name: Cut over collector without changing Demo service or deleting history
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -80,4 +88,5 @@ jobs:
           assert 0<=time.time()*1000-s['updated_ms']<10000
           print('S9_PRUNE_VERIFIED',json.dumps({'kept':keep,'removed':removed,'active':s['forward_active_configurations'],'retired_total':s['retired_configurations'],'legacy_retired':len(legacy),'legacy_active_rows':len(s['strategies']),'remaining_rows':[{k:a.get(k) for k in ['mode','closed','wins','net_micro','model_ready']} for a in rows],'raw_recording':s['raw_tick_recording'],'native_paper_authoritative':s['native_leadlag']['paper_shadow']['authoritative'],'research_orders_enabled':False}))
           PY
-
+          scp "${opts[@]}" live-btc.tar.gz "$VPS_USER@$VPS_HOST:.hft-live-btc-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" < deploy/vps/live-btc-commission.sh
