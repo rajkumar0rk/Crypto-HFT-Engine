@@ -43,3 +43,22 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/data/native-paper/active"'
           scp "${opts[@]}" collector.tar.gz "$VPS_USER@$VPS_HOST:.hft-checkpoint-only-$GITHUB_RUN_ID.tar.gz"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" < deploy/vps/collector-no-raw.sh
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "python3 - $GITHUB_RUN_ID" <<'PY'
+          import pathlib,json,sys,time
+          root=pathlib.Path.home()/'.local/share/crypto-hft-engine'
+          old=json.loads((root/('backup-before-no-raw-'+sys.argv[1])/'portfolio-checkpoint.json').read_text())['portfolio']
+          before=next(f for f in old['forward'] if f['kind']=='Reversion')['accounts'][1]
+          s=json.loads((root/'public/status.json').read_text())
+          assert s['state']=='running' and s['raw_tick_recording'] is False
+          rows=s['forward_strategies']
+          assert len(rows)==13 and all(a['strategy']=='mean-reversion-300s' and a['live_orders'] is False for a in rows)
+          assert len({a['mode'] for a in rows})==13
+          retired=[a for a in s['retired_strategies'] if a.get('retired') is True]
+          assert len(retired)==19
+          baseline=next(a for a in rows if a['mode']=='forward-maker-entry')
+          assert baseline['closed']==before['closed'] and baseline['wins']==before['wins']
+          assert int(baseline['net_micro'])==round(before['net']*1e6)
+          assert 0<=time.time()*1000-s['updated_ms']<10000
+          print('S9_CUTOVER_VERIFIED',json.dumps({'configurations':len(rows),'retired':len(retired),'active':s['forward_active_configurations'],'baseline_closed':baseline['closed'],'baseline_wins':baseline['wins'],'baseline_net_micro':baseline['net_micro'],'baseline_model_ready':baseline['model_ready'],'raw_recording':s['raw_tick_recording'],'native_paper_authoritative':s['native_leadlag']['paper_shadow']['authoritative'],'research_orders_enabled':False}))
+          PY
+
