@@ -23,6 +23,7 @@ pub(super) struct View{
 pub(super) struct Edge{pub side:i8,pub fair:f64,pub gap_bps:f64,pub expected_bps:f64,pub funding_at:u64}
 #[derive(Default)]
 pub(super) struct Engine{
+    binance_only:bool,
     quotes:[Option<Quote>;3],fx:Option<(u64,i64)>,funding:Option<(u64,u64)>,
     history:VecDeque<Sample>,basis:Option<(f64,f64)>,
     depth:Option<(u64,crate::depth::Levels)>,
@@ -50,7 +51,10 @@ fn ofi(p:Quote,q:Quote)->f64{
     b-a
 }
 impl Engine{
-    pub fn clear(&mut self){*self=Self::default()}
+    pub fn binance_only()->Self{Self{binance_only:true,..Self::default()}}
+    pub fn is_binance_only(&self)->bool{self.binance_only}
+    pub fn ignores(&self,d:&Decoded)->bool{self.binance_only&&matches!(d,Decoded::Gap(3)|Decoded::Quote(Venue::Bybit,_)|Decoded::ReferenceTrades(Venue::Bybit,_)|Decoded::Reference(Venue::Bybit,_))}
+    pub fn clear(&mut self){*self=Self{binance_only:self.binance_only,..Self::default()}}
     pub fn invalidate_quote(&mut self,v:Venue){self.quotes[v as usize]=None;}
     pub fn funding_at(&self,at:u64)->Option<u64>{self.funding.filter(|(seen,_)|*seen<=at&&at-*seen<=300*SEC).map(|(_,next)|next)}
     fn trade(&mut self,at:u64,i:usize,t:&Trade){
@@ -60,6 +64,7 @@ impl Engine{
         push_flow(&mut self.trades[i],at,if t.aggressor==Side::Long{v}else{-v},v);
     }
     pub fn update(&mut self,at:u64,d:&Decoded)->bool{
+        if self.ignores(d){return true}
         match d{
             Decoded::Gap(_)=>{self.clear();return false}
             Decoded::Fx(f)=>{if *f>0{self.fx=Some((at,*f))}else{self.fx=None}}
@@ -92,13 +97,13 @@ impl Engine{
         true
     }
     fn raw(&self,at:u64)->Option<(Quote,[Quote;2],f64)>{
-        let d=self.quotes[0]?;let b=self.quotes[1]?;let y=self.quotes[2]?;
+        let d=self.quotes[0]?;let b=self.quotes[1]?;let y=if self.binance_only{b}else{self.quotes[2]?};
         if ![d,b,y].iter().all(|q|quote_ok(*q,at)){return None}
         let (ft,fx)=self.fx?;
         if ft>at||at-ft>FX_AGE{return None}
         let fx=fx as f64/1e6;
         if !(0.9..=1.1).contains(&fx){return None}
-        if bps(b.mid() as f64,y.mid() as f64).abs()>MAX_REF_DISAGREEMENT_BPS{return None}
+        if !self.binance_only&&bps(b.mid() as f64,y.mid() as f64).abs()>MAX_REF_DISAGREEMENT_BPS{return None}
         Some((d,[b,y],fx))
     }
     fn depth(&self,at:u64)->Option<(f64,f64)>{let (t,l)=self.depth?;if at.checked_sub(t)?>QUOTE_AGE{return None}let (b,a)=l.totals();(b>0.0&&a>0.0).then_some((b,a))}
@@ -130,19 +135,19 @@ impl Engine{
     fn confirms(&self,kind:Kind,at:u64,v:View,side:i8)->bool{
         let Some(p)=self.previous(at,kind.window())else{return false};
         let s=side as f64;let dr=bps(v.delta,p.delta);let rr=bps(v.reference,p.reference);
-        let both=v.refs.iter().zip(p.refs).all(|(n,o)|s*bps(*n,o)>0.5);
+        let both=if self.binance_only{s*bps(v.refs[0],p.refs[0])>0.5}else{v.refs.iter().zip(p.refs).all(|(n,o)|s*bps(*n,o)>0.5)};
         let lead=s*(rr-dr)>1.0;
         let rf=|i|flow(&self.ofi[i],at,5*SEC).unwrap_or(0.0)*s;
         let tf=|i|flow(&self.trades[i],at,kind.window().max(5*SEC)).unwrap_or(0.0)*s;
-        let ref_book=self.quotes[1].zip(self.quotes[2]).is_some_and(|(b,y)|s*(imbalance(b)+imbalance(y))*0.5>0.05);
+        let ref_book=if self.binance_only{self.quotes[1].is_some_and(|b|s*imbalance(b)>0.05)}else{self.quotes[1].zip(self.quotes[2]).is_some_and(|(b,y)|s*(imbalance(b)+imbalance(y))*0.5>0.05)};
         let depth_imb=v.depth.is_some_and(|(b,a)|s*(b-a)/(b+a)>0.15);
         let depletion=|opposite:bool|v.depth.zip(p.depth).is_some_and(|((b,a),(pb,pa))|{
             if (side>0)^opposite{a<pa*0.65}else{b<pb*0.65}
         });
         match kind{
             Kind::CrossImpact=>both&&lead,
-            Kind::OrderFlow=>lead&&rf(0)>0.10&&rf(1)>0.10&&ref_book,
-            Kind::TradeFlow=>lead&&tf(1)>0.15&&tf(2)>0.15,
+            Kind::OrderFlow=>lead&&rf(0)>0.10&&(self.binance_only||rf(1)>0.10)&&ref_book,
+            Kind::TradeFlow=>lead&&tf(1)>0.15&&(self.binance_only||tf(2)>0.15),
             Kind::MultiDepth=>depth_imb&&lead&&ref_book&&self.depth_ofi.iter().filter(|q|flow(q,at,kind.window()).is_some_and(|x|s*x>0.10)).count()>=3,
             Kind::Spread=>v.gap_bps.abs()>=2.0*v.std_bps.max(1.0),
             Kind::Sweep=>s*dr< -1.0&&rr.abs()<dr.abs()*0.5&&tf(0)< -0.15&&depletion(true),
@@ -172,12 +177,13 @@ impl Engine{
     // Observational diagnostics only: same ordering and predicates as the
     // production edge gate. Independent cost statistics do not bypass gates.
     pub(super) fn gate_status(&self,at:u64)->Result<View,&'static str>{
-        let [Some(d),Some(b),Some(y)]=self.quotes else{return Err("missing_quote")};
+        let [Some(d),Some(b),y]=self.quotes else{return Err("missing_quote")};
+        let y=if self.binance_only{b}else{y.ok_or("missing_quote")?};
         if ![d,b,y].iter().all(|q|quote_ok(*q,at)){return Err("stale_or_invalid_quote")}
         let Some((ft,fx))=self.fx else{return Err("missing_fx")};
         if ft>at||at-ft>FX_AGE{return Err("stale_fx")}
         if !(0.9..=1.1).contains(&(fx as f64/1e6)){return Err("invalid_fx")}
-        if bps(b.mid() as f64,y.mid() as f64).abs()>MAX_REF_DISAGREEMENT_BPS{return Err("reference_disagreement")}
+        if !self.binance_only&&bps(b.mid() as f64,y.mid() as f64).abs()>MAX_REF_DISAGREEMENT_BPS{return Err("reference_disagreement")}
         if self.basis.is_none(){return Err("basis_warmup")}
         self.view(at).ok_or("basis_stale_or_invalid")
     }
@@ -197,6 +203,7 @@ impl Engine{
     }
     pub(super) fn gate_min_edge()->f64{MIN_EDGE_BPS}
     pub(super) fn reference_disagreement(&self,at:u64)->Option<f64>{
+        if self.binance_only{return None}
         let b=self.quotes[1]?;let y=self.quotes[2]?;
         if !quote_ok(b,at)||!quote_ok(y,at){return None}
         Some(bps(b.mid() as f64,y.mid() as f64).abs())
@@ -237,6 +244,24 @@ mod tests{
         }
         e.update(t+120*SEC,&Decoded::Funding(Some((t+3600*SEC,3600*SEC,0))));
         (e,t+120*SEC+100*MS)
+    }
+    #[test]fn binance_only_ignores_bybit_and_preserves_cost_gate(){
+        let mut e=Engine::binance_only();let t=1000*SEC;
+        for n in 0..=120{
+            let a=t+n*SEC;e.update(a,&Decoded::Fx(1_000_000));
+            for v in [Venue::Binance,Venue::Delta]{e.update(a,&Decoded::Quote(v,q(50_000_000_000,a)));}
+        }
+        let t=t+120*SEC+100*MS;
+        e.update(t,&Decoded::Funding(Some((t+3600*SEC,3600*SEC,0))));
+        assert!(e.update(t,&Decoded::Gap(3)));
+        e.update(t,&Decoded::Quote(Venue::Bybit,q(55_000_000_000,t)));
+        e.update(t,&Decoded::Quote(Venue::Binance,q(50_010_000_000,t)));
+        let d=q(50_000_000_000,t);e.update(t,&Decoded::Quote(Venue::Delta,d));
+        assert!(e.ready(t));assert!(e.edge(Kind::Spread,t,d,false,FEE).is_none());
+        let n=t+100*MS;e.update(n,&Decoded::Quote(Venue::Binance,q(50_100_000_000,n)));
+        let d=q(50_000_000_000,n);e.update(n,&Decoded::Quote(Venue::Delta,d));
+        assert!(e.edge(Kind::Spread,n,d,false,FEE).is_some());
+        e.clear();assert!(e.is_binance_only());assert!(e.ignores(&Decoded::Gap(3)));
     }
     #[test]fn prior_basis_and_cost_filter(){
         let (mut e,t)=setup();
