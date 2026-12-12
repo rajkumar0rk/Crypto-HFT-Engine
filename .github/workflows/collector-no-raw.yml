@@ -47,18 +47,33 @@ jobs:
           import pathlib,json,sys,time
           root=pathlib.Path.home()/'.local/share/crypto-hft-engine'
           old=json.loads((root/('backup-before-no-raw-'+sys.argv[1])/'portfolio-checkpoint.json').read_text())['portfolio']
-          before=next(f for f in old['forward'] if f['kind']=='Reversion')['accounts'][1]
+          before=next(f for f in old['forward'] if f['kind']=='Reversion')
+          current=json.loads((root/'data/portfolio-checkpoint.json').read_text())['portfolio']
+          after=next(f for f in current['forward'] if f['kind']=='Reversion')
+          assert after['performance_reviewed'] is True
+          old_accounts={'baseline':before['accounts'][1],**{v['style']:v['account'] for v in before['variants']}}
+          new_accounts={'baseline':after['accounts'][1],**{v['style']:v['account'] for v in after['variants']}}
+          assert set(old_accounts)==set(new_accounts) and len(new_accounts)==13
+          keep=[];removed=[]
+          for name,a in old_accounts.items():
+              b=new_accounts[name]
+              retire=bool(a.get('review_retired',False)) if before.get('performance_reviewed',False) else a['closed']==0 or a['net']<=0
+              assert b['review_retired']==retire,(name,retire)
+              assert b['closed']>=a['closed'] and b['entries']>=a['entries']
+              if a['position'] is None and a['order'] is None:
+                  assert b['closed']==a['closed'] and b['entries']==a['entries'] and b['net']==a['net'] and b['fees']==a['fees'],name
+              if retire:
+                  assert b['order'] is None
+                  removed.append(name)
+              else:keep.append(name)
           s=json.loads((root/'public/status.json').read_text())
           assert s['state']=='running' and s['raw_tick_recording'] is False
           rows=s['forward_strategies']
-          assert len(rows)==13 and all(a['strategy']=='mean-reversion-300s' and a['live_orders'] is False for a in rows)
-          assert len({a['mode'] for a in rows})==13
+          assert len(rows)==len(keep) and all(a['strategy']=='mean-reversion-300s' and a['live_orders'] is False for a in rows)
           retired=[a for a in s['retired_strategies'] if a.get('retired') is True]
-          assert len(retired)==19
-          baseline=next(a for a in rows if a['mode']=='forward-maker-entry')
-          assert baseline['closed']==before['closed'] and baseline['wins']==before['wins']
-          assert int(baseline['net_micro'])==round(before['net']*1e6)
+          assert len(retired)==19+len(removed)
+          assert len([a for a in retired if a.get('review_retired') is True])==len(removed)
           assert 0<=time.time()*1000-s['updated_ms']<10000
-          print('S9_CUTOVER_VERIFIED',json.dumps({'configurations':len(rows),'retired':len(retired),'active':s['forward_active_configurations'],'baseline_closed':baseline['closed'],'baseline_wins':baseline['wins'],'baseline_net_micro':baseline['net_micro'],'baseline_model_ready':baseline['model_ready'],'raw_recording':s['raw_tick_recording'],'native_paper_authoritative':s['native_leadlag']['paper_shadow']['authoritative'],'research_orders_enabled':False}))
+          print('S9_PRUNE_VERIFIED',json.dumps({'kept':keep,'removed':removed,'active':s['forward_active_configurations'],'retired_total':len(retired),'remaining_rows':[{k:a.get(k) for k in ['mode','closed','wins','net_micro','model_ready']} for a in rows],'raw_recording':s['raw_tick_recording'],'native_paper_authoritative':s['native_leadlag']['paper_shadow']['authoritative'],'research_orders_enabled':False}))
           PY
 
