@@ -59,22 +59,20 @@ jobs:
           report="$root/data/dislocation-replays/$sha-$run.json"
           # Replay is a separate low-priority process. Never stop a trading
           # service, mutate a checkpoint, or authenticate against Delta.
-          timeout 600 nice -n 19 ionice -c 3 "$stage/crypto-hft-engine" replay-dislocations "$root/data" "$report" 60 binance-points
+          timeout 600 nice -n 19 ionice -c 3 "$stage/crypto-hft-engine" replay-dislocations "$root/data" "$report" 60 binance-latency-grid
           python3 - "$report" <<'PY'
           import json,sys
           r=json.load(open(sys.argv[1]))
-          assert r['checksums_verified'] is True and len(r['strategies'])==20 and r['reference_mode']=='binance-points' and r['point_entry']==100 and r['point_exit']==25
-          assert all(a['reference_mode']=='binance-points' for a in r['strategies'])
-          assert all(a['strategy_version']=='dislocation-convergence-v2' and not a['live_orders'] for a in r['strategies'])
-          print('REPLAY_COVERAGE',json.dumps({k:v for k,v in r.items() if k not in ('strategies','entry_diagnostics')}))
-          d=r['entry_diagnostics']
-          assert d['delta_evaluations']==d['common_view_ready']+sum(d['common_first_rejection'].values())
-          print('GATE_COMMON',json.dumps({k:v for k,v in d.items() if k not in ('strategy_gates','original_leadlag')}))
-          print('ORIGINAL_LEADLAG',json.dumps(d['original_leadlag']))
-          for g in d['strategy_gates']:
-              assert d['common_view_ready']==g['all_pass']+sum(g['first_rejection'].values())
-              print('GATE_STRATEGY',json.dumps(g))
-          for a in r['strategies']:
-              print('REPLAY_RESULT',json.dumps({k:a.get(k) for k in ('strategy','mode','entries','closed','wins','net_micro','fees_micro','unresolved','max_drawdown_usd','signals','state')}))
+          assert r['checksums_verified'] is True and r['reference_mode']=='binance-latency-grid' and r['point_entry']==100 and r['point_exit']==25
+          grid=r['latency_grid'];rows=grid['rows']
+          assert len(rows)==110 and len({(a['strategy'],a['mode'],a['latency_ms']) for a in rows})==110
+          assert all(a['lots']==5 and a['leverage']==10 and a['signals']==a['entries']+sum(a['rejections'].values())+int(a['order_pending']) for a in rows)
+          print('REPLAY_COVERAGE',json.dumps({k:v for k,v in r.items() if k not in ('strategies','entry_diagnostics','latency_grid')}))
+          print('GRID_COMMON',json.dumps({k:v for k,v in grid.items() if k!='rows'}))
+          print('ORIGINAL_LEADLAG',json.dumps(r['entry_diagnostics']['original_leadlag']))
+          for a in rows:
+              print('GRID_RESULT',json.dumps({k:v for k,v in a.items() if k not in ('rejection_examples',)}))
+              if a['rejection_examples']:
+                  print('REJECT_EXAMPLE',json.dumps({'strategy':a['strategy'],'mode':a['mode'],'latency_ms':a['latency_ms'],'first':a['rejection_examples'][0]}))
           PY
           REMOTE
