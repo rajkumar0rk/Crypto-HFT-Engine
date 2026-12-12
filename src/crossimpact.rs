@@ -272,7 +272,7 @@ pub fn load_model(path:&Path)->R<Model>{
     Ok(m)
 }
 #[derive(Clone,Default,Serialize,Deserialize)]
-pub struct Live{features:Features,model:Option<Model>,trial:Option<(Trial,i8)>,metrics:Metrics,halted:bool,#[serde(default)] kind:Kind,#[serde(default)] evaluations:u64,#[serde(default)] max_abs_forecast_bps:f64,#[serde(default)] halt_reason:Option<String>,#[serde(default)] recovery_pending:bool,#[serde(default)] recovery_exit:Option<Row>,#[serde(default)] recovered_exits:u64}
+pub struct Live{features:Features,model:Option<Model>,trial:Option<(Trial,i8)>,metrics:Metrics,halted:bool,#[serde(default)] kind:Kind,#[serde(default)] evaluations:u64,#[serde(default)] max_abs_forecast_bps:f64,#[serde(default)] halt_reason:Option<String>,#[serde(default)] recovery_pending:bool,#[serde(default)] recovery_exit:Option<Row>,#[serde(default)] recovered_exits:u64,#[serde(default)] forward_retired:bool}
 impl Live{
     pub fn new(kind:Kind)->Self{Self{kind,features:Features{kind,..Features::default()},..Self::default()}}
     pub fn kind(&self)->Kind{self.kind}
@@ -284,12 +284,13 @@ impl Live{
     pub(crate) fn has_validated_revision(&self)->bool{self.model.as_ref().is_some_and(|m|m.selected_hold_ns.is_some())}
     pub(crate) fn install_validated_revision(&mut self,m:Model)->R<bool>{
         if !m.qualified()||m.kind!=self.kind||m.selected_hold_ns.is_none(){return Err("unqualified research revision".into())}
-        if self.halted||self.recovery_pending||self.trial.is_some()||self.metrics.unresolved!=0{return Ok(false)}
+        if self.forward_retired||self.halted||self.recovery_pending||self.trial.is_some()||self.metrics.unresolved!=0{return Ok(false)}
         if self.model.as_ref().is_some_and(|old|old.last>m.last||old.qualified()){return Ok(false)}
         self.model=Some(m);self.features.clear();Ok(true)
     }
     pub(crate) fn needs_position_management(&self)->bool{self.trial.is_some()||self.recovery_pending}
-    pub fn enabled(&self)->bool{self.model.as_ref().is_some_and(|m|m.qualified())&&!self.halted}
+    pub fn enabled(&self)->bool{!self.forward_retired&&self.model.as_ref().is_some_and(|m|m.qualified())&&!self.halted}
+    pub(crate) fn retire_for_forward(&mut self,utc:u64){if !self.forward_retired{self.interrupt(utc,"retired_for_forward");self.forward_retired=true;}}
     // Existing positions are never discarded during a gap. Cancel only an
     // unfilled simulated entry, clear feature history and forbid new entries
     // until the retained position has an executable exit.
@@ -332,7 +333,7 @@ impl Live{
         self.trial=None;self.recovery_pending=false;self.recovered_exits+=1;self.risk_after_close();
     }
     pub fn apply(&mut self,anchor:u64,at:u64,d:&Decoded)->R<()>{
-        if self.model.is_none(){return Ok(());}
+        if self.model.is_none()||(self.forward_retired&&!self.needs_position_management()){return Ok(());}
         let utc=anchor.checked_add(at).ok_or("candidate clock overflow")?;
         if matches!(d,Decoded::Gap(_)){self.interrupt(utc,"feed_gap");return Ok(());}
         if let Decoded::DeltaTrade(t)=d{self.features.trade(utc,t);return Ok(());}
@@ -352,6 +353,7 @@ impl Live{
                 self.metrics.observe(&r);self.metrics.record(&r,*side,false);self.trial=None;self.risk_after_close();
             }
         }
+        if self.forward_retired{return Ok(());}
         let Some(x)=self.features.sample(utc)else{return Ok(());};
         let m=self.model.as_ref().unwrap();
         if self.halted||self.trial.is_some()||utc<=self.metrics.busy_until||utc<=m.last{return Ok(());}
@@ -394,7 +396,7 @@ impl Live{
         Ok(())
     }
     pub fn report(&self)->Value{
-        json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"state":if self.halted{"halted"}else if self.recovery_pending{"recovering_exit"}else if self.model.as_ref().is_some_and(|m|m.qualified()){"experimental-paper"}else if self.model.is_some(){"research-only-unqualified"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"recovery_pending":self.recovery_pending,"recovered_exits":self.recovered_exits,"recovery_exit_price_observed":self.recovery_exit.is_some(),"halt_reason":if self.recovery_pending{self.halt_reason.as_deref()}else if self.halted{self.halt_reason.as_deref().or(Some(if self.metrics.unresolved>0{"legacy_unresolved_trade"}else{"legacy_risk_halt"}))}else{None},"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.as_ref().is_some_and(|m|m.qualified()),"model_installed":self.model.is_some(),"selected_hold_seconds":self.model.as_ref().map(|m|m.hold()/SEC),"historical_trade_count":self.metrics.trades})
+        json!({"strategy":self.kind.name(),"mode":if self.model.is_some(){"taker"}else{"validation-pending"},"retired":self.forward_retired,"enabled":self.enabled(),"live_orders":false,"state":if self.forward_retired{if self.needs_position_management(){"retired-draining"}else{"retired"}}else if self.halted{"halted"}else if self.recovery_pending{"recovering_exit"}else if self.model.as_ref().is_some_and(|m|m.qualified()){"experimental-paper"}else if self.model.is_some(){"research-only-unqualified"}else{"awaiting-initial-validation"},"evaluations":self.evaluations,"max_abs_forecast_bps":self.max_abs_forecast_bps,"signals":self.metrics.signals,"rejected":self.metrics.rejected,"reliability_validated":self.model.as_ref().is_some_and(|m|m.approved),"entries":self.metrics.trades+u64::from(self.trial.as_ref().is_some_and(|(t,_)|t.entry.is_some()))+self.metrics.unresolved,"closed":self.metrics.trades,"wins":self.metrics.wins,"net_micro":(self.metrics.net*1e6).round().to_string(),"fees_micro":(self.metrics.fees*1e6).round().to_string(),"funding_micro":"0","missing_funding_events":null,"unresolved_trades":self.metrics.unresolved,"halted":self.halted,"recovery_pending":self.recovery_pending,"recovered_exits":self.recovered_exits,"recovery_exit_price_observed":self.recovery_exit.is_some(),"halt_reason":if self.recovery_pending{self.halt_reason.as_deref()}else if self.halted{self.halt_reason.as_deref().or(Some(if self.metrics.unresolved>0{"legacy_unresolved_trade"}else{"legacy_risk_halt"}))}else{None},"unresolved":self.trial.is_some()||self.metrics.unresolved>0,"capital_micro":100000000,"validation_passed":self.model.as_ref().is_some_and(|m|m.approved),"initial_paper_gate_passed":self.model.as_ref().is_some_and(|m|m.qualified()),"model_installed":self.model.is_some(),"selected_hold_seconds":self.model.as_ref().map(|m|m.hold()/SEC),"historical_trade_count":self.metrics.trades})
     }
 }
 // Read-only forensic replay: reconstruct the exact legacy halt from the

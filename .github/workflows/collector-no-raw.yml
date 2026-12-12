@@ -71,9 +71,13 @@ jobs:
           rows=s['forward_strategies']
           assert len(rows)==len(keep) and all(a['strategy']=='mean-reversion-300s' and a['live_orders'] is False for a in rows)
           retired=[a for a in s['retired_strategies'] if a.get('retired') is True]
-          assert len(retired)==19+len(removed)
+          assert len(retired)==19+len(removed)+10
+          assert s['strategies']==[] and s['active_paper_configurations']==0
+          legacy=[c for c in [current.get('candidate')]+current.get('additional',[]) if c is not None]
+          assert len(legacy)==10 and all(c.get('forward_retired') is True for c in legacy)
+          assert len(rows)==1 and rows[0]['mode']=='forward-maker-entry'
           assert len([a for a in retired if a.get('review_retired') is True])==len(removed)
           assert 0<=time.time()*1000-s['updated_ms']<10000
-          print('S9_PRUNE_VERIFIED',json.dumps({'kept':keep,'removed':removed,'active':s['forward_active_configurations'],'retired_total':len(retired),'remaining_rows':[{k:a.get(k) for k in ['mode','closed','wins','net_micro','model_ready']} for a in rows],'raw_recording':s['raw_tick_recording'],'native_paper_authoritative':s['native_leadlag']['paper_shadow']['authoritative'],'research_orders_enabled':False}))
+          print('S9_PRUNE_VERIFIED',json.dumps({'kept':keep,'removed':removed,'active':s['forward_active_configurations'],'retired_total':s['retired_configurations'],'legacy_retired':len(legacy),'legacy_active_rows':len(s['strategies']),'remaining_rows':[{k:a.get(k) for k in ['mode','closed','wins','net_micro','model_ready']} for a in rows],'raw_recording':s['raw_tick_recording'],'native_paper_authoritative':s['native_leadlag']['paper_shadow']['authoritative'],'research_orders_enabled':False}))
           PY
 
