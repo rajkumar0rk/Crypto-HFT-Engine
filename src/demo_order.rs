@@ -43,7 +43,7 @@ impl SignalPriceSource{
 }
 impl Product{
     pub fn prepare(self,i:&Intent,d:DemoQuote,now:u64,available_micro:i64)->Option<Prepared>{
-        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true)
+        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true,LOTS,SHARED_CAPITAL_MICRO)
     }
     /// Build a bounded IOC directly from the accepted production signal.
     /// A fresh Demo BBO/mark is optional, not a separate permission. In its
@@ -58,14 +58,22 @@ impl Product{
                 (d.quote,d.mark_micro,d.mark_at,SignalPriceSource::DemoBbo),
             _=>{let q=s.delta;let midpoint=q.bid+(q.ask-q.bid)/2;(q,midpoint,q.exchange_ns,SignalPriceSource::ProductionSignalBbo)}
         };
-        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false)?;
+        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false,LOTS,SHARED_CAPITAL_MICRO)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(s.delta.exchange_ns).saturating_add(MAX_AGE_NS));
         if p.valid_until_ns<=now{return None}
         Some((p,source))
     }
-    fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool)->Option<Prepared>{
+    /// Production BTC only; use the same bounded IOC and bracket math but never inherit the Demo five-lot/100 USD limits.
+    pub fn prepare_live_btc(self,i:&Intent,s:Signal,now:u64,available_micro:i64)->Option<Prepared>{
+        if self.asset!=Asset::Btc||s.asset!=Asset::Btc||Signal::new(s.asset,s.binance,s.delta,now).is_none(){return None}
+        let q=s.delta;
+        let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,true,1,10_000_000)?;
+        p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(q.exchange_ns).saturating_add(MAX_AGE_NS));
+        (p.valid_until_ns>now).then_some(p)
+    }
+    fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool,lots:i32,capital_micro:i64)->Option<Prepared>{
         let tick=self.tick_micro as i128;
-        if self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>LOTS||
+        if self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>lots||
            q.bid<=0||q.ask<q.bid||q.exchange_ns>q.received_ns||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||
            reference_micro<=0||reference_at>now||now-reference_at>MAX_AGE_NS||
            self.maintenance_ppm==0||self.maintenance_ppm>=100_000||self.fee_gst_ppm>100_000{return None}
@@ -74,7 +82,7 @@ impl Product{
         if require_depth&&depth<(i.size as i64)*100_000_000{return None}
         if i.reduce_only{
             if !((i.before>0&&!buy&&i.size==i.before)||(i.before<0&&buy&&i.size==-i.before)){return None}
-        }else if i.before!=0||i.size!=LOTS{return None}
+        }else if i.before!=0||i.size!=lots{return None}
         // Bound adverse entry/exit limit to 5 bps, rounding inward.
         let limit=if buy{down(q.ask as i128*10005/10000,tick)}else{up((q.bid as i128*9995+9999)/10000,tick)};
         if limit<=0||limit>i64::MAX as i128||(buy&&limit<q.ask as i128)||(!buy&&limit>q.bid as i128){return None}
@@ -87,7 +95,7 @@ impl Product{
             let notional=(limit.max(q.ask as i128)*i.size as i128+denom-1)/denom;
             let fee_ppm=(self.fee_gst_ppm as i128*2).max(2000);
             let required=(notional+9)/10+(notional*fee_ppm+999999)/1000000;
-            if required>100_000_000||required>available_micro as i128{return None}
+            if required>capital_micro as i128||required>available_micro as i128{return None}
             reserve_micro=required as i64;
             // Conservative provisional estimate, not exchange liquidation.
             // 0.5% extra cushion; verify exchange-reported liquidation after fill.
@@ -136,6 +144,17 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
     fn prod(asset:Asset)->Product{Product{asset,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590}}
     fn quote(p:i64)->DemoQuote{DemoQuote{quote:Quote{bid:p,ask:p+100_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:1,received_ns:1,sequence:1},mark_micro:p,mark_at:1}}
     fn i(side:Direction,before:i32,reduce_only:bool)->Intent{Intent{id:"test-1".into(),product_id:12,side,size:5,reduce_only,before}}
+    #[test]fn live_btc_does_not_inherit_demo_quantity_or_budget(){
+        let p=prod(Asset::Btc);let d=quote(50_000_000_000);
+        let s=Signal::new(Asset::Btc,quote(50_200_000_000).quote,d.quote,1).unwrap();
+        let mut intent=i(Direction::Buy,0,false);intent.size=1;
+        let prepared=p.prepare_live_btc(&intent,s,1,10_000_000).unwrap();
+        assert_eq!(prepared.body["size"],1);assert!(prepared.reserve_micro<10_000_000);
+        assert!(prepared.stop_micro.is_some());assert!(p.prepare(&intent,d,1,100_000_000).is_none());
+        assert!(p.prepare_live_btc(&intent,s,1,1_000_000).is_none());
+        intent.size=5;assert!(p.prepare_live_btc(&intent,s,1,10_000_000).is_none());
+        assert!(prod(Asset::Eth).prepare_live_btc(&intent,s,1,10_000_000).is_none());
+    }
     #[test]fn shared_wallet_cannot_double_spend(){
         let mut w=SharedWallet::default();
         assert!(w.reserve(Asset::Btc,60_000_000,100_000_000));
