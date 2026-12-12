@@ -1,0 +1,82 @@
+name: Restore Demo owner after reporting reset collision
+on:
+  push:
+    branches: [diagnostics/eth-missed-dec11]
+    paths: ['.github/workflows/restore-demo-after-reset.yml']
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Restore only the exact pre-reset owner if failed and flat
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-demo-execution.service
+          expected=3b8e8f3d32869a6005359ddfdac7d8c7ca094976
+          backup="$root/backup-concurrent-demo-48906903473"
+          test "$(cat "$root/DEMO_EXECUTION_COMMIT")" = b67b335372cef0253c5b476bd5146242a8121fee
+          test "$(systemctl --user show "$unit" -p MainPID --value)" = 0
+          test "$(systemctl --user show "$unit" -p ActiveState --value)" = failed
+          test "$(cat "$backup/DEMO_EXECUTION_COMMIT")" = "$expected"
+          python3 - "$root" <<'PY'
+          import pathlib,json,sys
+          r=pathlib.Path(sys.argv[1]);d=r/'data'
+          s=json.loads((d/'demo-execution-status.json').read_text())
+          assert s['state']=='startup_failed' and s['orders_enabled'] is False
+          rows=sorted((d/'demo-execution-journal').glob('*.state.json'))
+          assert rows
+          v=json.loads(rows[-1].read_text())
+          assert v['seq']==112
+          assert all(x['owned']==0 and x['pending'] is None and not x['halted'] for x in v['state']['demo'])
+          assert json.loads((d/'demo-reporting-baseline.json').read_text())['mode']
+          p=r/'bin/leadlag-dashboard-export.py'
+          if p.is_file():
+              lines=p.read_text().splitlines()
+              for i in range(55,min(180,len(lines))): print('EXPORTER_LINE',i+1,lines[i])
+          PY
+          test -x "$backup/demo-execution.running"
+          "$backup/demo-execution.running" --help
+          cp -a "$root/bin/demo-execution" "$backup/demo-execution.failed-reset"
+          install -m 0700 "$backup/demo-execution.running" "$root/bin/demo-execution.restore"
+          mv "$root/bin/demo-execution.restore" "$root/bin/demo-execution"
+          printf '%s\n' "$expected" > "$root/DEMO_EXECUTION_COMMIT"
+          systemctl --user reset-failed "$unit"
+          systemctl --user start "$unit"
+          for i in $(seq 1 20); do
+            sleep 1
+            if python3 - "$root" <<'PY'
+          import pathlib,json,sys,time
+          s=json.loads((pathlib.Path(sys.argv[1])/'data/demo-execution-status.json').read_text())
+          assert 0<=time.time_ns()-s['updated_ns']<5_000_000_000
+          assert s.get('write_armed') is True
+          assert s.get('orders_enabled') is True
+          assert len(s.get('lanes',[]))==2
+          print('RESTORED_STATUS',json.dumps({k:s[k] for k in ('state','orders_enabled','diagnostic','lanes','accounting')}))
+          PY
+            then exit 0; fi
+          done
+          systemctl --user show "$unit" -p ActiveState -p SubState -p Result
+          exit 1
+          REMOTE
