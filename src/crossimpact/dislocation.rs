@@ -169,6 +169,38 @@ impl Engine{
         self.view(at).is_some_and(|v|expected_bps(price,edge.side,v,entry_fee).is_some_and(|x|x>=MIN_EDGE_BPS))&&
             self.funding.is_some_and(|(seen,next)|seen<=at&&at-seen<=300*SEC&&next==edge.funding_at&&next>at)
     }
+    // Observational diagnostics only: same ordering and predicates as the
+    // production edge gate. Independent cost statistics do not bypass gates.
+    pub(super) fn gate_status(&self,at:u64)->Result<View,&'static str>{
+        let [Some(d),Some(b),Some(y)]=self.quotes else{return Err("missing_quote")};
+        if ![d,b,y].iter().all(|q|quote_ok(*q,at)){return Err("stale_or_invalid_quote")}
+        let Some((ft,fx))=self.fx else{return Err("missing_fx")};
+        if ft>at||at-ft>FX_AGE{return Err("stale_fx")}
+        if !(0.9..=1.1).contains(&(fx as f64/1e6)){return Err("invalid_fx")}
+        if bps(b.mid() as f64,y.mid() as f64).abs()>MAX_REF_DISAGREEMENT_BPS{return Err("reference_disagreement")}
+        if self.basis.is_none(){return Err("basis_warmup")}
+        self.view(at).ok_or("basis_stale_or_invalid")
+    }
+    pub(super) fn gate_funding(&self,kind:Kind,at:u64)->Result<(),&'static str>{
+        let Some((ft,next))=self.funding else{return Err("missing_funding")};
+        if ft>at||at-ft>300*SEC{return Err("stale_funding")}
+        if next<=at.saturating_add(kind.hold()+10*SEC){return Err("funding_too_close")}
+        Ok(())
+    }
+    pub(super) fn gate_confirm(&self,kind:Kind,at:u64,v:View,side:i8)->Result<(),&'static str>{
+        if self.previous(at,kind.window()).is_none(){return Err("strategy_history_missing")}
+        if kind.needs_depth()&&v.depth.is_none(){return Err("strategy_depth_missing")}
+        if self.confirms(kind,at,v,side){Ok(())}else{Err("strategy_confirmation")}
+    }
+    pub(super) fn gate_cost(&self,q:Quote,v:View,side:i8,maker:bool,fee:f64)->Option<f64>{
+        expected_bps(entry_price(q,side,maker),side,v,fee)
+    }
+    pub(super) fn gate_min_edge()->f64{MIN_EDGE_BPS}
+    pub(super) fn reference_disagreement(&self,at:u64)->Option<f64>{
+        let b=self.quotes[1]?;let y=self.quotes[2]?;
+        if !quote_ok(b,at)||!quote_ok(y,at){return None}
+        Some(bps(b.mid() as f64,y.mid() as f64).abs())
+    }
     pub fn ready(&self,at:u64)->bool{self.view(at).is_some()&&self.funding_at(at).is_some_and(|next|next>at)}
 }
 pub(super) fn entry_price(q:Quote,side:i8,maker:bool)->f64{
