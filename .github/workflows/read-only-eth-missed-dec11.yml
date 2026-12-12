@@ -49,6 +49,18 @@ jobs:
                   r=d/'demo-execution-journal'/f'{seq:020}.state.json'
                   if r.exists():
                       z=json.loads(r.read_text());emit('BASELINE_JOURNAL',{'seq':z['seq'],'lanes':[{k:l.get(k) for k in ('owned','pending','halted')} for l in z['state']['demo']]})
+          p=d/'demo-reporting-baseline.json'
+          if p.exists():
+              v=json.loads(p.read_text());emit('LEGACY_BASELINE_KEYS',list(v) if isinstance(v,dict) else type(v).__name__)
+              if isinstance(v,dict):
+                  emit('LEGACY_BASELINE_SHAPE',{k:list(x) if isinstance(x,dict) else type(x).__name__ for k,x in v.items() if k in ('BTC','ETH','btc','eth','assets','paper','order','accounting','baseline','created_ns','started_ns','reset_ns')})
+          for base in [root/'dashboard',root/'bin',root/'data']:
+              if base.is_dir():
+                  for p in base.iterdir():
+                      if p.is_file() and p.suffix in ('.py','.html','.js') and p.stat().st_size<2_000_000:
+                          txt=p.read_text(errors='replace')
+                          if 'demo-reporting-baseline' in txt or 'demo-execution-status' in txt:
+                              emit('DASHBOARD_SOURCE',{'path':str(p.relative_to(root)),'matches':[{'line':i+1,'text':l.strip()[:240]} for i,l in enumerate(txt.splitlines()) if 'demo-reporting-baseline' in l or 'demo-execution-status' in l][:12]})
           emit('DATA_NAMES',[p.name for p in d.iterdir() if 'report' in p.name or 'shadow' in p.name or 'leadlag' in p.name])
           PY
           systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID -p Result
@@ -79,3 +91,5 @@ jobs:
 # Verify parallel-exit deployment runtime and post-deployment trade evidence.
 
 # Diagnose failed reporting epoch activation without mutating VPS.
+
+# Inspect legacy baseline schema and dashboard readers without printing account details.
