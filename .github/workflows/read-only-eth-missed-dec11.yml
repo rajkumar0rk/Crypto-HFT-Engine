@@ -101,3 +101,5 @@ jobs:
 # Compare documented signed position variants, wallet and active-order requests.
 
 # Read BTC actual fill receipts and closed accounting versus shadow model.
+
+# Verify parallel-exit deployment runtime and post-deployment trade evidence.
