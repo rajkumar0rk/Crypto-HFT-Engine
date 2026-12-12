@@ -29,6 +29,7 @@ pub(super) struct Edge{pub side:i8,pub fair:f64,pub gap_bps:f64,pub expected_bps
 pub(super) struct Engine{
     binance_only:bool,
     points_mode:bool,
+    delta_only:bool,
     quotes:[Option<Quote>;3],fx:Option<(u64,i64)>,funding:Option<(u64,u64)>,
     history:VecDeque<Sample>,basis:Option<(f64,f64)>,
     depth:Option<(u64,crate::depth::Levels)>,
@@ -59,10 +60,11 @@ impl Engine{
     pub fn binance_only()->Self{Self{binance_only:true,..Self::default()}}
     pub fn is_binance_only(&self)->bool{self.binance_only}
     pub fn points()->Self{Self{binance_only:true,points_mode:true,..Self::default()}}
+    pub fn delta_only()->Self{Self{delta_only:true,..Self::default()}}
     pub fn mode(&self)->&'static str{if self.points_mode{"binance-points"}else if self.binance_only{"binance-only"}else{"binance-bybit"}}
     pub fn is_points(&self)->bool{self.points_mode}
-    pub fn ignores(&self,d:&Decoded)->bool{self.binance_only&&matches!(d,Decoded::Gap(3)|Decoded::Quote(Venue::Bybit,_)|Decoded::ReferenceTrades(Venue::Bybit,_)|Decoded::Reference(Venue::Bybit,_))}
-    pub fn clear(&mut self){*self=Self{binance_only:self.binance_only,points_mode:self.points_mode,..Self::default()}}
+    pub fn ignores(&self,d:&Decoded)->bool{(self.delta_only&&matches!(d,Decoded::Gap(1..=3)|Decoded::Quote(Venue::Binance|Venue::Bybit,_)|Decoded::ReferenceTrades(_,_)|Decoded::Reference(_,_)))||self.binance_only&&matches!(d,Decoded::Gap(3)|Decoded::Quote(Venue::Bybit,_)|Decoded::ReferenceTrades(Venue::Bybit,_)|Decoded::Reference(Venue::Bybit,_))}
+    pub fn clear(&mut self){*self=Self{binance_only:self.binance_only,points_mode:self.points_mode,delta_only:self.delta_only,..Self::default()}}
     pub fn invalidate_quote(&mut self,v:Venue){self.quotes[v as usize]=None;}
     pub fn funding_at(&self,at:u64)->Option<u64>{self.funding.filter(|(seen,_)|*seen<=at&&at-*seen<=300*SEC).map(|(_,next)|next)}
     fn trade(&mut self,at:u64,i:usize,t:&Trade){
