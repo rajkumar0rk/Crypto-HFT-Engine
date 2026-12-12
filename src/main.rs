@@ -156,7 +156,7 @@ async fn main() -> Result<()> {
             capture(path, limit, config()?, args[1] == "live-paper",seconds).await
         }
         #[cfg(feature="testnet-execution")]
-        Some("replay-dislocations")=>crypto_hft_engine::crossimpact::replay_dislocations(std::path::Path::new(args.get(2).ok_or("replay-dislocations DATA_DIR REPORT_PATH [MAX_SEGMENTS]")?),std::path::Path::new(args.get(3).ok_or("missing report path")?),args.get(4).map(|v|v.parse()).transpose()?.unwrap_or(30)),
+        Some("replay-dislocations")=>crypto_hft_engine::crossimpact::replay_dislocations(std::path::Path::new(args.get(2).ok_or("replay-dislocations DATA_DIR REPORT_PATH [MAX_SEGMENTS]")?),std::path::Path::new(args.get(3).ok_or("missing report path")?),args.get(4).map(|v|v.parse()).transpose()?.unwrap_or(30),match args.get(5).map(String::as_str){None|Some("binance-bybit")=>false,Some("binance-only")=>true,_=>return Err("reference mode must be binance-only or binance-bybit".into())}),
         Some("verify-spread-import")=>crypto_hft_engine::crossimpact::verify_spread_import(std::path::Path::new(args.get(2).ok_or("missing data directory")?),std::path::Path::new(args.get(3).ok_or("missing evidence path")?)),
         Some("forensic-spread")=>crypto_hft_engine::crossimpact::forensic_spread(std::path::Path::new(args.get(2).ok_or("forensic-spread DATA_DIR EVIDENCE_PATH")?),std::path::Path::new(args.get(3).ok_or("missing evidence path")?)),
         #[cfg(feature="testnet-execution")]
