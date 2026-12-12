@@ -7,6 +7,8 @@ rust-version = "1.85"
 [features]
 default = []
 testnet-execution = ["dep:reqwest", "dep:ring"]
+# Explicit opt-in: default commissioning builds contain no production POST path.
+live-orders = ["testnet-execution"]
 
 [[bin]]
 name = "delta-testnet"
