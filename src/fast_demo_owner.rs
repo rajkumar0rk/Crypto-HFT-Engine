@@ -53,11 +53,15 @@ impl IocRetry{
             *self=Self{action,..Self::default()};
         }
     }
+    #[cfg(test)]
     fn confirmed(&mut self,e:&crate::demo_reconcile::Evidence,now:u64){
+        self.confirm_terminal(&e.order,e.order_diagnostics.as_ref(),e.fills.is_empty(),now);
+    }
+    fn confirm_terminal(&mut self,o:&crate::leadlag_execution::OrderEvidence,d:Option<&crate::demo_reconcile::OrderDiagnostics>,zero_verified:bool,now:u64){
         self.eligible_until_ns=0;
-        if self.attempts==1&&self.continuous&&self.root.as_deref()==Some(e.order.id.as_str())
-            &&e.order.filled==0&&e.order.terminal==Terminal::Cancelled&&e.fills.is_empty()
-            &&e.order_diagnostics.as_ref().and_then(|d|d.cancellation_reason.as_deref())==Some("no_match_at_price"){
+        if self.attempts==1&&self.continuous&&self.root.as_deref()==Some(o.id.as_str())
+            &&o.filled==0&&o.terminal==Terminal::Cancelled&&zero_verified
+            &&d.and_then(|d|d.cancellation_reason.as_deref())==Some("no_match_at_price"){
             self.eligible_until_ns=now.saturating_add(MAX_AGE_NS);
         }
     }
@@ -165,7 +169,9 @@ pub struct FastOwner{
     cache:Option<Snapshot>,local:[Option<Snapshot>;2],parts:[Option<TimedPart>;5],refresh:[Option<JoinHandle<R<TimedPart>>>;5],
     posts:[Option<(Instant,JoinHandle<(R<Submission>,GuardTrace,PostTiming)>)>;2],
     audit:Audit,completion:Arc<Notify>,ioc_retry:[IocRetry;2],
-    rec:[Option<(Instant,JoinHandle<R<crate::demo_reconcile::Evidence>>)>;2],
+    rec:[Option<(Instant,u64,JoinHandle<R<crate::demo_reconcile::ExecutionProof>>)>;2],
+    accounting_tasks:[Option<(crate::demo_reconcile::DeferredReceipt,JoinHandle<R<Vec<crate::demo_reconcile::FillReceipt>>>)>;2],
+    accounting_retry:[Instant;2],accounting_failures:[u32;2],
     retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
     group_errors:[Option<&'static str>;5],group_error_ns:[u64;5],reconcile_errors:[Option<&'static str>;2],reconcile_attempts:[u32;2],
     last_snapshot_error:Option<&'static str>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],
@@ -181,14 +187,14 @@ impl FastOwner{
         let now=Instant::now();
         let ioc_retry=state.last_direct_intents().map(IocRetry::restored);
         Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),
-            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
     pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
     pub fn product(&self,a:Asset)->Option<Product>{self.reader.known_product(a)}
     pub fn product_ready(&self)->[bool;2]{self.reader.startup_ready()}
-    pub fn lane_permits(&self)->[bool;2]{let ready=self.product_ready();[0,1].map(|i|ready[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none())}
+    pub fn lane_permits(&self)->[bool;2]{let ready=self.product_ready();[0,1].map(|i|ready[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none()&&(self.state.runtime().demo[i].owned!=0||self.state.deferred_count(ASSETS[i])==0))}
     pub fn paper_settings(&self)->([Option<Product>;2],[Option<u64>;2]){
         let ready=self.product_ready();
         (ASSETS.map(|a|if ready[index(a)]{self.product(a)}else{None}),[0,1].map(|i|self.metrics.post_latency[i].percentile(50)))
@@ -208,7 +214,7 @@ impl FastOwner{
             "snapshot_refresh_min_ms":FAST_REFRESH.as_millis(),"configuration_refresh_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
-            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some())});
+            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),"accounting_in_flight":self.accounting_tasks.each_ref().map(|p|p.is_some()),"accounting_pending":ASSETS.map(|a|self.state.deferred_count(a)),"accounting_failures":self.accounting_failures});
         report["assets"]=json!(ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
                 "demo_quote_payloads":m.demo_payloads[i],"signal_fallback_payloads":m.signal_fallback_payloads[i],"payload_unavailable":m.payload_unavailable[i],"same_asset_pending_episodes":m.same_asset_pending[i],
                 "ioc_retry_eligible":m.ioc_retry_eligible[i],"ioc_retry_submitted":m.ioc_retry_submitted[i],"ioc_retry_filled":m.ioc_retry_filled[i],"ioc_retry_zero_fill":m.ioc_retry_zero[i],"ws_terminal_hints":m.ws_terminal_hints[i],
@@ -216,7 +222,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
         report["execution_matched_paper"]=self.audit.report();
         report
     }
@@ -294,18 +300,18 @@ impl FastOwner{
                 self.retry[i]=Instant::now();
                 println!("DEMO_STAGE asset={} stage=post_result elapsed_ms={} acknowledged={} pending={}",label(a),self.metrics.post_ack_ms[i],matches!(result,Ok(Submission::Acknowledged{..})),self.state.runtime().demo[i].pending.is_some());
             }
-            if self.rec[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
-                let (start,h)=self.rec[i].take().unwrap();let result=h.await?;
+            if self.rec[i].as_ref().is_some_and(|(_,_,h)|h.is_finished()){
+                let (start,start_us,h)=self.rec[i].take().unwrap();let result=h.await?;
                 self.metrics.reconcile_ms[i]=start.elapsed().as_millis() as u64;
                 match result{
-                    Ok(e)=>{let was_pending=self.state.runtime().demo[i].pending.is_some();let now=crate::journal::utc_ns()?;let outcome=self.state.reconcile_verified(a,&e,now)?;
+                    Ok(proof)=>{let was_pending=self.state.runtime().demo[i].pending.is_some();let now=crate::journal::utc_ns()?;let outcome=self.state.confirm_execution(a,&proof,start_us,now)?;let e=&proof.receipt;
                         if was_pending&&self.state.runtime().demo[i].pending.is_none()&&matches!(outcome,Outcome::Reconciled|Outcome::PartialHalt){
-                            self.audit.terminal(i,now,e.order.filled,e.order.size,e.order.reduce_only,e.order_diagnostics.as_ref());
+                            self.audit.terminal(i,now,e.order.filled,e.order.size,e.order.reduce_only,Some(&e.diagnostics));
                             if self.ioc_retry[i].attempts==2&&e.order.id.ends_with("-r"){
                                 if e.order.filled==e.order.size{self.metrics.ioc_retry_filled[i]+=1;}else if e.order.filled==0{self.metrics.ioc_retry_zero[i]+=1;}
                             }
                             if outcome==Outcome::Reconciled{
-                                self.ioc_retry[i].confirmed(&e,now);
+                                self.ioc_retry[i].confirm_terminal(&e.order,Some(&e.diagnostics),proof.zero_fills_verified,now);
                                 if self.ioc_retry[i].eligible_until_ns>now{self.metrics.ioc_retry_eligible[i]+=1;}
                             }
                         }
@@ -325,11 +331,31 @@ impl FastOwner{
                 if self.reader.known_product(a).is_none(){continue}
                 let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
                 let intent=self.state.runtime().demo[i].pending.clone().ok_or("missing pending intent record")?;
-                let ack=self.state.pending_ack_id(a)?;let reader=self.reader.clone();let completion=self.completion.clone();
+                let ack=self.state.pending_ack_id(a)?;let posted=self.state.pending_terminal_receipt(a)?;let reader=self.reader.clone();let completion=self.completion.clone();
                 let hint=private.borrow().terminal_hint(i,crate::status::unix_ms()).filter(|h|h.evidence(&intent,ack,start,crate::journal::utc_ns().unwrap_or(0)).is_some());
                 if hint.is_some(){self.metrics.ws_terminal_hints[i]+=1;}
                 self.reconcile_attempts[i]=self.reconcile_attempts[i].saturating_add(1);
-                self.rec[i]=Some((Instant::now(),tokio::task::spawn_local(async move{let result=reader.pending_evidence_hint(a,&intent,start,ack,hint).await;completion.notify_one();result})));
+                self.rec[i]=Some((Instant::now(),start,tokio::task::spawn_local(async move{let result=reader.confirm_execution(a,&intent,start,ack,posted,hint).await;completion.notify_one();result})));
+            }
+        }
+        // Accounting is a separate per-asset FIFO. No accounting task is
+        // joined on the signal/exit path; only a completed result is drained.
+        for a in ASSETS{
+            let i=index(a);
+            if self.accounting_tasks[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
+                let (d,h)=self.accounting_tasks[i].take().unwrap();
+                let accepted=match h.await?{
+                    Ok(fills)=>self.state.complete_deferred(a,&d,&fills)?,
+                    Err(e)=>{crate::demo_diagnostics::emit("deferred_accounting_failed",json!({"asset":label(a),"reason":crate::demo_diagnostics::reason(&e.to_string())}));false}
+                };
+                if accepted{self.accounting_failures[i]=0;self.accounting_retry[i]=Instant::now();}
+                else{self.accounting_failures[i]=self.accounting_failures[i].saturating_add(1);self.accounting_retry[i]=Instant::now()+reconcile_retry(self.accounting_failures[i]);}
+            }
+            if self.accounting_tasks[i].is_none()&&Instant::now()>=self.accounting_retry[i]{
+                if let Some(d)=self.state.deferred_front(a){
+                    let reader=self.reader.clone();let task=d.clone();let completion=self.completion.clone();
+                    self.accounting_tasks[i]=Some((d,tokio::task::spawn_local(async move{let r=reader.deferred_fills(a,&task).await;completion.notify_one();r})));
+                }
             }
         }
         let mut updated=false;
@@ -415,6 +441,7 @@ impl FastOwner{
                 if !self.metrics.blocked_episode[i]{self.metrics.same_asset_pending[i]+=1;self.metrics.blocked_episode[i]=true;}
                 continue
             }
+            if entry(next)&&self.state.deferred_count(a)>0{self.audit.block(i,now,"deferred_accounting_pending");continue}
             let Some(sig)=production[i]else{continue};
             // If an IOC was sent for this signal, only the single confirmed
             // cancellation retry is eligible. No automatic price chasing.
