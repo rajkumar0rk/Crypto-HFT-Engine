@@ -31,7 +31,7 @@ struct Account{
 impl Account{
     fn new(mode:Mode)->Self{Self{mode,order:None,position:None,signals:0,entries:0,closed:0,wins:0,rejected:0,net:0.0,fees:0.0,peak:0.0,dd:0.0,halted:false,reason:None,gap_exit:false,unresolved:0,last_receipt:None,evidence:Evidence::default()}}
     fn marker(&self)->(u64,u64,u64,bool,bool,bool,u64){(self.entries,self.closed,self.rejected,self.order.is_some(),self.halted,self.gap_exit,self.unresolved)}
-    fn gap(&mut self){if self.order.take().is_some(){self.rejected+=1;self.evidence.event("reject",0,json!({"reason":"market_gap_or_retirement"}));}if self.position.is_some(){self.gap_exit=true;}}
+    fn gap(&mut self){if let Some(o)=self.order.take(){self.rejected+=1;self.evidence.event("reject",o.signal_at,json!({"reason":"market_gap_or_retirement","timestamp_kind":"original_signal"}));}if self.position.is_some(){self.gap_exit=true;}}
     fn cost(&self)->f64{match self.mode{Mode::Taker=>FEE,Mode::MakerEntry=>MAKER_FEE}}
     fn signal(&mut self,at:u64,q:Quote,side:i8,hold:u64){
         if self.halted||self.order.is_some()||self.position.is_some()||side==0{return}
@@ -136,9 +136,9 @@ impl Forward{
     pub fn reset_market(&mut self){self.learner=Learner::new(self.kind);for a in &mut self.accounts{a.gap();}for v in &mut self.variants{v.reset_market();}}
     pub fn focus_s9(&mut self){self.focused=true;for (i,a) in self.accounts.iter_mut().enumerate(){if self.kind!=Kind::Reversion||i==0{a.gap();}}if self.kind==Kind::Reversion&&self.variants.is_empty(){self.variants=s9::variants();}}
     fn retained(&self,i:usize)->bool{!self.focused||(self.kind==Kind::Reversion&&i==1)}
-    pub fn marker(&self)->( [(u64,u64,u64,bool,bool,bool,u64);2],Vec<(u64,u64,u64,bool,bool,bool,u64)>,Vec<u64>){(self.accounts.each_ref().map(|a|a.marker()),self.variants.iter().map(|v|v.account.marker()).collect(),self.accounts.iter().map(|a|a.evidence.seq).chain(self.variants.iter().map(|v|v.account.evidence.seq)).collect())}
+    pub fn marker(&self)->([(u64,u64,u64,bool,bool,bool,u64);2],[u64;2],[(u64,u64,u64,bool,bool,bool,u64,u64);12]){let mut vs=[(0,0,0,false,false,false,0,0);12];for (i,v) in self.variants.iter().take(12).enumerate(){let a=&v.account;let m=a.marker();vs[i]=(m.0,m.1,m.2,m.3,m.4,m.5,m.6,a.evidence.seq)}(self.accounts.each_ref().map(|a|a.marker()),self.accounts.each_ref().map(|a|a.evidence.seq),vs)}
     pub fn active(&self)->usize{self.accounts.iter().enumerate().filter(|(i,a)|self.retained(*i)&&!a.halted).count()+self.variants.iter().filter(|v|!v.account.halted).count()}
-    pub fn report(&self,now:u64)->Vec<Value>{let mut rows=self.accounts.iter().enumerate().map(|(i,a)|{let mut r=a.report(self.kind,&self.learner,now);r["retired"]=json!(!self.retained(i));if !self.retained(i){r["state"]=json!(if a.position.is_some(){"retired-draining"}else{"retired"});}r}).collect::<Vec<_>>();rows.extend(self.variants.iter().map(|v|v.report(&self.learner,now)));rows}
+    pub fn report(&self,now:u64)->Vec<Value>{let mut rows=self.accounts.iter().enumerate().map(|(i,a)|{let mut r=a.report(self.kind,&self.learner,now);r["audit_events"]=json!(a.evidence.seq);r["retired"]=json!(!self.retained(i));if !self.retained(i){r["state"]=json!(if a.position.is_some(){"retired-draining"}else{"retired"});}r}).collect::<Vec<_>>();rows.extend(self.variants.iter().map(|v|v.report(&self.learner,now)));rows}
     pub fn apply(&mut self,anchor:u64,at:u64,d:&Decoded)->R<()>{
         let utc=anchor.checked_add(at).ok_or("forward clock overflow")?;
         if self.focused&&self.kind!=Kind::Reversion{
@@ -152,14 +152,14 @@ impl Forward{
             Decoded::Fx(f)=>self.learner.features.fx=Some((utc,*f)),
             Decoded::DeltaTrade(t)=>{
                 if t.exchange_ns>utc||utc-t.exchange_ns>2*SEC{return Ok(())}
-                self.learner.features.trade(utc,t);for a in &mut self.accounts{let before=a.marker();let order=a.order;let p=a.position;a.trade(utc,t);if self.focused{a.evidence.transition(utc,before,order,p,a.marker(),a.order,a.position,a.last_receipt.as_ref(),None,true);}}
+                self.learner.features.trade(utc,t);for a in &mut self.accounts{let before=a.marker();let order=a.order;let p=a.position;a.trade(utc,t);if self.focused{let after=a.marker();a.evidence.transition(utc,before,order,p,after,a.order,a.position,a.last_receipt.as_ref(),None,true);}}
             },
             Decoded::Quote(v,q)=>{
                 let q=Quote{received_ns:utc,..*q};
                 if q.exchange_ns>utc||utc-q.exchange_ns>2*SEC||q.bid<=0||q.ask<q.bid||q.bid_size<=0||q.ask_size<=0{return Ok(())}
-                if !self.learner.features.update(*v,q){self.learner.gap();for a in &mut self.accounts{a.gap();}return Ok(())}
+                if !self.learner.features.update(*v,q){self.learner.gap();for a in &mut self.accounts{a.gap();}for variant in &mut self.variants{variant.feed_regression(*v);}return Ok(())}
                 if *v!=Venue::Delta{return Ok(())}
-                for a in &mut self.accounts{let before=a.marker();let order=a.order;let p=a.position;if self.focused{a.evidence.mark(q,p);}a.quote(utc,q,self.kind.hold());if self.focused{a.evidence.transition(utc,before,order,p,a.marker(),a.order,a.position,a.last_receipt.as_ref(),Some(q),false);}}
+                for a in &mut self.accounts{let before=a.marker();let order=a.order;let p=a.position;if self.focused{a.evidence.mark(q,p);}a.quote(utc,q,self.kind.hold());if self.focused{let after=a.marker();a.evidence.transition(utc,before,order,p,after,a.order,a.position,a.last_receipt.as_ref(),Some(q),false);}}
                 let mut done=Vec::new();
                 for(i,t)in self.learner.pending.iter_mut().enumerate(){if let Some(r)=t.advance(q){done.push((i,r));}}
                 for(i,_)in done.iter().rev(){self.learner.pending.remove(*i);}
