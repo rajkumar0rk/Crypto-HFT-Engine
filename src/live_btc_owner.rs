@@ -1,0 +1,281 @@
+//! Production BTC-only owner, compiled only with live-orders. No Demo
+//! credentials, journal, socket or mutable Demo state is used.
+use crate::{live_btc::{self,Reader},demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::Receiver,journal,status};
+use serde::{Serialize,Deserialize};
+use serde_json::{Value,json};
+use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
+type R<T>=Result<T,Box<dyn std::error::Error>>;
+const DAY_NS:u64=86_400_000_000_000;
+const IST_NS:u64=19_800_000_000_000;
+const LOSS_E8:i128=100_000_000; // proposed $1 daily entry halt, not a guaranteed loss cap
+fn day(now:u64)->u64{now.saturating_add(IST_NS)/DAY_NS}
+fn signed(v:&Value)->Option<i128>{
+    let s=v.as_str()?;if let Some(s)=s.strip_prefix('-'){Some(-(crate::fixed(s,8)? as i128))}else{Some(crate::fixed(s,8)? as i128)}
+}
+fn u(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
+fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
+    if v["success"]!=true{return Err("wallet response unverified".into())}
+    let rows=v["result"].as_array().ok_or("wallet rows missing")?;
+    let mut usd=rows.iter().filter(|r|r["asset_symbol"]=="USD");
+    let r=usd.next().ok_or("missing USD wallet")?;
+    if usd.next().is_some()||u(&r["user_id"])!=Some(account){return Err("wallet identity mismatch".into())}
+    if rows.iter().any(|r|r["asset_symbol"]!="USD"&&signed(&r["balance"])!=Some(0)){return Err("foreign funded wallet".into())}
+    let b=signed(&r["balance"]).filter(|x|*x>=0).ok_or("invalid wallet total")?;
+    // Available margin may have >8 decimals. Round down, never up.
+    let raw=r["available_balance"].as_str().ok_or("missing available margin")?;
+    let (whole,frac)=raw.split_once('.').unwrap_or((raw,""));
+    if !frac.bytes().all(|x|x.is_ascii_digit()){return Err("invalid available margin".into())}
+    let avail=crate::fixed(&format!("{whole}.{}",&frac[..frac.len().min(6)]),6).ok_or("invalid available margin")?;
+    if avail as i128*100>b{return Err("available exceeds total".into())}
+    Ok((b,avail.min(live_btc::CAPITAL_MICRO)))
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct Pending{intent:Intent,started_ns:u64,body:Value}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct State{
+    seq:u64,account:u64,pid:u64,owned:i32,pending:Option<Pending>,entry:Option<Leg>,
+    entries:u64,closed:u64,gross_e8:i128,commission_e8:i128,
+    epoch_ns:u64,initial_wallet_e8:i128,flat_wallet_e8:i128,
+    day:u64,day_start_e8:i128,day_halted:bool,integrity_halted:bool,
+    posted_net_e8:Option<i128>,last_trade:Option<Value>,last_terminal:Option<Value>,
+    stop_verified:bool,last_signal_ns:u64,
+}
+impl State{
+    fn new(account:u64,pid:u64,wallet:i128,now:u64)->R<Self>{
+        if account==0||pid==0||wallet<=0||wallet>1_000_000_000{return Err("initial capital outside $10".into())}
+        Ok(Self{seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
+            epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0})
+    }
+    fn valid(&self)->bool{
+        self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=1&&self.closed<=self.entries&&
+        self.entries-self.closed==u64::from(self.owned!=0)&&self.entry.is_some()==(self.owned!=0)&&
+        self.pending.as_ref().is_none_or(|p|p.intent.product_id==self.pid&&p.intent.size==1&&p.intent.before==self.owned&&p.started_ns>0)
+    }
+    fn admit(&self,s:Signal,now:u64,p:Product,available:i64)->Option<Prepared>{
+        if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns||
+            (self.owned==0&&(self.day_halted||self.posted_net_e8.is_none()||day(now)!=self.day)){return None}
+        let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
+        live_btc::plan(p,s,now,available,self.owned,false,&id)
+    }
+    fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
+        if self.pending.is_some()||p.intent.before!=self.owned||p.intent.product_id!=self.pid||p.intent.size!=1||
+           now>=p.valid_until_ns||s.observed_ns<=self.last_signal_ns{return Err("invalid live intent".into())}
+        self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone()});self.last_signal_ns=s.observed_ns;Ok(())
+    }
+    fn resolve(&mut self,e:&demo_reconcile::TerminalReceipt,actual:i32,fills:&[demo_reconcile::FillReceipt],protected:bool)->R<()>{
+        let p=self.pending.as_ref().ok_or("no pending live intent")?;
+        if !e.matches(&p.intent)||p.intent.size!=1{return Err("foreign terminal evidence".into())}
+        let filled=e.order.filled;
+        let expected=self.owned+if p.intent.side==Direction::Buy{filled}else{-filled};
+        if actual!=expected||actual.unsigned_abs()>1{return Err("live position mismatch".into())}
+        if filled==0{
+            if !fills.is_empty(){return Err("zero fill contradicted by receipts".into())}
+        }else{
+            let l=Leg::from_receipts(&e.order,e.exchange_order_id,fills).ok_or("incomplete live fill receipts")?;
+            if p.intent.reduce_only{
+                let entry=self.entry.as_ref().ok_or("missing owned entry receipt")?;
+                let c=crate::demo_accounting::closed(Asset::Btc,entry,&l,None,None).ok_or("invalid live close accounting")?;
+                self.closed+=1;self.gross_e8+=c.gross_e8;self.commission_e8+=c.reported_commission_e8;
+                self.last_trade=Some(serde_json::to_value(c)?);self.entry=None;
+                self.posted_net_e8=None; // not verified until wallet cashflow reconciliation
+            }else{
+                if self.entry.is_some(){return Err("duplicate live position".into())}
+                self.entries+=1;self.entry=Some(l);
+                self.posted_net_e8=None;
+            }
+        }
+        self.owned=actual;self.pending=None;self.stop_verified=actual!=0&&protected;
+        if actual!=0&&!protected{self.integrity_halted=true;}
+        self.last_terminal=Some(json!({"order":e,"fills":fills,"position_lots":actual,"stop_verified":protected}));
+        if !self.valid(){return Err("invalid reconciled live state".into())}Ok(())
+    }
+    fn flat_cashflow(&mut self,wallet:i128,posted:i128,now:u64)->R<()>{
+        if self.pending.is_some()||self.owned!=0||wallet<0||wallet-self.initial_wallet_e8!=posted{return Err("wallet cashflow mismatch".into())}
+        self.flat_wallet_e8=wallet;self.posted_net_e8=Some(posted);
+        // Carry a previous day's open position loss into the current day
+        // conservatively; never reset the baseline during unresolved exposure.
+        if wallet-self.day_start_e8<= -LOSS_E8{self.day_halted=true;}
+        if day(now)>self.day{self.day=day(now);self.day_start_e8=wallet;self.day_halted=false;}
+        Ok(())
+    }
+}
+// Every committed state is an immutable, sequential journal record. Publish
+// through fsync+rename; a crash before rename leaves no submitted authority.
+struct Store{dir:PathBuf,_lock:File}
+impl Store{
+    fn open(dir:&Path)->R<Self>{
+        fs::create_dir_all(dir)?;fs::set_permissions(dir,fs::Permissions::from_mode(0o700))?;
+        let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join("owner.lock"))?;
+        fs2::FileExt::try_lock_exclusive(&lock)?;
+        Ok(Self{dir:dir.to_owned(),_lock:lock})
+    }
+    fn load(&self)->R<Option<State>>{
+        let mut paths=vec![];
+        for f in fs::read_dir(&self.dir)?{let f=f?;let name=f.file_name().to_string_lossy().into_owned();if name.ends_with(".state.json"){if !f.file_type()?.is_file(){return Err("non-file journal entry".into())}paths.push(f.path());}}
+        paths.sort();let mut prior:Option<State>=None;
+        for (i,path) in paths.iter().enumerate(){
+            let s:State=serde_json::from_reader(File::open(path)?)?;
+            if !s.valid()||s.seq!=i as u64+1||path.file_name().and_then(|n|n.to_str())!=Some(format!("{:020}.state.json",s.seq).as_str())||
+               prior.as_ref().is_some_and(|p|p.account!=s.account||p.pid!=s.pid||p.epoch_ns!=s.epoch_ns||p.entries>s.entries||p.closed>s.closed){return Err("live journal integrity failure".into())}
+            prior=Some(s);
+        }Ok(prior)
+    }
+    fn commit(&self,s:&mut State)->R<()>{
+        if !s.valid(){return Err("invalid journal state".into())}
+        let next=s.seq.checked_add(1).ok_or("sequence overflow")?;s.seq=next;
+        let path=self.dir.join(format!("{next:020}.state.json"));
+        if path.exists(){return Err("live journal sequence already exists".into())}
+        let tmp=self.dir.join(format!("{next:020}.tmp"));
+        let mut f=OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        serde_json::to_writer(&mut f,s)?;f.flush()?;f.sync_all()?;drop(f);
+        fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
+    }
+}
+fn posted_cashflows(rows:&[Value],pid:u64)->R<i128>{
+    let mut ids=std::collections::HashSet::new();let mut sum=0i128;
+    for r in rows{
+        let id=u(&r["id"]).filter(|x|*x>0).ok_or("missing wallet receipt id")?;
+        if !ids.insert(id)||u(&r["asset_id"])!=Some(14)||u(&r["product_id"])!=Some(pid)||
+            !matches!(r["transaction_type"].as_str(),Some("cashflow"|"commission"|"funding"|"commission_rebate"|"liquidation_fee")){
+            return Err("unsupported or non-trading wallet cashflow".into())
+        }
+        sum=sum.checked_add(signed(&r["amount"]).ok_or("invalid cashflow precision")?).ok_or("cashflow overflow")?;
+    }Ok(sum)
+}
+async fn actual(r:&Reader,p:Product)->R<i32>{
+    let a=demo_reconcile::position(&r.get("/v2/positions",&format!("?product_id={}",p.id),false).await?)?;
+    if a.unsigned_abs()>1{return Err("position exceeds one lot".into())}Ok(a)
+}
+async fn protection(r:&Reader,p:Product,account:u64,a:i32)->R<bool>{
+    let (pos,orders)=tokio::try_join!(r.get("/v2/positions/margined","",false),r.get("/v2/orders","?state=open,pending&page_size=100",false))?;
+    demo_reconcile::protection(&pos,&orders,p,account,a)
+}
+async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
+    let pend=s.pending.clone().ok_or("no pending intent")?;
+    let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
+    let receipt=demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?;
+    let end=journal::utc_ns()?/1000;
+    let start=pend.started_ns/1000;
+    let q=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",p.id,start.saturating_sub(1_000_000),end);
+    let rows=r.all("/v2/fills",&q).await?;
+    let fills=demo_reconcile::fills(&rows,&pend.intent,&receipt.order,receipt.exchange_order_id,Asset::Btc)?;
+    let a=actual(r,p).await?;
+    let protected=protection(r,p,s.account,a).await?;
+    let mut next=s.clone();next.resolve(&receipt,a,&fills,protected)?;store.commit(&mut next)?;*s=next;Ok(())
+}
+async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
+    let w=r.get("/v2/wallet/balances","",false).await?;
+    let (wallet,avail)=wallet_balance(&w,s.account)?;
+    let end=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=100",s.epoch_ns/1000,end/1000);
+    let rows=r.all("/v2/wallet/transactions",&q).await?;
+    let posted=posted_cashflows(&rows,s.pid)?;
+    let mut next=s.clone();next.flat_cashflow(wallet,posted,end)?;
+    if next.flat_wallet_e8!=s.flat_wallet_e8||next.posted_net_e8!=s.posted_net_e8||next.day!=s.day||next.day_halted!=s.day_halted{
+        store.commit(&mut next)?;*s=next;
+    }Ok(avail)
+}
+fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
+    json!({"mode":"live_btc_execution","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":state,"updated_ms":now/1_000_000,
+       "capital_micro":live_btc::CAPITAL_MICRO,"lots":1,"leverage":10,"account_preflight_verified":true,"available_micro":available,
+       "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.posted_net_e8.is_some()&&day(now)==s.day)),
+       "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
+       "owned_lots":s.owned,"pending":s.pending.is_some(),"stop_verified":s.stop_verified,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
+}
+pub async fn run(root:&Path)->R<()>{
+    // Unit ships with NO. This code path requires explicit live feature and
+    // operator configuration; never arm using Demo variables.
+    if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES"){return Err("live write gate closed".into())}
+    let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
+    let reader=Reader::from_env()?;
+    let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
+    let store=Store::open(&root.join("data/live-btc/orders"))?;
+    let out=root.join("public/live-btc.json");
+    let p=reader.identity_product(account).await?;
+    let mut s=if let Some(s)=store.load()?{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
+        let (_,available)=reader.preflight(account).await?;
+        if available<=0{return Err("insufficient initial margin".into())}
+        let (wallet,_)=wallet_balance(&reader.get("/v2/wallet/balances","",false).await?,account)?;
+        let mut s=State::new(account,p.id,wallet,journal::utc_ns()?)?;store.commit(&mut s)?;s
+    };
+    // No new admission before recovery of any retained pending intent.
+    let mut available=None;let mut refreshed=Instant::now()-Duration::from_secs(60);
+    let mut last_status=Instant::now()-Duration::from_secs(60);
+    let mut last_reconcile=Instant::now()-Duration::from_secs(60);
+    let mut startup_verified=false;
+    loop{
+        let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
+        let mut state="waiting_for_signal";
+        if s.pending.is_some(){
+            state="reconciling_unknown_or_terminal";
+            if last_reconcile.elapsed()>=Duration::from_millis(500){
+                last_reconcile=Instant::now();
+                if reconcile(&reader,p,&mut s,&store).await.is_ok(){refreshed=Instant::now()-Duration::from_secs(60);startup_verified=false;}
+            }
+        }else if s.integrity_halted{state="integrity_halted";}
+        else{
+            if refreshed.elapsed()>=Duration::from_secs(5){
+                refreshed=Instant::now();available=None;startup_verified=false;
+                let evidence=async{
+                    let a=actual(&reader,p).await?;
+                    if a!=s.owned{return Err::<Option<i64>,Box<dyn std::error::Error>>("unmatched live position; manual receipt recovery required".into())}
+                    let protected=protection(&reader,p,account,a).await?;
+                    if a!=0&&!protected{return Err("live stop unverified".into())}
+                    if a==0{Ok(Some(cashflow(&reader,&mut s,&store).await?))}else{Ok(None)}
+                }.await;
+                if let Ok(v)=evidence{available=v;startup_verified=true;}
+            }
+            if !startup_verified{state="waiting_for_verified_account";}
+            else if s.owned==0&&s.day_halted{state="daily_loss_halted";}
+            else if let Some(signal)=sig{
+                let t=journal::utc_ns()?;
+                if let Some(prepared)=s.admit(signal,t,p,available.unwrap_or(0)){
+                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit(&mut next)?;s=next;
+                    // Re-read the latest signal after journal fsync. If the
+                    // deadline passed, prove no send by local transition.
+                    let t=journal::utc_ns()?;
+                    let current=ipc.latest.borrow().signals(t)[0];
+                    if t>=prepared.valid_until_ns||current.and_then(|v|live_btc::plan(p,v,t,available.unwrap_or(0),s.owned,false,&prepared.intent.id)).is_none_or(|q|q.intent!=prepared.intent){
+                        let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
+                    }else{
+                        // POST acknowledgement is never counted as a fill.
+                        // Even an ambiguous POST result retains the pending id.
+                        let _=reader.post_ioc(&prepared).await;state="submitted_reconcile_required";
+                    }
+                    available=None;startup_verified=false;refreshed=Instant::now()-Duration::from_secs(60);
+                }
+            }
+        }
+        if last_status.elapsed()>=Duration::from_secs(1){
+            let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
+            if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
+            status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
+        }
+        tokio::select!{_=events.changed()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}
+    }
+}
+#[cfg(test)]mod tests{
+    use super::*;
+    #[test]fn durable_pending_survives_restart_and_zero_fill_requires_matching_receipts(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-owner-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=Store::open(&d).unwrap();let mut s=State::new(42,27,1_000_000_000,t).unwrap();store.commit(&mut s).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,p,10_000_000).unwrap();s.begin(&p,sig,t).unwrap();store.commit(&mut s).unwrap();
+        drop(store);let store=Store::open(&d).unwrap();let mut s=store.load().unwrap().unwrap();
+        assert!(s.pending.is_some());assert!(s.admit(sig,t,Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590},10_000_000).is_none());
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,"side":"buy","size":1,"unfilled_size":1,"reduce_only":false,"state":"cancelled"}}),&p.intent,42,Asset::Btc).unwrap();
+        assert!(s.resolve(&receipt,1,&[],false).is_err());s.resolve(&receipt,0,&[],false).unwrap();store.commit(&mut s).unwrap();
+        assert!(store.load().unwrap().unwrap().pending.is_none());drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn posted_cashflow_and_daily_loss_are_fail_closed(){
+        let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let rows=vec![json!({"id":1,"asset_id":14,"product_id":27,"transaction_type":"commission","amount":"-0.1"}),json!({"id":2,"asset_id":14,"product_id":27,"transaction_type":"cashflow","amount":"-0.9"})];
+        let n=posted_cashflows(&rows,27).unwrap();assert_eq!(n,-100_000_000);
+        assert!(s.flat_cashflow(1_000_000_000,n,t).is_err());s.flat_cashflow(900_000_000,n,t).unwrap();assert!(s.day_halted);
+        assert!(posted_cashflows(&[json!({"id":3,"asset_id":14,"product_id":27,"transaction_type":"deposit","amount":"1"})],27).is_err());
+        assert!(posted_cashflows(&[rows[0].clone(),rows[0].clone()],27).is_err());
+    }
+}
