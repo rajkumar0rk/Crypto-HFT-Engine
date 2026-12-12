@@ -50,6 +50,8 @@ pub mod demo_diagnostics;
 pub mod execution;
 #[cfg(feature="testnet-execution")]
 pub mod live_btc;
+#[cfg(feature="live-orders")]
+pub mod live_btc_owner;
 
 pub const PRICE_SCALE: i64 = 1_000_000;
 pub const SIZE_SCALE: i64 = 100_000_000;
