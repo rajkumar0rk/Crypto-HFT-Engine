@@ -38,6 +38,15 @@ impl Kind{
     fn source(self)->&'static str{match self{Self::CrossImpact=>"https://doi.org/10.1080/1350486X.2022.2080083",Self::OrderFlow=>"https://academic.oup.com/jfec/article-abstract/12/1/47/816163",Self::TradeFlow=>"https://link.springer.com/article/10.1007/s42521-023-00095-9",Self::MultiDepth=>"https://arxiv.org/abs/1907.06230",Self::Spread=>"https://mitsloan.mit.edu/cfi/trading-and-arbitrage-cryptocurrency-markets",Self::Sweep=>"https://arxiv.org/abs/1907.06230",Self::Vacuum=>"https://arxiv.org/abs/1907.06230",Self::Momentum=>"https://doi.org/10.1111/fire.12290",Self::Reversion=>"https://www.sciencedirect.com/science/article/pii/S1062940822000833",Self::Breakout=>"https://www.sciencedirect.com/science/article/pii/S1544612319300315"}}
 }
 fn default_hold()->u64{HOLD}
+mod dislocation;
+#[cfg(feature="testnet-execution")]
+mod replay_audit;
+#[cfg(feature="testnet-execution")]
+mod latency_grid;
+#[cfg(feature="testnet-execution")]
+mod independent;
+#[cfg(feature="testnet-execution")]
+mod adaptive_replay;
 mod forward;
 pub(crate) use forward::Forward;
 #[derive(Clone,Default,Serialize,Deserialize)]
@@ -613,6 +622,74 @@ fn extract(data:&Path,tmp:&Path,kind:Kind)->R<(u64,u64,u64,usize,u64)>{
     s.gap(last)?;s.out.flush()?;
     if s.rows==0{return Err("no valid three-venue samples".into());}
     Ok((s.first,s.last,s.rows,files.len(),frames))
+}
+/// Read-only, chronological replay of all twenty V2 lanes. Verify each
+/// archive's uncompressed SHA-256; no synthetic tick or terminal fill.
+#[cfg(feature="testnet-execution")]
+pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize,mode:&str)->R<()>{
+    if !(1..=300).contains(&max_segments){return Err("segment limit must be 1..300".into())}
+    if output.exists(){return Err("refuse to overwrite replay output".into())}
+    let mut files=segments(data)?;
+    if files.len()>max_segments{files.drain(..files.len()-max_segments);}
+    if files.is_empty(){return Err("no completed verified archive segments".into())}
+    if !matches!(mode,"binance-only"|"binance-bybit"|"binance-points"|"binance-latency-grid"|"independent-latency-grid"|"adaptive-forecast"){return Err("invalid replay reference mode".into())}
+    let adaptive=mode=="adaptive-forecast";
+    let mut adaptive_lanes:Vec<_>=if adaptive{Kind::ALL.into_iter().map(adaptive_replay::Adaptive::new).collect()}else{vec![]};
+    let independent=mode=="independent-latency-grid";
+    let matched=independent||mode=="binance-latency-grid";
+    let mut grid=if independent{Some(latency_grid::Grid::independent())}else{matched.then(latency_grid::Grid::new)};
+    let mut lanes:Vec<_>=if matched||adaptive{vec![]}else{Kind::ALL.into_iter().map(|k|match mode{"binance-points"=>Forward::points(k),"binance-only"=>Forward::binance_only(k),_=>Forward::new(k)}).collect()};
+    let mut audit=replay_audit::Audit::new(if matched{"binance-points"}else{mode});
+    let mut book=crate::depth::Book::default();
+    let(mut first,mut last,mut frames,mut gaps,mut funding,mut fx,mut depth,mut signed_ref)=(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64);
+    let mut prior:Option<(String,u64)>=None;
+    for (run,index,path) in &files{
+        if prior.as_ref().is_some_and(|(r,i)|r!=run||i+1!=*index){
+            for l in &mut lanes{l.apply(0,last,&Decoded::Gap(0))?;}
+            for l in &mut adaptive_lanes{l.apply(0,last,&Decoded::Gap(0))?;}
+            audit.apply(last,&Decoded::Gap(0));audit.apply(last,&Decoded::Gap(1));if let Some(g)=grid.as_mut(){g.apply(last,&Decoded::Gap(0));}book.reset();gaps+=1;
+        }
+        prior=Some((run.clone(),*index));
+        let mut child=Command::new("gzip").arg("-dc").stdin(Stdio::from(File::open(path.join("raw.ticks.gz"))?)).stdout(Stdio::piped()).spawn()?;
+        let mut r=BufReader::with_capacity(256*1024,child.stdout.take().ok_or("gzip output missing")?);
+        let mut head=[0u8;16];r.read_exact(&mut head)?;
+        if &head[..8]!=b"HFTRAW01"{return Err("invalid archive header".into())}
+        let anchor=u64::from_le_bytes(head[8..].try_into()?);
+        let mut digest=ring::digest::Context::new(&ring::digest::SHA256);digest.update(&head);
+        let mut bytes=Vec::new();
+        loop{
+            let mut h=[0u8;13];if r.read(&mut h[..1])?==0{break}r.read_exact(&mut h[1..])?;
+            let source=h[0];let at=u64::from_le_bytes(h[1..9].try_into()?);let utc=anchor.checked_add(at).ok_or("archive clock overflow")?;
+            let len=u32::from_le_bytes(h[9..13].try_into()?)as usize;
+            if source>3||len>512*1024||utc<last{return Err("invalid or unordered archive".into())}
+            bytes.resize(len,0);r.read_exact(&mut bytes)?;digest.update(&h);digest.update(&bytes);
+            if first==0{first=utc}last=utc;frames+=1;
+            let d=rawpaper::decode_depth(source,at,&bytes,&mut book)?;
+            audit.apply(utc,&d);
+            if let Some(g)=grid.as_mut(){g.apply(utc,&d);}
+            match &d{
+                Decoded::Gap(_)=>gaps+=1,Decoded::Funding(Some(_))=>funding+=1,Decoded::Fx(_)=>fx+=1,
+                Decoded::Depth(Some(_))=>depth+=1,Decoded::ReferenceTrades(_,ts)=>signed_ref+=ts.len() as u64,
+                Decoded::Ignore|Decoded::Spot(_)|Decoded::Mark(_)|Decoded::Reference(_,_)=>continue,
+                _=>{}
+            }
+            for l in &mut lanes{l.apply(anchor,at,&d)?;}
+            for l in &mut adaptive_lanes{l.apply(anchor,at,&d)?;}
+        }
+        drop(r);if !child.wait()?.success(){return Err("archive decompression failed".into())}
+        let hash=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let expected=fs::read_to_string(path.join("raw.sha256"))?;
+        if expected.split_whitespace().next()!=Some(hash.as_str()){return Err("archive checksum mismatch".into())}
+    }
+    let rows=lanes.iter().flat_map(|f|f.report(last)).chain(adaptive_lanes.iter().flat_map(|f|f.report(last))).collect::<Vec<_>>();
+    let report=json!({"mode":"historical_dislocation_replay","asset":"BTCUSD","execution":"paper_only_delta",
+        "strategy_version":if adaptive{"adaptive-regression-v1-replay"}else if independent{"independent-point-target-v3"}else{"dislocation-convergence-v2"},"reference_mode":mode,"point_entry":if !independent&&(matched||mode=="binance-points"){Some(100)}else{None},"point_exit":if !independent&&(matched||mode=="binance-points"){Some(25)}else{None},"segments":files.len(),"first_ns":first,"last_ns":last,
+        "coverage_seconds":last.saturating_sub(first)/SEC,"raw_frames":frames,"gaps":gaps,"fx_updates":fx,
+        "funding_updates":funding,"valid_depth_updates":depth,"signed_reference_trades":signed_ref,
+        "checksums_verified":true,"terminal_open_positions_not_closed":true,"strategies":rows,"entry_diagnostics":audit.report(),"latency_grid":grid.as_ref().map(|g|g.report()),
+        "limitations":["selected available raw archives only; wall-clock span includes gaps","simulated latency and fills; no authenticated orders","no profitability or reliability approval"]});
+    status::durable_write(output,serde_json::to_string_pretty(&report)?.as_bytes())?;
+    Ok(())
 }
 fn solve(mut a:[[f64;N];N],mut b:[f64;N])->Option<[f64;N]>{
     for i in 0..N{

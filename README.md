@@ -157,3 +157,23 @@ Three separate candidates: cross-impact (500ms features, 1s hold), Cont-style ag
 
 ### Expanded directional research families
 Seven additional independent fitted candidates: five-level OFI (verified Delta sequence/CRC depth), FX-adjusted cross-exchange statistical basis, liquidity sweep reversal and vacuum breakout proxies using actual observed depth and trades, momentum continuation, mean reversion and trading-range/volatility breakout. Their windows and holds are predeclared research settings, not optimized results. Breakout and directional reversal constraints are enforced separately. Normal and conditional promo fees are tested separately; experimental activation still requires the initial gate. Existing model coefficients and accounts are never overwritten. Market making, VPIN, ETH cross-asset, executable spot-futures and funding arbitrage are separate work: do not relabel a directional prediction as a two-leg arbitrage. See Xu et al. arXiv:1907.06230, intraday return predictability (S1062940822000833), Corbet et al. (S1544612319300315).
+
+
+### Dislocation/convergence paper V2 — S1–S10, taker and maker-entry
+
+The twenty independent BTCUSD forward paper configurations now use observable cross-venue dislocations rather than a fitted future-return predictor. The original BTC/ETH Lead-Lag B and authenticated Demo execution are unchanged. The legacy forecast accounts are retained in each row's `legacy_forecast` report and the private durable checkpoint. Old open inventory is retired on a fresh executable quote; unresolved old inventory blocks the corresponding new lane. V2 results start at zero once per migrated lane and persist across restart.
+
+- S1 cross-impact: both reference markets lead Delta in the same direction.
+- S2 L1 OFI: directional Binance/Bybit quote flow and reference book imbalance corroborate lag.
+- S3 signed trade flow: actual signed Binance aggregate trades and Bybit public trades corroborate lag.
+- S4 multi-level OFI: at least three of five Delta depth levels corroborate the observed dislocation alongside reference L1 pressure.
+- S5 statistical spread: prior-basis deviation exceeds two standard deviations.
+- S6 liquidity sweep reversal: Delta signed flow, depleted consumed-side depth and a move against stable reference markets.
+- S7 liquidity vacuum: reference movement, Delta lag and depleted target-side depth.
+- S8 momentum continuation: directional reference returns with Delta lag.
+- S9 mean reversion: Delta overreaction against relatively stable references.
+- S10 volatility breakout: reference break of its prior range with Delta lag.
+
+All use synchronized fresh quotes, the observed .DEUSDTUSD conversion, a 120-second strictly prior basis window (minimum 60 samples, sampled once per second), and a fresh funding schedule. Entry targets use conservative reference bid/ask prices adjusted for basis and 1 bp residual convergence. They must cover modeled taker 5.9 bp/side or maker-entry 2.36 bp plus taker exit, 0.5 bp slippage per marketable side, and at least 1 bp additional expected edge. Reference consensus is limited to 5 bp disagreement. Entry decisions are evaluated at most every 50 ms; risk/exit checks run on valid Delta quotes. Taker entries simulate a 100 ms arrival and a 5 bp IOC limit; maker entries require actual trade-print queue consumption with simulated cancellation latency. Exits are triggered by convergence, reference invalidation/staleness, funding proximity, 25 bp net adverse stop or the strategy's original maximum hold, then use a later executable bid/ask after modeled latency. No fabricated terminal fill. These are initial research defaults, not tuned or validated parameters. Model quantity remains the existing one-lot BTC paper quantity and capital $100.
+
+`cargo run --release --features testnet-execution --bin crypto-hft-engine -- replay-dislocations DATA_DIR REPORT_PATH 30` replays all twenty configurations chronologically on the selected latest verified raw archives. The report includes raw coverage, gaps, signed reference trades, FX and depth/funding observations; the SHA256 of each decompressed archive is verified. Historical raw coverage ends before the checkpoint-only collector period unless new raw data has been recorded. No claim of profitability or real execution. The existing strategy deployment and journal formats are preserved; no Demo order permissions are added.
