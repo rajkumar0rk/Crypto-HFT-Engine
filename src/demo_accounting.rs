@@ -9,17 +9,20 @@ pub struct Leg{
 }
 impl Leg{
     pub fn from_evidence(e:&Evidence)->Option<Self>{
-        if e.exchange_order_id==0||e.order.filled<=0||e.order.filled>e.order.size||e.order.size>5{return None}
+        Self::from_receipts(&e.order,e.exchange_order_id,&e.fills)
+    }
+    pub(crate) fn from_receipts(order:&crate::leadlag_execution::OrderEvidence,exchange_order_id:u64,fills:&[crate::demo_reconcile::FillReceipt])->Option<Self>{
+        if exchange_order_id==0||order.filled<=0||order.filled>order.size||order.size>5{return None}
         let mut ids=HashSet::new();let mut lots=0i32;let mut value=0i128;let mut fees=0i128;
-        for f in &e.fills{
+        for f in fills{
             if f.id.is_empty()||!ids.insert(f.id.as_str())||f.lots<=0||f.price_e8<=0{return None}
             lots=lots.checked_add(f.lots)?;
             value=value.checked_add((f.price_e8 as i128).checked_mul(f.lots as i128)?)?;
             fees=fees.checked_add(f.commission_e8 as i128)?;
         }
-        if lots!=e.order.filled{return None}
-        Some(Self{product_id:e.order.product_id,exchange_order_id:e.exchange_order_id,client_order_id:e.order.id.clone(),
-            side:e.order.side,lots,price_times_lots_e8:value,commission_e8:fees,fill_ids:e.fills.iter().map(|f|f.id.clone()).collect()})
+        if lots!=order.filled{return None}
+        Some(Self{product_id:order.product_id,exchange_order_id:exchange_order_id,client_order_id:order.id.clone(),
+            side:order.side,lots,price_times_lots_e8:value,commission_e8:fees,fill_ids:fills.iter().map(|f|f.id.clone()).collect()})
     }
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
