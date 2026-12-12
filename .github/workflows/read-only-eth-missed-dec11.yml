@@ -28,19 +28,21 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
           python3 - <<'PY'
-          import pathlib,json,time
+          import json,pathlib,time
           r=pathlib.Path.home()/'.local/share/crypto-hft-engine'
-          s=json.loads((r/'public/status.json').read_text())
-          assert s['state']=='running' and 0<=time.time()*1000-s['updated_ms']<20000
-          keys=['strategy','mode','state','enabled','retired','review_retired','halted','halt_reason','closed','entries','net_micro','model_ready','model_installed','validation_passed','unresolved','position_open','order_pending','live_orders']
-          for section in ['forward_strategies','strategies','retired_strategies']:
-              print('SECTION',json.dumps({'section':section,'rows':[{k:a.get(k) for k in keys if k in a} for a in s.get(section,[])]}))
-          cp=json.loads((r/'data/portfolio-checkpoint.json').read_text())['portfolio']
-          print('COUNTS',json.dumps({k:s.get(k) for k in ['updated_ms','forward_active_configurations','active_paper_configurations','retired_configurations','raw_tick_recording']}))
-          for c in [cp.get('candidate')]+cp.get('additional',[]):
-              if c:print('LEGACY',json.dumps({'keys':list(c),'data':{k:c.get(k) for k in ['kind','enabled','halted','position','order','state','reason','closed','entries','net'] if k in c}}))
-          print('DASHBOARD_RENDER',json.dumps({'index_candidates':[str(p.relative_to(r)) for p in [r/'public/index.html',r/'public/research.html'] if p.exists()],'renders_legacy': '...s.strategies' in (r/'public/index.html').read_text() if (r/'public/index.html').exists() else None}))
+          def read(path):return json.loads((r/path).read_text())
+          v=read('data/demo-execution-status.json')
+          print('LIVE_READINESS',json.dumps({k:v.get(k) for k in ['state','updated_ns','diagnostic','orders_enabled']}))
+          for name in ['demo-settlement.json','demo-reporting-baseline.json']:
+              v=read('data/'+name)
+              print('ACCOUNTING_AGGREGATE',json.dumps({'name':name,'assets':{a:{k:x for k,x in q.items() if k in ('closed_receipt_pairs','gross_e8','reported_commission_e8','posted_net_e8','funding_e8','reset_ns')} for a,q in v.get('assets',{}).items() if a in ('BTC','ETH')}}))
+          s=read('public/status.json')
+          p=s['native_leadlag']['paper_shadow']
+          print('PAPER_AGGREGATE',json.dumps({'updated_ms':s['updated_ms'],'authoritative':p['authoritative'],'assets':[{k:x.get(k) for k in ['asset','entries','closed','wins','known_net_micro','halted']} for x in p['assets']]}))
+          d=read('public/leadlag.json')
+          print('DASHBOARD_AGGREGATE',json.dumps({'updated_ms':d.get('updated_ms'),'strategies':[{k:x.get(k) for k in ['asset','entries','closed','wins','closed_net_usd','source']} for x in d.get('strategies',[])]}))
           PY
+          systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p Result
 
           REMOTE
 
