@@ -163,11 +163,12 @@ impl ConvergenceAccount{
         if self.ledger.halted{return}
         if let Some(p)=self.ledger.position{
             let Some(edge)=self.position_edge else{self.ledger.halted=true;self.ledger.reason=Some("missing_position_dislocation".into());return};
-            if at>=edge.funding_at{
+            let boundary=engine.funding_at(at).unwrap_or(edge.funding_at).min(edge.funding_at);
+            if at>=boundary{
                 self.ledger.unresolved=self.ledger.unresolved.max(1);self.ledger.halted=true;self.ledger.reason=Some("funding_boundary_unknown".into());return
             }
             if self.exit_at.is_none(){
-                let reason=if self.ledger.gap_exit{Some("gap_recovery_exit")}else{
+                let reason=if self.ledger.gap_exit{Some("gap_recovery_exit")}else if at>=boundary.saturating_sub(2*SEC)||engine.funding_at(at).is_none(){Some("funding_schedule_exit")}else{
                     dislocation::exit_reason(at,p.entry_at,p.entry_price,edge,engine.view(at),q,hold,self.ledger.cost())
                 };
                 if let Some(reason)=reason{self.exit_at=Some((at.saturating_add(LATENCY),reason.into()));}
@@ -218,12 +219,14 @@ pub(crate) struct Forward{
     kind:Kind,accounts:[Account;2],#[serde(skip)] learner:Learner,
     #[serde(default)] convergence_accounts:Option<[ConvergenceAccount;2]>,
     #[serde(skip)] dislocation:Engine,
+    #[serde(skip)] last_evaluation:u64,
+    #[serde(default)] dislocation_evaluations:u64,
 }
 impl Forward{
-    pub fn new(kind:Kind)->Self{Self{kind,accounts:[Account::new(Mode::Taker),Account::new(Mode::MakerEntry)],learner:Learner::new(kind),convergence_accounts:Some([ConvergenceAccount::new(Mode::Taker),ConvergenceAccount::new(Mode::MakerEntry)]),dislocation:Engine::default()}}
+    pub fn new(kind:Kind)->Self{Self{kind,accounts:[Account::new(Mode::Taker),Account::new(Mode::MakerEntry)],learner:Learner::new(kind),convergence_accounts:Some([ConvergenceAccount::new(Mode::Taker),ConvergenceAccount::new(Mode::MakerEntry)]),dislocation:Engine::default(),last_evaluation:0,dislocation_evaluations:0}}
     pub fn kind(&self)->Kind{self.kind}
     pub fn reset_market(&mut self){
-        self.learner=Learner::new(self.kind);self.dislocation.clear();
+        self.learner=Learner::new(self.kind);self.dislocation.clear();self.last_evaluation=0;
         for a in &mut self.accounts{a.gap();}
         let new=self.convergence_accounts.get_or_insert_with(||[ConvergenceAccount::new(Mode::Taker),ConvergenceAccount::new(Mode::MakerEntry)]);
         for a in new{a.gap();}
@@ -239,13 +242,20 @@ impl Forward{
             old["strategy_version"]=json!("legacy-forecast-v1");
             if let Some(a)=self.convergence_accounts.as_ref(){
                 let mut r=a[i].report(self.kind,&self.learner,&self.dislocation,now,self.blocked(i));
-                r["legacy_forecast"]=old;r
+                r["legacy_forecast"]=old;r["evaluations"]=json!(self.dislocation_evaluations);r
             }else{old}
         })
     }
     pub fn apply(&mut self,anchor:u64,at:u64,d:&Decoded)->R<()>{
         let utc=anchor.checked_add(at).ok_or("forward clock overflow")?;
         if self.convergence_accounts.is_none(){self.reset_market();}
+        if let Decoded::Quote(v,q)=d{
+            if !dislocation::quote_ok(Quote{received_ns:utc,..*q},utc){
+                self.dislocation.invalidate_quote(*v);
+                for a in self.convergence_accounts.as_mut().unwrap(){a.check_pending(utc,&self.dislocation);}
+                return Ok(())
+            }
+        }
         let valid=self.dislocation.update(utc,d);
         if !valid{
             self.dislocation.clear();
@@ -274,9 +284,11 @@ impl Forward{
                     }}
                 }
                 let blocked=[self.blocked(0),self.blocked(1)];
+                let evaluate=utc.saturating_sub(self.last_evaluation)>=50*MS;
+                if evaluate{self.last_evaluation=utc;self.dislocation_evaluations=self.dislocation_evaluations.saturating_add(1);}
                 for (i,a) in self.convergence_accounts.as_mut().unwrap().iter_mut().enumerate(){
                     a.quote(utc,q,&self.dislocation,self.kind.hold());
-                    if !blocked[i]&&!a.ledger.halted&&a.ledger.position.is_none()&&a.ledger.order.is_none(){
+                    if evaluate&&!blocked[i]&&!a.ledger.halted&&a.ledger.position.is_none()&&a.ledger.order.is_none(){
                         if let Some(edge)=self.dislocation.edge(self.kind,utc,q,a.ledger.mode==Mode::MakerEntry,a.ledger.cost()){
                             a.signal(utc,q,edge,self.kind.hold());
                         }
