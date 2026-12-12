@@ -171,7 +171,7 @@ pub struct FastOwner{
     audit:Audit,completion:Arc<Notify>,ioc_retry:[IocRetry;2],
     rec:[Option<(Instant,u64,JoinHandle<R<crate::demo_reconcile::ExecutionProof>>)>;2],
     accounting_tasks:[Option<(crate::demo_reconcile::DeferredReceipt,JoinHandle<R<Vec<crate::demo_reconcile::FillReceipt>>>)>;2],
-    accounting_retry:[Instant;2],accounting_failures:[u32;2],
+    accounting_retry:[Instant;2],accounting_failures:[u32;2],unprotected_exit:[bool;2],
     retry:[Instant;2],next_refresh:[Instant;5],last_refresh_start:[Instant;5],failures:[u32;5],generation:u64,last_epoch:Option<Epoch>,
     group_errors:[Option<&'static str>;5],group_error_ns:[u64;5],reconcile_errors:[Option<&'static str>;2],reconcile_attempts:[u32;2],
     last_snapshot_error:Option<&'static str>,last_ready_sample:Instant,ready_ns:u64,observed_ns:u64,previous_ready:bool,metrics:Metrics,last_actions:[Action;2],candidate_since:[u64;2],
@@ -187,7 +187,7 @@ impl FastOwner{
         let now=Instant::now();
         let ioc_retry=state.last_direct_intents().map(IocRetry::restored);
         Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),
-            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],unprotected_exit:[false;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
@@ -214,7 +214,7 @@ impl FastOwner{
             "snapshot_refresh_min_ms":FAST_REFRESH.as_millis(),"configuration_refresh_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
-            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),"accounting_in_flight":self.accounting_tasks.each_ref().map(|p|p.is_some()),"accounting_pending":ASSETS.map(|a|self.state.deferred_count(a)),"accounting_failures":self.accounting_failures});
+            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),"accounting_in_flight":self.accounting_tasks.each_ref().map(|p|p.is_some()),"accounting_pending":ASSETS.map(|a|self.state.deferred_count(a)),"accounting_failures":self.accounting_failures,"verified_unprotected_exit_required":self.unprotected_exit});
         report["assets"]=json!(ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
                 "demo_quote_payloads":m.demo_payloads[i],"signal_fallback_payloads":m.signal_fallback_payloads[i],"payload_unavailable":m.payload_unavailable[i],"same_asset_pending_episodes":m.same_asset_pending[i],
                 "ioc_retry_eligible":m.ioc_retry_eligible[i],"ioc_retry_submitted":m.ioc_retry_submitted[i],"ioc_retry_filled":m.ioc_retry_filled[i],"ioc_retry_zero_fill":m.ioc_retry_zero[i],"ws_terminal_hints":m.ws_terminal_hints[i],
@@ -369,6 +369,15 @@ impl FastOwner{
                         if let Some(reason)=self.group_errors[i].take(){crate::demo_diagnostics::emit("background_recovered",json!({"group":GROUPS[i],"asset":if i==2{"BTC"}else if i==3{"ETH"}else{"shared"},"previous_reason":reason,"failures":self.failures[i],"elapsed_ms":self.last_refresh_start[i].elapsed().as_millis()}));}
                         self.failures[i]=0;
                         self.metrics.group_latency[i].push(p.finished.saturating_sub(p.part.at())/1_000_000);
+                        if let Part::Risk(actual,protected,_,_)=p.part{
+                            for j in 0..2{
+                                let lane=&self.state.runtime().demo[j];
+                                if lane.pending.is_none()&&lane.owned!=0&&actual[j]==lane.owned&&!protected[j]&&!self.unprotected_exit[j]{
+                                    self.unprotected_exit[j]=true;
+                                    crate::demo_diagnostics::emit("verified_missing_native_protection",json!({"asset":label(ASSETS[j]),"reduce_only_exit_required":true}));
+                                }
+                            }
+                        }
                         self.parts[i]=Some(p);updated=true;
                     }else{self.metrics.group_invalidated[i]+=1;}
                 },
@@ -424,7 +433,12 @@ impl FastOwner{
         let mut payloads:[Option<(Prepared,SignalPriceSource)>;2]=[None,None];
         for a in ASSETS{
             let i=index(a);let lane=&self.state.runtime().demo[i];
-            let next=production[i].map(|sig|sig.evaluate().for_position(pos(lane))).unwrap_or(Action::Hold);
+            if lane.owned==0&&lane.pending.is_none(){self.unprotected_exit[i]=false;}
+            let next=production[i].map(|sig|{
+                if self.unprotected_exit[i]&&lane.owned!=0{
+                    if lane.owned>0{Action::CloseLong}else{Action::CloseShort}
+                }else{sig.evaluate().for_position(pos(lane))}
+            }).unwrap_or(Action::Hold);
             self.audit.observe(i,now,next,production[i].is_some());
             if next!=self.last_actions[i]{
                 self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;
