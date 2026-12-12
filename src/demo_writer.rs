@@ -83,14 +83,19 @@ async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pi
         return Err("Demo admission invalidated before POST".into())
     }
     let post_at=clock()?;
+    let mut terminal=None;
     let outcome=match transport.post(&body).await{
-        Ok(v)=>verify_ack(&v,&p.intent,account,asset).map(|id|Submission::Acknowledged{exchange_order_id:id}).unwrap_or(Submission::Unknown),
+        Ok(v)=>{
+            let ack=verify_ack(&v,&p.intent,account,asset);
+            if let Some(id)=ack{terminal=crate::demo_reconcile::terminal_receipt(&v,&p.intent,account,asset).ok().filter(|r|r.exchange_order_id==id);}
+            ack.map(|id|Submission::Acknowledged{exchange_order_id:id}).unwrap_or(Submission::Unknown)
+        },
         Err(_)=>Submission::Unknown,
     };
     let ack_at=clock()?;
     observe(PostTiming{post_ns:post_at,response_ns:ack_at});
     match outcome{
-        Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"post_at_ns":post_at,"ack_at_ns":ack_at}))?,
+        Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"terminal_receipt":terminal,"post_at_ns":post_at,"ack_at_ns":ack_at}))?,
         Submission::Unknown=>writeln!(audit,"{}",json!({"event":"unknown_reconcile_before_any_retry","post_at_ns":post_at,"ack_at_ns":ack_at}))?,
     }
     audit.sync_all()?;

@@ -63,3 +63,5 @@ jobs:
 # Activate bounded upstream read recovery, per-intent receipt cache and WS compatibility.
 
 # Activate verified public live-catalog fallback and independent bounded startup recovery.
+
+# Activate independent execution ownership and durable background accounting for same-asset exits.
