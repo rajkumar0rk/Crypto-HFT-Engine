@@ -114,18 +114,18 @@ impl Signals{
                 let b=self.reference.filter(|q|dislocation::quote_ok(*q,at))?;
                 let bs=self.binance.stats[0];if !enough(bs,4)||!enough(s5,4){return None}
                 let lead=(b.mid()as f64-bs.first)-momentum(s5);
-                let dir=sign(lead);if (b.mid()as f64-bs.first)*dir as f64<5.0*MICRO{return None}
+                let dir=sign(lead);if (b.mid()as f64-bs.first)*(dir as f64)<5.0*MICRO{return None}
                 continuation(dir,lead.abs())
             },
             Kind::OrderFlow=>{
                 if !enough(s5,4)||!enough(s15,10){return None}
                 let f=(s5.ofi+c.ofi/(c.ofi_total.max(1.0)))*0.5;
-                let dir=sign(f);if f.abs()<0.25||book*dir as f64<0.15{return None}
+                let dir=sign(f);if f.abs()<0.25||book*(dir as f64)<0.15{return None}
                 continuation(dir,range(s15)*f.abs().min(1.0))
             },
             Kind::TradeFlow=>{
                 if !enough(s15,10)||!enough(s60,45)||s15.volume<=0.0{return None}
-                let f=s15.trade;let dir=sign(f);if f.abs()<0.35||momentum(s15)*dir as f64<=0.0{return None}
+                let f=s15.trade;let dir=sign(f);if f.abs()<0.35||momentum(s15)*(dir as f64)<=0.0{return None}
                 continuation(dir,range(s60)*f.abs().min(1.0))
             },
             Kind::MultiDepth=>{
@@ -147,14 +147,14 @@ impl Signals{
                 if dir==0||s15.trade*dir as f64> -0.25{return None}
                 let depleted=if dir>0{b<pb*0.65}else{a<pa*0.65};
                 let reversed=if dir>0{mid>c.lo+2.0*MICRO}else{mid<c.hi-2.0*MICRO};
-                if !depleted||!reversed||book*dir as f64<=0.0{return None}
+                if !depleted||!reversed||book*(dir as f64)<=0.0{return None}
                 (dir,s60.mean)
             },
             Kind::Vacuum=>{
                 if !enough(s15,10)||!enough(s60,45){return None}
                 let (b,a)=dep?;let (pb,pa)=s15.depth?;
                 let dir=if a<pa*0.65&&b>=pb*0.8{1}else if b<pb*0.65&&a>=pa*0.8{-1}else{return None};
-                if book*dir as f64<0.15{return None}
+                if book*(dir as f64)<0.15{return None}
                 continuation(dir,range(s60))
             },
             Kind::Momentum=>{
@@ -166,17 +166,17 @@ impl Signals{
             Kind::Reversion=>{
                 if !enough(s60,45)||!enough(s300,225){return None}
                 let dev=mid-s300.mean;let dir=-sign(dev);
-                if dev.abs()<2.0*s300.sd.max(MICRO)||momentum(s5)*dir as f64<=0.0{return None}
+                if dev.abs()<2.0*s300.sd.max(MICRO)||momentum(s5)*(dir as f64)<=0.0{return None}
                 (dir,s300.mean)
             },
             Kind::Breakout=>{
                 if !enough(s60,45)||!enough(s300,225){return None}
                 let dir=if mid>s60.hi+MICRO{1}else if mid<s60.lo-MICRO{-1}else{return None};
-                if momentum(s15)*dir as f64<=0.0{return None}
+                if momentum(s15)*(dir as f64)<=0.0{return None}
                 continuation(dir,(s60.hi-s60.lo).max(0.0))
             }
         };
-        if dir==0||!target.is_finite()||target<=0.0||(target-mid)*dir as f64<=0.0{return None}
+        if dir==0||!target.is_finite()||target<=0.0||(target-mid)*(dir as f64)<=0.0{return None}
         Some((dir,target))
     }
     pub fn edge(k:Kind,at:u64,q:Quote,target:(i8,f64),maker:bool,fee:f64,funding:Option<u64>)->Option<Edge>{
