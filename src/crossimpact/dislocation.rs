@@ -26,7 +26,7 @@ pub(super) struct Engine{
     quotes:[Option<Quote>;3],fx:Option<(u64,i64)>,funding:Option<(u64,u64)>,
     history:VecDeque<Sample>,basis:Option<(f64,f64)>,
     depth:Option<(u64,crate::depth::Levels)>,
-    ofi:[VecDeque<Flow>;2],trades:[VecDeque<Flow>;3],last_trade:[u64;3],
+    ofi:[VecDeque<Flow>;2],depth_ofi:[VecDeque<Flow>;5],trades:[VecDeque<Flow>;3],last_trade:[u64;3],
 }
 fn bps(a:f64,b:f64)->f64{(a/b-1.0)*10000.0}
 fn push_flow(q:&mut VecDeque<Flow>,at:u64,signed:f64,total:f64){
@@ -40,7 +40,7 @@ fn flow(q:&VecDeque<Flow>,at:u64,window:u64)->Option<f64>{
     let (s,n)=q.iter().filter(|x|x.at>=at.saturating_sub(window)&&x.at<=at).fold((0.0,0.0),|(s,n),x|(s+x.signed,n+x.total));
     (n>0.0).then(||s/n)
 }
-fn quote_ok(q:Quote,now:u64)->bool{
+pub(super) fn quote_ok(q:Quote,now:u64)->bool{
     q.bid>0&&q.ask>q.bid&&q.bid_size>0&&q.ask_size>0&&q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=QUOTE_AGE
 }
 fn imbalance(q:Quote)->f64{(q.bid_size as f64-q.ask_size as f64)/(q.bid_size as f64+q.ask_size as f64)}
@@ -51,6 +51,8 @@ fn ofi(p:Quote,q:Quote)->f64{
 }
 impl Engine{
     pub fn clear(&mut self){*self=Self::default()}
+    pub fn invalidate_quote(&mut self,v:Venue){self.quotes[v as usize]=None;}
+    pub fn funding_at(&self,at:u64)->Option<u64>{self.funding.filter(|(seen,_)|*seen<=at&&at-*seen<=300*SEC).map(|(_,next)|next)}
     fn trade(&mut self,at:u64,i:usize,t:&Trade){
         if t.exchange_ns>at||at-t.exchange_ns>2*SEC||t.exchange_ns<self.last_trade[i]||t.size<=0||t.price<=0{return}
         self.last_trade[i]=t.exchange_ns;
@@ -62,7 +64,17 @@ impl Engine{
             Decoded::Gap(_)=>{self.clear();return false}
             Decoded::Fx(f)=>{if *f>0{self.fx=Some((at,*f))}else{self.fx=None}}
             Decoded::Funding(f)=>{self.funding=f.and_then(|(next,_,_)|(next>at).then_some((at,next)));}
-            Decoded::Depth(d)=>{self.depth=d.map(|l|(at,l));}
+            Decoded::Depth(d)=>{
+                if let Some((seen,prev))=self.depth{
+                    if let Some(next)=d.filter(|_|at.saturating_sub(seen)<=SEC){
+                        for (i,f) in next.ofi(&prev).into_iter().enumerate(){
+                            push_flow(&mut self.depth_ofi[i],at,f,f.abs().max(1.0));
+                        }
+                    }else{for q in &mut self.depth_ofi{q.clear();}}
+                }
+                if d.is_none(){for q in &mut self.depth_ofi{q.clear();}}
+                self.depth=d.map(|l|(at,l));
+            }
             Decoded::DeltaTrade(t)=>self.trade(at,0,t),
             Decoded::ReferenceTrades(v,ts)=>{if *v!=Venue::Delta{for t in ts{self.trade(at,*v as usize,t)}}}
             Decoded::Quote(v,q)=>{
@@ -131,7 +143,7 @@ impl Engine{
             Kind::CrossImpact=>both&&lead,
             Kind::OrderFlow=>lead&&rf(0)>0.10&&rf(1)>0.10&&ref_book,
             Kind::TradeFlow=>lead&&tf(1)>0.15&&tf(2)>0.15,
-            Kind::MultiDepth=>depth_imb&&lead&&ref_book,
+            Kind::MultiDepth=>depth_imb&&lead&&ref_book&&self.depth_ofi.iter().filter(|q|flow(q,at,kind.window()).is_some_and(|x|s*x>0.10)).count()>=3,
             Kind::Spread=>v.gap_bps.abs()>=2.0*v.std_bps.max(1.0),
             Kind::Sweep=>s*dr< -1.0&&rr.abs()<dr.abs()*0.5&&tf(0)< -0.15&&depletion(true),
             Kind::Vacuum=>both&&lead&&depletion(false),
@@ -157,7 +169,7 @@ impl Engine{
         self.view(at).is_some_and(|v|expected_bps(price,edge.side,v,entry_fee).is_some_and(|x|x>=MIN_EDGE_BPS))&&
             self.funding.is_some_and(|(seen,next)|seen<=at&&at-seen<=300*SEC&&next==edge.funding_at&&next>at)
     }
-    pub fn ready(&self,at:u64)->bool{self.view(at).is_some()}
+    pub fn ready(&self,at:u64)->bool{self.view(at).is_some()&&self.funding_at(at).is_some_and(|next|next>at)}
 }
 pub(super) fn entry_price(q:Quote,side:i8,maker:bool)->f64{
     match (side>0,maker){(true,true)=>q.bid as f64,(false,true)=>q.ask as f64,(true,false)=>q.ask as f64*(1.0+SLIP),(false,false)=>q.bid as f64*(1.0-SLIP)}
