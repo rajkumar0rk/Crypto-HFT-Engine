@@ -620,14 +620,15 @@ fn extract(data:&Path,tmp:&Path,kind:Kind)->R<(u64,u64,u64,usize,u64)>{
 /// Read-only, chronological replay of all twenty V2 lanes. Verify each
 /// archive's uncompressed SHA-256; no synthetic tick or terminal fill.
 #[cfg(feature="testnet-execution")]
-pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize,binance_only:bool)->R<()>{
+pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize,mode:&str)->R<()>{
     if !(1..=300).contains(&max_segments){return Err("segment limit must be 1..300".into())}
     if output.exists(){return Err("refuse to overwrite replay output".into())}
     let mut files=segments(data)?;
     if files.len()>max_segments{files.drain(..files.len()-max_segments);}
     if files.is_empty(){return Err("no completed verified archive segments".into())}
-    let mut lanes:Vec<_>=Kind::ALL.into_iter().map(|k|if binance_only{Forward::binance_only(k)}else{Forward::new(k)}).collect();
-    let mut audit=replay_audit::Audit::new(binance_only);
+    if !matches!(mode,"binance-only"|"binance-bybit"|"binance-points"){return Err("invalid replay reference mode".into())}
+    let mut lanes:Vec<_>=Kind::ALL.into_iter().map(|k|match mode{"binance-points"=>Forward::points(k),"binance-only"=>Forward::binance_only(k),_=>Forward::new(k)}).collect();
+    let mut audit=replay_audit::Audit::new(mode);
     let mut book=crate::depth::Book::default();
     let(mut first,mut last,mut frames,mut gaps,mut funding,mut fx,mut depth,mut signed_ref)=(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64);
     let mut prior:Option<(String,u64)>=None;
@@ -668,7 +669,7 @@ pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize,binance_on
     }
     let rows=lanes.iter().flat_map(|f|f.report(last)).collect::<Vec<_>>();
     let report=json!({"mode":"historical_dislocation_replay","asset":"BTCUSD","execution":"paper_only_delta",
-        "strategy_version":"dislocation-convergence-v2","reference_mode":if binance_only{"binance-only"}else{"binance-bybit"},"segments":files.len(),"first_ns":first,"last_ns":last,
+        "strategy_version":"dislocation-convergence-v2","reference_mode":mode,"point_entry":if mode=="binance-points"{Some(100)}else{None},"point_exit":if mode=="binance-points"{Some(25)}else{None},"segments":files.len(),"first_ns":first,"last_ns":last,
         "coverage_seconds":last.saturating_sub(first)/SEC,"raw_frames":frames,"gaps":gaps,"fx_updates":fx,
         "funding_updates":funding,"valid_depth_updates":depth,"signed_reference_trades":signed_ref,
         "checksums_verified":true,"terminal_open_positions_not_closed":true,"strategies":rows,"entry_diagnostics":audit.report(),
