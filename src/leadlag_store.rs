@@ -58,6 +58,7 @@ pub struct DurableRuntime{
     #[cfg(feature="testnet-execution")] accounting:crate::demo_accounting::Ledger,
     #[cfg(feature="testnet-execution")] last_direct_intents:[Option<Intent>;2],
     #[cfg(feature="testnet-execution")] deferred:[std::collections::VecDeque<crate::demo_reconcile::DeferredReceipt>;2],
+    #[cfg(feature="testnet-execution")] flat_check_pending:[bool;2],
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
@@ -108,6 +109,7 @@ impl DurableRuntime{
         #[cfg(feature="testnet-execution")] let mut accounting=crate::demo_accounting::Ledger::default();
         #[cfg(feature="testnet-execution")] let mut last_direct_intents:[Option<Intent>;2]=[None,None];
         #[cfg(feature="testnet-execution")] let mut deferred:[std::collections::VecDeque<crate::demo_reconcile::DeferredReceipt>;2]=Default::default();
+        #[cfg(feature="testnet-execution")] let mut flat_check_pending=[false;2];
         for (index,s) in seqs.iter().enumerate(){
             if *s!=index as u64{return Err(err("journal sequence gap"))}
             let r:Record=read(&dir.join(filename(*s)))?;
@@ -130,6 +132,16 @@ impl DurableRuntime{
                     if r.event["evidence"]["order"]["id"]!=d.intent.id||r.event["evidence"]["exchange_order_id"]!=d.receipt.exchange_order_id{return Err(err("deferred receipt replay mismatch"))}
                     deferred[i].pop_front();
                 }
+                if r.event["kind"]=="execution_confirmed"&&r.event["flat_check_pending"]==true{
+                    let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid flat-check asset"))? as usize;
+                    if r.state.demo[i].owned!=0||r.state.demo[i].pending.is_some(){return Err(err("invalid flat-check transition"))}
+                    flat_check_pending[i]=true;
+                }
+                if r.event["kind"]=="post_exit_flat_verified"{
+                    let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid flat-check asset"))? as usize;
+                    if !flat_check_pending[i]||r.state.demo[i].owned!=0||r.state.demo[i].pending.is_some(){return Err(err("invalid flat-check completion"))}
+                    flat_check_pending[i]=false;
+                }
                 accounting.replay(&r.event)?;
                 if r.event["kind"]=="intent_prepared"{
                     let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid admission asset"))? as usize;
@@ -141,12 +153,12 @@ impl DurableRuntime{
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
     pub fn runtime(&self)->&Runtime{&self.runtime}
-    #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report}
+    #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report["post_exit_flat_check_pending"]=json!(self.flat_check_pending);report}
     #[cfg(feature="testnet-execution")] pub(crate) fn last_direct_intents(&self)->[Option<Intent>;2]{self.last_direct_intents.clone()}
     pub fn account_identity(&self)->u64{self.account}
     pub fn product_ids(&self)->[u64;2]{self.products}
@@ -280,7 +292,7 @@ impl DurableRuntime{
     pub(crate) fn admit_local(&mut self,a:Asset,mut p:Prepared,available:i64,now:u64,deadline:u64)->io::Result<Option<Prepared>>{
         self.healthy()?;let i=idx(a);let intent=&p.intent;let lane=&self.runtime.demo[i];
         p.valid_until_ns=p.valid_until_ns.min(deadline);
-        if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&!self.deferred[i].is_empty())||
+        if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&(!self.deferred[i].is_empty()||self.flat_check_pending[i]))||
            !valid_id(&intent.id)||self.known_ids.contains(&intent.id)||intent.product_id!=self.products[i]||
            intent.before!=lane.owned||intent.size<=0||intent.size>LOTS||p.valid_until_ns<=now||
            p.valid_until_ns-now>MAX_AGE_NS||p.limit_micro<=0||available<0{return Ok(None)}
@@ -356,6 +368,15 @@ impl DurableRuntime{
     #[cfg(feature="testnet-execution")]
     pub(crate) fn deferred_count(&self,a:Asset)->usize{self.deferred[idx(a)].len()}
     #[cfg(feature="testnet-execution")]
+    pub(crate) fn flat_check_pending(&self,a:Asset)->bool{self.flat_check_pending[idx(a)]}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn post_exit_flat_verified(&mut self,a:Asset,observed:u64,now:u64)->io::Result<bool>{
+        let i=idx(a);let l=&self.runtime.demo[i];
+        if !self.flat_check_pending[i]||l.owned!=0||l.pending.is_some()||observed>now||now-observed>MAX_AGE_NS{return Ok(false)}
+        self.record(json!({"kind":"post_exit_flat_verified","asset":i,"observed_ns":observed}))?;
+        self.flat_check_pending[i]=false;Ok(true)
+    }
+    #[cfg(feature="testnet-execution")]
     pub(crate) fn deferred_front(&self,a:Asset)->Option<crate::demo_reconcile::DeferredReceipt>{self.deferred[idx(a)].front().cloned()}
     /// Commit execution ownership only after an exact terminal receipt and
     /// independent real-time position agree. Fee and protection evidence
@@ -382,7 +403,9 @@ impl DurableRuntime{
         if partial{lane.halted=true;}
         let outcome=if partial{Outcome::PartialHalt}else{Outcome::Reconciled};
         if actual==0&&!partial{self.runtime.wallet.release_reconciled_flat(a,0,false);}
-        self.record(json!({"kind":"execution_confirmed","asset":i,"proof":p,"deferred":deferred,"outcome":format!("{outcome:?}"),"protection_verified":false,"accounting_pending":deferred.is_some()}))?;
+        let flat_check=intent.reduce_only&&actual==0&&!partial;
+        self.record(json!({"kind":"execution_confirmed","asset":i,"proof":p,"deferred":deferred,"outcome":format!("{outcome:?}"),"protection_verified":false,"accounting_pending":deferred.is_some(),"flat_check_pending":flat_check}))?;
+        if flat_check{self.flat_check_pending[i]=true;}
         if let Some(d)=deferred{self.deferred[i].push_back(d);}
         self.invalidate_recovery();Ok(outcome)
     }
@@ -480,8 +503,10 @@ impl DurableRuntime{
             assert!(!s.complete_deferred(a,&pending,&fills).unwrap());
         }
         drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();
-        assert_eq!(s.deferred_count(a),0);assert_eq!(s.accounting_report()["assets"][0]["closed_receipt_pairs"],1);
+        assert_eq!(s.deferred_count(a),0);assert!(s.flat_check_pending(a));assert_eq!(s.accounting_report()["assets"][0]["closed_receipt_pairs"],1);
         assert_eq!(s.accounting_report()["assets"][0]["gross_e8"],100_000_000);
+        assert!(s.post_exit_flat_verified(a,t,t+1).unwrap());
+        drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert!(!s.flat_check_pending(a));
         drop(s);fs::remove_dir_all(d).unwrap();
     }
     #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
