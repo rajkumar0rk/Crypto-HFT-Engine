@@ -171,6 +171,28 @@ impl Engine{
             }
         }
     }
+    // Replay-only accessors: cached quotes are causal and must still be fresh
+    // at the simulated decision/fill event. No Bybit or FX input in points mode.
+    pub(super) fn delta_quote(&self,at:u64)->Option<Quote>{self.quotes[0].filter(|q|quote_ok(*q,at))}
+    pub(super) fn point_pair(&self,at:u64)->Option<crate::leadlag::Signal>{
+        let (d,[b,_],_)=self.raw(at)?;
+        crate::leadlag::Signal::new(crate::leadlag::Asset::Btc,b,d,at)
+    }
+    pub(super) fn control_edge(&self,at:u64,q:Quote,maker:bool,fee:f64)->Option<Edge>{
+        use crate::leadlag::Action;
+        let pair=self.point_pair(at)?;
+        let side=match pair.evaluate().flat{Action::OpenLong=>1,Action::OpenShort=>-1,_=>return None};
+        let next=self.funding_at(at)?;
+        if next<=at.saturating_add(10*SEC){return None}
+        // Exact original entry rule, without extra confirmation or cost
+        // gate. Common funding protection and identical fill model apply.
+        let fair=pair.binance.mid() as f64;
+        let target=if side>0{pair.binance.ask as f64-EXIT_POINTS*MICRO}else{pair.binance.bid as f64+EXIT_POINTS*MICRO};
+        let target=target*(1.0-side as f64*SLIP);
+        let price=entry_price(q,side,maker);
+        let expected=((target-price)*side as f64-price*fee-target*FEE)/price*10000.0;
+        Some(Edge{side,fair,gap_bps:bps(fair,q.mid() as f64),expected_bps:expected,funding_at:next})
+    }
     pub(super) fn raw_gap_points(&self,v:View)->f64{v.raw_long_points.max(v.raw_short_points).max(0.0)}
     pub(super) fn gate_points(&self,v:View,side:i8)->bool{!self.points_mode||(if side>0{v.raw_long_points}else{v.raw_short_points})>=ENTRY_POINTS}
     pub fn edge(&self,kind:Kind,at:u64,q:Quote,maker:bool,entry_fee:f64)->Option<Edge>{
