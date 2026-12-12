@@ -38,6 +38,7 @@ impl Kind{
     fn source(self)->&'static str{match self{Self::CrossImpact=>"https://doi.org/10.1080/1350486X.2022.2080083",Self::OrderFlow=>"https://academic.oup.com/jfec/article-abstract/12/1/47/816163",Self::TradeFlow=>"https://link.springer.com/article/10.1007/s42521-023-00095-9",Self::MultiDepth=>"https://arxiv.org/abs/1907.06230",Self::Spread=>"https://mitsloan.mit.edu/cfi/trading-and-arbitrage-cryptocurrency-markets",Self::Sweep=>"https://arxiv.org/abs/1907.06230",Self::Vacuum=>"https://arxiv.org/abs/1907.06230",Self::Momentum=>"https://doi.org/10.1111/fire.12290",Self::Reversion=>"https://www.sciencedirect.com/science/article/pii/S1062940822000833",Self::Breakout=>"https://www.sciencedirect.com/science/article/pii/S1544612319300315"}}
 }
 fn default_hold()->u64{HOLD}
+mod dislocation;
 mod forward;
 pub(crate) use forward::Forward;
 #[derive(Clone,Default,Serialize,Deserialize)]
