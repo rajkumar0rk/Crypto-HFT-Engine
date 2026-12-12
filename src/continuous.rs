@@ -182,34 +182,65 @@ fn writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,root:PathBuf,status_path:Path
 // No raw frames are sent to this writer. Native Lead-Lag paper state and
 // Demo order state have independent durable event journals; research portfolio
 // counters and indicators recover from the last checkpoint plus an explicit gap.
-fn persist_forward_receipts(data:&Path,serialized:&str)->io::Result<()>{
+fn persist_forward_receipts(data:&Path,serialized:&str,audit_highwater:&mut std::collections::BTreeMap<String,u64>)->io::Result<()>{
     let v:serde_json::Value=serde_json::from_str(serialized).map_err(io::Error::other)?;
     let Some(families)=v["forward"].as_array()else{return Ok(())};
     if families.is_empty(){return Ok(())}
     let dir=data.join("forward-trades");fs::create_dir_all(&dir)?;
+    let audit_dir=data.join("forward-audit");fs::create_dir_all(&audit_dir)?;
+    let persist=|path:&Path,body:&serde_json::Value|->io::Result<()>{
+        if path.exists(){let old:serde_json::Value=serde_json::from_reader(File::open(path)?).map_err(io::Error::other)?;if old!=*body{return Err(io::Error::other("forward receipt collision"));}}
+        else{status::durable_write(path,body.to_string().as_bytes())?;}
+        Ok(())
+    };
     for f in families{
         let kind=f["kind"].as_str().filter(|x|x.bytes().all(|b|b.is_ascii_alphabetic())).ok_or_else(||io::Error::other("invalid forward family"))?;
+        let mut accounts=vec![];
         for a in f["accounts"].as_array().ok_or_else(||io::Error::other("missing forward accounts"))?{
-            let r=&a["last_receipt"];if r.is_null(){continue}
             let mode=a["mode"].as_str().filter(|x|matches!(*x,"Taker"|"MakerEntry")).ok_or_else(||io::Error::other("invalid forward mode"))?;
-            let seq=r["seq"].as_u64().filter(|n|*n>0).ok_or_else(||io::Error::other("invalid forward receipt sequence"))?;
-            let path=dir.join(format!("{kind}-{mode}-{seq:012}.json"));
-            let body=serde_json::json!({"strategy":kind,"mode":mode,"trade":r});
-            if path.exists(){let old:serde_json::Value=serde_json::from_reader(File::open(&path)?).map_err(io::Error::other)?;if old!=body{return Err(io::Error::other("forward receipt collision"));}}
-            else{status::durable_write(&path,body.to_string().as_bytes())?;}
+            accounts.push((mode,a));
+        }
+        if let Some(vs)=f["variants"].as_array(){for variant in vs{
+            let style=variant["style"].as_str().filter(|x|!x.is_empty()&&x.bytes().all(|b|b.is_ascii_alphanumeric())).ok_or_else(||io::Error::other("invalid S9 variant identity"))?;
+            accounts.push((style,&variant["account"]));
+        }}
+        for (mode,a) in accounts{
+            let r=&a["last_receipt"];
+            if !r.is_null(){
+                let seq=r["seq"].as_u64().filter(|n|*n>0).ok_or_else(||io::Error::other("invalid forward receipt sequence"))?;
+                let path=dir.join(format!("{kind}-{mode}-{seq:012}.json"));
+                let body=serde_json::json!({"strategy":kind,"mode":mode,"trade":r});
+                persist(&path,&body)?;
+            }
+            let key=format!("{kind}-{mode}");
+            if let Some(events)=a["evidence"]["events"].as_array(){
+                let high=audit_highwater.entry(key.clone()).or_default();
+                for event in events{
+                    let seq=event["seq"].as_u64().filter(|n|*n>0).ok_or_else(||io::Error::other("invalid forward audit sequence"))?;
+                    if seq<=*high{continue}
+                    // The synchronous research-transition checkpoint means an
+                    // event cannot be overwritten in the bounded ring before
+                    // its writer acknowledgement.
+                    if *high!=0&&seq!=*high+1{return Err(io::Error::other("forward audit sequence gap"));}
+                    let path=audit_dir.join(format!("{key}-{seq:012}.json"));
+                    persist(&path,&serde_json::json!({"strategy":kind,"mode":mode,"audit":event}))?;
+                    *high=seq;
+                }
+            }
         }
     }
     Ok(())
 }
 fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,status_path:PathBuf,budget:u64,stop:Arc<AtomicBool>)->io::Result<u64>{
     let mut last_capacity=Instant::now();
+    let mut audit_highwater=std::collections::BTreeMap::new();
     while let Some(item)=rx.blocking_recv(){
         match item{
             Item::Status(body,serialized)=>{
                 let checkpoint=format!("{{\"version\":{},\"run\":{},\"index\":0,\"offset\":0,\"portfolio\":{}}}",CHECKPOINT_ONLY_VERSION,
                     serde_json::to_string(&run).map_err(io::Error::other)?,serialized);
                 status::durable_write(&data.join("portfolio-checkpoint.json"),checkpoint.as_bytes())?;
-                persist_forward_receipts(&data,&serialized)?;
+                persist_forward_receipts(&data,&serialized,&mut audit_highwater)?;
                 status::atomic_write(&status_path,&body)?;
                 if last_capacity.elapsed()>=Duration::from_secs(60){
                     if !capacity(&data,budget)?{stop.store(true,Ordering::Release);}
@@ -219,7 +250,7 @@ fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,st
             Item::DurableResearch(serialized,ack)=>{
                 let checkpoint=format!("{{\"version\":{},\"run\":{},\"index\":0,\"offset\":0,\"portfolio\":{}}}",CHECKPOINT_ONLY_VERSION,serde_json::to_string(&run).map_err(io::Error::other)?,serialized);
                 status::durable_write(&data.join("portfolio-checkpoint.json"),checkpoint.as_bytes())?;
-                persist_forward_receipts(&data,&serialized)?;
+                persist_forward_receipts(&data,&serialized,&mut audit_highwater)?;
                 let _=ack.send(());
             }
             Item::Frame(_)=>return Err(io::Error::other("raw frame sent to checkpoint-only writer")),
