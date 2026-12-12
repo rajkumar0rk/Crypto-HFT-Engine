@@ -304,5 +304,47 @@ impl Forward{
  fn q(at:u64)->Quote{Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:2*SIZE_SCALE,ask_size:2*SIZE_SCALE,exchange_ns:at,received_ns:at,sequence:0}}
  #[test]fn maker_requires_queue_consumption_and_taker_exit(){let mut a=Account::new(Mode::MakerEntry);let t=SEC;a.signal(t,q(t),1,SEC);a.quote(t+LATENCY,q(t+LATENCY),SEC);assert_eq!(a.entries,0);let tr=Trade{at_ns:t+LATENCY+1,exchange_ns:t+LATENCY+1,price:q(t).bid,size:2*SIZE_SCALE,aggressor:Side::Short};a.trade(tr.at_ns,&tr);assert_eq!(a.entries,0);a.trade(tr.at_ns+1,&Trade{exchange_ns:tr.exchange_ns+1,size:SIZE_SCALE,..tr});assert_eq!(a.entries,1);a.quote(t+2*SEC,q(t+2*SEC),SEC);assert_eq!(a.closed,1);assert!(a.last_receipt.unwrap().fees>0.0);}
  #[test]fn restart_keeps_position_but_not_learning(){let mut f=Forward::new(Kind::TradeFlow);f.learner.labels=100;f.learner.pending.push_back(Trial::new(SEC,[1.0;N],q(SEC)));f.accounts[0].enter(SEC,50_000_000_000.0,1);let s=serde_json::to_string(&f).unwrap();assert!(!s.contains("learner"));let mut g:Forward=serde_json::from_str(&s).unwrap();g.reset_market();assert_eq!(g.learner.labels,0);assert_eq!(g.learner.features.kind,Kind::TradeFlow);assert!(g.accounts[0].position.is_some());assert!(g.accounts[0].gap_exit);}
+ #[test]fn legacy_checkpoint_migrates_all_twenty_without_resetting_old_history(){
+    for kind in Kind::ALL{
+        let mut old=Forward::new(kind);old.convergence_accounts=None;
+        old.accounts[0].net=-1.25;old.accounts[0].closed=3;old.accounts[0].fees=0.2;
+        let mut raw=serde_json::to_value(&old).unwrap();raw.as_object_mut().unwrap().remove("convergence_accounts");
+        let mut f:Forward=serde_json::from_value(raw).unwrap();f.reset_market();
+        let report=f.report(1000*SEC);
+        assert_eq!(report[0]["strategy_version"],"dislocation-convergence-v2");
+        assert_eq!(report[0]["net_micro"],"0");assert_eq!(report[1]["closed"],0);
+        assert_eq!(report[0]["legacy_forecast"]["net_micro"],"-1250000");assert_eq!(report[0]["legacy_forecast"]["closed"],3);
+        f.convergence_accounts.as_mut().unwrap()[0].ledger.closed=1;
+        let mut restart:Forward=serde_json::from_value(serde_json::to_value(f).unwrap()).unwrap();
+        restart.reset_market();assert_eq!(restart.report(1000*SEC)[0]["closed"],1);
+        assert_eq!(restart.report(1000*SEC)[0]["legacy_forecast"]["closed"],3);
+    }
+ }
+ #[test]fn v2_ioc_limit_prevents_worse_than_five_bps_fill(){
+    let t=SEC;let mut a=ConvergenceAccount::new(Mode::Taker);
+    let edge=Edge{side:1,fair:50_100_000_000.0,gap_bps:20.0,expected_bps:5.0,funding_at:3600*SEC};
+    a.signal(t,q(t),edge,SEC);
+    let moved=Quote{bid:50_100_000_000,ask:50_101_000_000,..q(t+LATENCY)};
+    a.quote(t+LATENCY,moved,&Engine::default(),SEC);
+    assert_eq!(a.ledger.entries,0);assert!(a.ledger.order.is_none());assert_eq!(a.ledger.rejected,1);
+ }
+ #[test]fn v2_risk_exit_requires_later_executable_quote(){
+    let t=SEC;let mut a=ConvergenceAccount::new(Mode::Taker);
+    let edge=Edge{side:1,fair:50_100_000_000.0,gap_bps:20.0,expected_bps:5.0,funding_at:3600*SEC};
+    a.signal(t,q(t),edge,SEC);
+    a.quote(t+LATENCY,q(t+LATENCY),&Engine::default(),SEC);
+    assert_eq!(a.ledger.entries,1);
+    a.quote(t+2*LATENCY,q(t+2*LATENCY),&Engine::default(),SEC);
+    assert!(a.exit_at.is_some());assert_eq!(a.ledger.closed,0);
+    let thin=Quote{bid_size:0,..q(t+3*LATENCY)};
+    a.quote(t+3*LATENCY,thin,&Engine::default(),SEC);assert_eq!(a.ledger.closed,0);
+    a.quote(t+4*LATENCY,q(t+4*LATENCY),&Engine::default(),SEC);assert_eq!(a.ledger.closed,1);
+ }
+ #[test]fn v2_legacy_open_inventory_blocks_new_lane(){
+    let mut f=Forward::new(Kind::Spread);f.convergence_accounts=None;
+    f.accounts[0].enter(SEC,50_000_000_000.0,1);
+    f.reset_market();assert!(f.blocked(0));assert_eq!(f.active(),1);
+    assert_eq!(f.report(SEC)[0]["legacy_position_blocks_entry"],true);
+ }
  #[test]fn labels_only_after_observed_exit(){let mut l=Learner::new(Kind::CrossImpact);let mut t=Trial::new(SEC,[1.0;N],q(SEC));l.observe(t.finish(SEC+1,None,"gap"));assert_eq!(l.labels,0);t.entry=Some(q(SEC+LATENCY));l.observe(t.finish(3*SEC,Some(q(3*SEC)),"closed"));assert_eq!(l.labels,1);assert!(l.coeff.is_none());}
 }
