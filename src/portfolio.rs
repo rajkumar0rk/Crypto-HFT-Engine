@@ -205,6 +205,22 @@ impl Portfolio{
    assert_eq!(s["strategies"].as_array().unwrap().len(),1);
    assert!(s["retired_strategies"].as_array().unwrap().iter().all(|r|r["halted"]==true));
  }
+ #[test]fn s9_focus_removes_nineteen_active_rows_without_erasing_history(){
+   let mut p=Portfolio::new(1000,Config::default(),PaperConfig::default()).unwrap();
+   p.retire_experiments(1);p.enable_forward();
+   let s=p.snapshot("x","running",2);
+   let rows=s["forward_strategies"].as_array().unwrap();
+   assert_eq!(rows.len(),13);assert_eq!(s["forward_active_configurations"],13);
+   assert!(rows.iter().all(|r|r["strategy"]=="mean-reversion-300s"&&r["live_orders"]==false));
+   assert_eq!(rows.iter().filter(|r|r["mode"]=="forward-maker-entry").count(),1);
+   assert_eq!(s["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true).count(),19);
+   let encoded=p.checkpoint_json(false).unwrap();
+   let mut restored:Portfolio=serde_json::from_str(&encoded).unwrap();
+   restored.validate_checkpoint().unwrap();restored.enable_forward();
+   let after=restored.snapshot("x","running",2);
+   assert_eq!(after["forward_strategies"].as_array().unwrap().len(),13);
+   assert_eq!(after["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true).count(),19);
+ }
  #[test]fn shared_decoding_and_independent_lanes(){
   let mut p=Portfolio::new(1_775_000_000_000_000_000,Config::default(),PaperConfig::default()).unwrap();
   let raw=br#"{"ap":"68519.0","as":"285","bp":"68518.0","bs":"2452","sy":"BTCUSD","ts":1775037882748105,"type":"ob_l1"}"#;
