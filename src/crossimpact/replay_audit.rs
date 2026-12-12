@@ -19,13 +19,14 @@ pub(super) struct Audit{
     last_eval:u64,delta_evals:u64,invalid_quotes:[u64;3],
     common_reject:BTreeMap<&'static str,u64>,view_ready:u64,
     max_abs_adjusted_gap_bps:f64,max_reference_disagreement_bps:f64,
+    max_raw_gap_points:f64,point_candidates:[u64;5],
     counts:Vec<[Counts;2]>,
     original_pairs:u64,original_long_candidates:u64,original_short_candidates:u64,
     original_sampled_candidates:u64,original_sampled_pairs:u64,original_fees:i128,original_gross:i128,
     original_funding:i128,original_max_abs_spread_points:f64,
 }
 impl Audit{
-    pub fn new(binance_only:bool)->Self{Self{engine:if binance_only{Engine::binance_only()}else{Engine::default()},counts:(0..10).map(|_|[Counts::default(),Counts::default()]).collect(),..Self::default()}}
+    pub fn new(mode:&str)->Self{Self{engine:match mode{"binance-points"=>Engine::points(),"binance-only"=>Engine::binance_only(),_=>Engine::default()},counts:(0..10).map(|_|[Counts::default(),Counts::default()]).collect(),..Self::default()}}
     fn original(&mut self,at:u64,d:&Decoded){
         let asset=Asset::Btc;
         let signal=match d{
@@ -81,6 +82,8 @@ impl Audit{
             }
         };
         self.view_ready+=1;
+        let raw=self.engine.raw_gap_points(v);self.max_raw_gap_points=self.max_raw_gap_points.max(raw);
+        for (i,p) in [25.0,50.0,75.0,100.0,150.0].into_iter().enumerate(){self.point_candidates[i]+=u64::from(raw>=p);}
         self.max_abs_adjusted_gap_bps=self.max_abs_adjusted_gap_bps.max(v.gap_bps.abs());
         let side=if v.gap_bps>0.0{1}else{-1};
         for (i,kind) in Kind::ALL.into_iter().enumerate(){
@@ -97,6 +100,7 @@ impl Audit{
                 c.cost_pass_independent+=u64::from(cost_pass);
                 c.confirmation_pass+=u64::from(confirm.is_ok());
                 if let Err(e)=funding{c.reject(e)}
+                else if !self.engine.gate_points(v,side){c.reject("raw_gap_below_100_points")}
                 else if let Err(e)=confirm{c.reject(e)}
                 else if !cost_pass{c.reject("insufficient_net_edge")}
                 else{c.all_pass+=1;}
@@ -110,7 +114,7 @@ impl Audit{
         json!({"delta_evaluations":self.delta_evals,"invalid_quote_events_delta_binance_bybit":self.invalid_quotes,
             "common_first_rejection":self.common_reject,"common_view_ready":self.view_ready,
             "max_abs_basis_adjusted_gap_bps":self.max_abs_adjusted_gap_bps,
-            "max_reference_disagreement_bps":if self.engine.is_binance_only(){None}else{Some(self.max_reference_disagreement_bps)},"reference_mode":if self.engine.is_binance_only(){"binance-only"}else{"binance-bybit"},"strategy_gates":rows,
+            "max_reference_disagreement_bps":if self.engine.is_binance_only(){None}else{Some(self.max_reference_disagreement_bps)},"reference_mode":self.engine.mode(),"max_raw_gap_points":self.max_raw_gap_points,"raw_gap_sample_counts":{"25":self.point_candidates[0],"50":self.point_candidates[1],"75":self.point_candidates[2],"100":self.point_candidates[3],"150":self.point_candidates[4]},"strategy_gates":rows,
             "original_leadlag":{"mode":"native_paper_model_assumed_terms","asset":"BTCUSD","capital_usd":100,"lots":5,"leverage":10,
                 "valid_pair_events":self.original_pairs,"long_candidate_events":self.original_long_candidates,
                 "short_candidate_events":self.original_short_candidates,"same_delta_sample_valid_pairs":self.original_sampled_pairs,
