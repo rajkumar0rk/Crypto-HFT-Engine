@@ -1,5 +1,5 @@
-//! Production BTC readiness, deliberately GET-only until account-specific
-//! reconciliation and protection have been validated. Never shares Demo keys.
+//! Production BTC readiness. Writes require an explicit separate build feature
+//! and runtime arm. Never shares Demo keys.
 use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal},leadlag_execution::{Direction,Intent},Side};
 use serde_json::{Value,json};
 use std::time::Duration;
@@ -70,9 +70,8 @@ impl Reader{
         let client=reqwest::Client::builder().https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).build()?;
         Ok(Self{client,key,secret})
     }
-    // No mutation method exists in this adapter. Errors never expose signed
-    // request metadata, API responses or credentials.
-    async fn get(&self,path:&str,query:&str,public:bool)->R<Value>{
+    // Errors never expose signed request metadata, API responses or credentials.
+    pub(crate) async fn get(&self,path:&str,query:&str,public:bool)->R<Value>{
         let mut req=self.client.get(format!("{BASE}{path}{query}")).header("User-Agent","crypto-hft-live-preflight").header("Accept","application/json");
         if !public{
             let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
@@ -86,16 +85,54 @@ impl Reader{
         serde_json::from_slice(&buf).map_err(|_|"invalid live read JSON".into())
     }
     pub async fn preflight(&self,account:u64)->R<(Product,i64)>{
-        let p=product(&self.get("/v2/products/BTCUSD","",true).await?)?;
-        let profile=self.get("/v2/profile","",false).await?;
-        let prefs=self.get("/v2/users/trading_preferences","",false).await?;
-        verify_identity(&profile,&prefs,account)?;
+        let p=self.identity_product(account).await?;
         let positions=self.get("/v2/positions/margined","",false).await?;
         let orders=self.get("/v2/orders","?state=open,pending&page_size=100",false).await?;
         verify_flat(&positions,&orders,account)?;
         verify_leverage(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id)?;
         let available=verify_wallet(&self.get("/v2/wallet/balances","",false).await?,account)?;
         Ok((p,available))
+    }
+    pub(crate) async fn identity_product(&self,account:u64)->R<Product>{
+        let p=product(&self.get("/v2/products/BTCUSD","",true).await?)?;
+        let (profile,prefs)=tokio::try_join!(self.get("/v2/profile","",false),self.get("/v2/users/trading_preferences","",false))?;
+        verify_identity(&profile,&prefs,account)?;
+        verify_leverage(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id)?;
+        Ok(p)
+    }
+    #[cfg(feature="live-orders")]
+    pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
+        if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES")||p.intent.size!=1||p.body["size"]!=1||
+            p.body["product_id"]!=p.intent.product_id||p.body["time_in_force"]!="ioc"||p.body["order_type"]!="limit_order"||
+            p.body["reduce_only"]!=p.intent.reduce_only||p.body["client_order_id"]!=p.intent.id||
+            crate::journal::utc_ns()?>=p.valid_until_ns{return Err("live submission gate closed".into())}
+        let body=p.body.to_string();let path="/v2/orders";
+        let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
+        let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
+        // No retry, redirect, proxy, or arbitrary write route. The owner must
+        // durably retain the pending intent before calling this function.
+        let mut resp=self.client.post(format!("{BASE}{path}")).header("User-Agent","crypto-hft-live-btc")
+            .header("api-key",&self.key).header("timestamp",ts).header("signature",sig)
+            .header("Content-Type","application/json").header("Accept","application/json").body(body).send().await.map_err(|_|"live order outcome unknown")?;
+        if !resp.status().is_success(){return Err("live order outcome unknown".into())}
+        let mut buf=Vec::new();
+        while let Some(c)=resp.chunk().await.map_err(|_|"live order outcome unknown")?{if buf.len()+c.len()>1_048_576{return Err("live order response exceeds limit".into())}buf.extend_from_slice(&c);}
+        let v:Value=serde_json::from_slice(&buf).map_err(|_|"live order outcome unknown")?;
+        if v["success"]!=true{return Err("live order outcome unknown".into())}Ok(v)
+    }
+    #[cfg(feature="live-orders")]
+    pub(crate) async fn all(&self,path:&str,query:&str)->R<Vec<Value>>{
+        if !matches!(path,"/v2/fills"|"/v2/wallet/transactions"){return Err("unapproved live pagination route".into())}
+        let mut out=Vec::new();let mut q=query.to_owned();let mut seen=std::collections::HashSet::new();
+        for _ in 0..16{
+            let v=self.get(path,&q,false).await?;
+            out.extend(result(&v)?.as_array().ok_or("invalid result array")?.iter().cloned());
+            if complete(&v){return Ok(out)}
+            let c=v["meta"]["after"].as_str().ok_or("invalid cursor")?;
+            if c.len()>1024||!seen.insert(c.to_owned()){return Err("invalid pagination".into())}
+            let mut url=reqwest::Url::parse(&format!("https://invalid.example/{query}"))?;
+            url.query_pairs_mut().append_pair("after",c);q=format!("?{}",url.query().ok_or("missing query")?);
+        }Err("incomplete live evidence".into())
     }
 }
 // This is a pure, locally verified intent. It cannot submit a real order.
