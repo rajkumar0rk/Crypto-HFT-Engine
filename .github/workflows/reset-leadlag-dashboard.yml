@@ -1,0 +1,122 @@
+name: Reset BTC and ETH dashboard reporting epoch
+on:
+  push:
+    branches: [diagnostics/eth-missed-dec11]
+    paths: ['.github/workflows/reset-leadlag-dashboard.yml']
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Reset only dashboard reporting baselines while flat; preserve all history
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          python3 - <<'PY'
+          import json,os,pathlib,sys,time,shutil,subprocess,stat,tempfile
+          root=pathlib.Path.home()/'.local/share/crypto-hft-engine'
+          data=root/'data';exporter=root/'bin/leadlag-dashboard-export.py'
+          baseline=data/'demo-reporting-baseline.json'
+          request='btc-eth-paper-order-20261212'
+          assert subprocess.check_output(['systemctl','--user','is-active','crypto-hft-engine-demo-execution.service'],text=True).strip()=='active'
+          assert (root/'DEMO_EXECUTION_COMMIT').read_text().strip()=='3b8e8f3d32869a6005359ddfdac7d8c7ca094976'
+          old=json.loads(baseline.read_text())
+          assert old['mode']=='demo_reporting_baseline_v1'
+          def load(p): return json.loads(p.read_text())
+          def snapshot():
+              now=time.time_ns()
+              s=load(data/'demo-execution-status.json')
+              assert 0<=now-s['updated_ns']<=5_000_000_000
+              assert s['mode']=='demo_execution' and s['state']=='ready_no_intent' and s['write_armed'] is True
+              assert s['rest_order_baseline_verified'] is True
+              assert all(l['owned_lots']==0 and not l['pending'] and not l['halted'] for l in s['lanes'])
+              a=s['accounting'];assert a['pending_receipts']==[0,0] and a['post_exit_flat_check_pending']==[False,False]
+              settlement=load(data/'demo-settlement.json')
+              assert settlement['mode']=='demo_wallet_posted_settlement' and 0<=now-settlement['updated_ns']<=180_000_000_000
+              orders={}
+              for x in a['assets']:
+                  name=x['asset'];z=settlement['assets'][name]
+                  assert not x['entry_receipt_retained'] and not x['partial_exit_unresolved']
+                  for k in ('closed_receipt_pairs','gross_e8','reported_commission_e8'):
+                      assert type(x[k]) is int and x[k]==z[k]
+                  assert all(type(z[k]) is int for k in ('posted_net_e8','funding_e8'))
+                  orders[name]={k:z[k] for k in ('closed_receipt_pairs','gross_e8','reported_commission_e8','posted_net_e8','funding_e8')}
+              assert set(orders)=={'BTC','ETH'}
+              n=load(root/'public/status.json')
+              assert 0<=now//1_000_000-n['updated_ms']<=10_000
+              p=n['native_leadlag']['paper_shadow'];assert p['authoritative'] is True and not p['journal_failed']
+              paper={}
+              for x in p['assets']:
+                  assert x['position'] is None and x['entries']==x['closed'] and not x['halted']
+                  paper[x['asset']]={k:x[k] for k in ('entries','closed','wins','known_net_micro','unknown_trades','missing_funding')}
+                  assert all(type(v) is int for v in paper[x['asset']].values())
+              assert set(paper)=={'BTC','ETH'}
+              return orders,paper
+          def atomic(p,raw,mode):
+              fd,tmp=tempfile.mkstemp(dir=p.parent,prefix='.'+p.name+'.')
+              try:
+                  with os.fdopen(fd,'wb') as f:
+                      os.fchmod(f.fileno(),mode);f.write(raw);f.flush();os.fsync(f.fileno())
+                  os.replace(tmp,p)
+                  fd=os.open(p.parent,os.O_RDONLY);os.fsync(fd);os.close(fd)
+              finally:
+                  if os.path.exists(tmp):os.unlink(tmp)
+          original=exporter.read_bytes()
+          source=original.decode('utf-8')
+          marker='# dashboard reporting epoch v1 (native paper)'
+          if marker not in source:
+              anchor='    demo=demo_execution(root,now)\n'
+              assert source.count(anchor)==1
+              insertion="    # dashboard reporting epoch v1 (native paper)\n    try:\n        reset=json.loads((root/\"data/demo-reporting-baseline.json\").read_text())\n        paper_base=reset.get(\"paper_assets\",{}) if reset.get(\"mode\")==\"demo_reporting_baseline_v1\" else {}\n    except (OSError,ValueError,TypeError):\n        paper_base={}\n    for row in rows:\n        base=paper_base.get(row.get(\"asset\"))\n        if base is None or row.get(\"source\")!=\"native_rust\":continue\n        fields={\"entries\":\"entries\",\"closed\":\"closed\",\"wins\":\"wins\",\"unknown_net_trades\":\"unknown_trades\",\"missing_funding\":\"missing_funding\"}\n        if any(type(row.get(k)) is not int or type(base.get(v)) is not int or row[k]<base[v] for k,v in fields.items()):\n            row.update(paper_state=\"reporting_baseline_incompatible\",entries=None,closed=None,wins=None,closed_net_usd=None)\n            continue\n        for k,v in fields.items():\n            row[\"lifetime_\"+k]=row[k]\n            row[k]-=base[v]\n        row[\"lifetime_closed_net_usd\"]=row[\"closed_net_usd\"]\n        row[\"closed_net_usd\"]=round(row[\"closed_net_usd\"]-base[\"known_net_micro\"]/1e6,6)\n        row[\"paper_reporting_since_ns\"]=base[\"reset_ns\"]\n"
+              source=source.replace(anchor,insertion+anchor)
+              compile(source,str(exporter),'exec')
+          if old.get('request')!=request:
+              orders,paper=snapshot()
+              time.sleep(.1)
+              assert (orders,paper)==snapshot(), 'state changed during reset; no reporting mutation'
+              epoch=time.time_ns()
+              new={'mode':'demo_reporting_baseline_v1','request':request,'assets':{k:dict(v,reset_ns=epoch) for k,v in orders.items()},'paper_assets':{k:dict(v,reset_ns=epoch) for k,v in paper.items()}}
+              backup=root/('backup-dashboard-reporting-'+str(epoch));backup.mkdir(mode=0o700)
+              shutil.copy2(exporter,backup/exporter.name);shutil.copy2(baseline,backup/baseline.name)
+              try:
+                  atomic(exporter,source.encode(),stat.S_IMODE(exporter.stat().st_mode))
+                  atomic(baseline,json.dumps(new,separators=(',',':')).encode(),0o600)
+                  subprocess.run([sys.executable,str(exporter),str(root)],check=True,timeout=15)
+                  v=load(root/'public/leadlag.json')
+                  assert v['demo']['available'] and v['demo']['orders_enabled']
+                  for row in v['strategies']:
+                      a=row['asset'];assert a in ('BTC','ETH')
+                      lane=v['demo']['lanes'][a]
+                      assert row['paper_reporting_since_ns']==epoch and lane['reporting_since_ns']==epoch
+                      assert all(row[k]==0 for k in ('entries','closed','wins','closed_net_usd'))
+                      assert all(lane[k]==0 for k in ('entries','closed','posted_net_usd'))
+                  print('DASHBOARD_RESET_VERIFIED',json.dumps({'epoch_ns':epoch,'paper':[{k:r[k] for k in ('asset','entries','closed','wins','closed_net_usd')} for r in v['strategies']],'orders':{a:{k:l[k] for k in ('entries','closed','posted_net_usd')} for a,l in v['demo']['lanes'].items()},'orders_enabled':v['demo']['orders_enabled']}))
+              except BaseException:
+                  atomic(exporter,original,stat.S_IMODE((backup/exporter.name).stat().st_mode))
+                  atomic(baseline,(backup/baseline.name).read_bytes(),0o600)
+                  subprocess.run([sys.executable,str(exporter),str(root)],check=False,timeout=15)
+                  raise
+          else:
+              print('RESET_ALREADY_APPLIED; no repeat reset')
+          PY
+          REMOTE
