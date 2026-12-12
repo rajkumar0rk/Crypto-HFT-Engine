@@ -217,13 +217,18 @@ impl Portfolio{
    assert_eq!(rows.len(),13);assert_eq!(s["forward_active_configurations"],13);
    assert!(rows.iter().all(|r|r["strategy"]=="mean-reversion-300s"&&r["live_orders"]==false));
    assert_eq!(rows.iter().filter(|r|r["mode"]=="forward-maker-entry").count(),1);
-   assert_eq!(s["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true).count(),19);
+   // This fixture includes one historical Live candidate as well as the 19 forward retirements.
+   assert_eq!(s["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true&&r.get("review_retired").is_some()).count(),19);
+   assert_eq!(s["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true&&r["enabled"]==false).count(),1);
+   assert!(s["strategies"].as_array().unwrap().is_empty());
    let encoded=p.checkpoint_json(false).unwrap();
    let mut restored:Portfolio=serde_json::from_str(&encoded).unwrap();
    restored.validate_checkpoint().unwrap();restored.enable_forward();
    let after=restored.snapshot("x","running",2);
    assert_eq!(after["forward_strategies"].as_array().unwrap().len(),13);
-   assert_eq!(after["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true).count(),19);
+   assert_eq!(after["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true&&r.get("review_retired").is_some()).count(),19);
+   assert_eq!(after["retired_strategies"].as_array().unwrap().iter().filter(|r|r["retired"]==true&&r["enabled"]==false).count(),1);
+   assert!(after["strategies"].as_array().unwrap().is_empty());
  }
  #[test]fn forward_mode_archives_all_legacy_rows_and_keeps_history(){
    let mut p=Portfolio::new(1000,Config::default(),PaperConfig::default()).unwrap();
