@@ -12,6 +12,18 @@ fn delta_trade(v:&Value,at:u64)->Option<Trade>{
     let aggressor=match v.get("r")?.as_str()?{"m"=>Side::Short,"t"=>Side::Long,_=>return None};
     Some(Trade{at_ns:at,exchange_ns:v.get("t")?.as_u64()?.checked_mul(1000)?,price:fixed(v.get("p")?.as_str()?,6)?,size,aggressor})
 }
+// Preserve signed reference prints, in addition to the legacy price-only fallback.
+fn reference_trade(v:&Value,at:u64,venue:Venue)->Option<Trade>{
+    let (price,size,t,aggressor)=match venue{
+        Venue::Binance=>(v.get("p")?,v.get("q")?,v.get("T")?,if v.get("m")?.as_bool()?{Side::Short}else{Side::Long}),
+        Venue::Bybit=>(v.get("p")?,v.get("v")?,v.get("T")?,match v.get("S")?.as_str()?{"Buy"=>Side::Long,"Sell"=>Side::Short,_=>return None}),
+        _=>return None,
+    };
+    let price=fixed(price.as_str()?,6)?;let size=fixed(size.as_str()?,8)?;
+    let exchange_ns=t.as_u64()?.checked_mul(1_000_000)?;
+    if price<=0||size<=0{return None}
+    Some(Trade{at_ns:at,exchange_ns,price,size,aggressor})
+}
 fn index_price(s:&str)->Option<i64>{
     if let Some((whole,frac))=s.split_once('.'){
         if !frac.bytes().all(|b|b.is_ascii_digit()){return None;}
@@ -34,7 +46,7 @@ fn next_settlement(lines:&mut std::io::Lines<BufReader<File>>)->R<Option<Settlem
 // Decode a raw event once, then fan out the typed event to independent portfolios.
 #[derive(Debug)]
 pub enum Decoded{
-    Gap(u8),Depth(Option<crate::depth::Levels>),Quote(Venue,crate::Quote),DeltaTrade(Trade),Fx(i64),Spot(i64),Funding(Option<(u64,u64,i64)>),Mark(i64),Reference(Venue,Vec<i64>),Ignore
+    Gap(u8),Depth(Option<crate::depth::Levels>),Quote(Venue,crate::Quote),DeltaTrade(Trade),Fx(i64),Spot(i64),Funding(Option<(u64,u64,i64)>),Mark(i64),Reference(Venue,Vec<i64>),ReferenceTrades(Venue,Vec<Trade>),Ignore
 }
 pub fn is_depth(data:&[u8])->bool{
     data.windows(12).any(|b|b==b"\"ob_updates\"")&&data.windows(8).any(|b|b==b"\"action\"")
@@ -82,7 +94,10 @@ pub fn decode(source:u8,at:u64,data:&[u8])->R<Decoded>{
         }
         2=>{
             if let Some(price)=v.get("data").filter(|d|d.get("e").and_then(Value::as_str)==Some("aggTrade")&&d.get("s").and_then(Value::as_str)==Some("BTCUSDT")).and_then(|d|d.get("p")).and_then(Value::as_str).and_then(|s|fixed(s,6)){
-                Decoded::Reference(Venue::Binance,vec![price])
+                match v.get("data").and_then(|d|reference_trade(d,at,Venue::Binance)){
+                    Some(t)=>Decoded::ReferenceTrades(Venue::Binance,vec![t]),
+                    None=>Decoded::Reference(Venue::Binance,vec![price]),
+                }
             }else{Decoded::Ignore}
         }
         3=>{
@@ -90,7 +105,10 @@ pub fn decode(source:u8,at:u64,data:&[u8])->R<Decoded>{
                 feed::parse(Venue::Bybit,s,at).map(|q|Decoded::Quote(Venue::Bybit,q)).unwrap_or(Decoded::Ignore)
             }else if string("topic")==Some("publicTrade.BTCUSDT"){
                 let prices=v.get("data").and_then(Value::as_array).into_iter().flatten().filter(|t|t.get("s").and_then(Value::as_str)==Some("BTCUSDT")).filter_map(|t|t.get("p").and_then(Value::as_str).and_then(|s|fixed(s,6))).collect();
-                Decoded::Reference(Venue::Bybit,prices)
+                let trades:Vec<_>=v.get("data").and_then(Value::as_array).into_iter().flatten()
+                    .filter(|t|t.get("s").and_then(Value::as_str)==Some("BTCUSDT"))
+                    .filter_map(|t|reference_trade(t,at,Venue::Bybit)).collect();
+                if !trades.is_empty(){Decoded::ReferenceTrades(Venue::Bybit,trades)}else{Decoded::Reference(Venue::Bybit,prices)}
             }else{Decoded::Ignore}
         }
         _=>unreachable!()
@@ -140,6 +158,9 @@ impl Session{
             Decoded::Mark(_)=>{},
             Decoded::Reference(venue,prices)=>{
                 if self.strategy==Strategy::TradeLeadLag{for price in prices{self.reference(*venue,at,*price);}}
+            }
+            Decoded::ReferenceTrades(venue,trades)=>{
+                if self.strategy==Strategy::TradeLeadLag{for t in trades{self.reference(*venue,at,t.price);}}
             }
             Decoded::Ignore|Decoded::Depth(_)=>{}
         }
