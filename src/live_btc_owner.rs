@@ -98,11 +98,12 @@ impl State{
     }
     fn flat_cashflow(&mut self,wallet:i128,posted:i128,now:u64)->R<()>{
         if self.pending.is_some()||self.owned!=0||wallet<0||wallet-self.initial_wallet_e8!=posted{return Err("wallet cashflow mismatch".into())}
+        let previous_flat=self.posted_net_e8.is_some()&&wallet==self.flat_wallet_e8;
         self.flat_wallet_e8=wallet;self.posted_net_e8=Some(posted);
         // Carry a previous day's open position loss into the current day
         // conservatively; never reset the baseline during unresolved exposure.
         if wallet-self.day_start_e8<= -LOSS_E8{self.day_halted=true;}
-        if day(now)>self.day{self.day=day(now);self.day_start_e8=wallet;/* retain a loss halt across an ambiguous overnight exposure */}
+        if day(now)>self.day{self.day=day(now);self.day_start_e8=wallet;if previous_flat{self.day_halted=false;}}
         Ok(())
     }
 }
@@ -223,6 +224,9 @@ pub async fn run(root:&Path)->R<()>{
             // A verified owned lot with missing protection must still be
             // closable. Never open or reverse a halted lane. On mismatch
             // retain evidence and require receipt recovery; do not guess.
+            if s.owned==0&&refreshed.elapsed()>=Duration::from_secs(5){
+                refreshed=Instant::now();if actual(&reader,p).await.ok()==Some(0)&&protection(&reader,p,account,0).await.is_ok(){let _=cashflow(&reader,&mut s,&store).await;}
+            }
             if s.owned!=0&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
                 if actual(&reader,p).await.ok()==Some(s.owned){
@@ -298,6 +302,25 @@ pub async fn run(root:&Path)->R<()>{
         let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,"side":"buy","size":1,"unfilled_size":1,"reduce_only":false,"state":"cancelled"}}),&p.intent,42,Asset::Btc).unwrap();
         assert!(s.resolve(&receipt,1,&[],false).is_err());s.resolve(&receipt,0,&[],false).unwrap();store.commit(&mut s).unwrap();
         assert!(store.load().unwrap().unwrap().pending.is_none());drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn full_entry_exit_receipts_are_not_assumed_from_ack(){
+        let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();s.begin(&p,sig,t).unwrap();
+        let terminal=|i:&Intent,id:u64,side:&str|demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":i.id,"side":side,"size":1,"unfilled_size":0,"reduce_only":i.reduce_only,"state":"closed"}}),i,42,Asset::Btc).unwrap();
+        let receipt=terminal(&p.intent,123,"buy");
+        let fill=|id:&str,price:i64|demo_reconcile::FillReceipt{id:id.into(),lots:1,price_e8:price,commission_e8:3_000_000,created_at:"2026-04-01T00:00:00Z".into()};
+        assert!(s.resolve(&receipt,1,&[],true).is_err());
+        s.resolve(&receipt,1,&[fill("a",5_000_000_000_000)],true).unwrap();
+        assert_eq!(s.entries,1);assert_eq!(s.owned,1);assert!(s.posted_net_e8.is_none());
+        let t=t+1_000_000;let q=crate::Quote{exchange_ns:t,received_ns:t,sequence:2,..q};
+        let sig=Signal::new(Asset::Btc,q,q,t).unwrap();
+        let p=s.admit(sig,t,product,0).unwrap();assert!(p.intent.reduce_only);s.begin(&p,sig,t).unwrap();
+        let receipt=terminal(&p.intent,124,"sell");s.resolve(&receipt,0,&[fill("b",5_020_000_000_000)],false).unwrap();
+        assert_eq!(s.closed,1);assert_eq!(s.gross_e8,20_000_000);assert_eq!(s.commission_e8,6_000_000);assert!(s.posted_net_e8.is_none());
+        s.flat_cashflow(1_014_000_000,14_000_000,t).unwrap();assert_eq!(s.posted_net_e8,Some(14_000_000));
     }
     #[test]fn posted_cashflow_and_daily_loss_are_fail_closed(){
         let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
