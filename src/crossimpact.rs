@@ -39,6 +39,8 @@ impl Kind{
 }
 fn default_hold()->u64{HOLD}
 mod dislocation;
+#[cfg(feature="testnet-execution")]
+mod replay_audit;
 mod forward;
 pub(crate) use forward::Forward;
 #[derive(Clone,Default,Serialize,Deserialize)]
@@ -625,12 +627,14 @@ pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize)->R<()>{
     if files.len()>max_segments{files.drain(..files.len()-max_segments);}
     if files.is_empty(){return Err("no completed verified archive segments".into())}
     let mut lanes:Vec<_>=Kind::ALL.into_iter().map(Forward::new).collect();
+    let mut audit=replay_audit::Audit::new();
     let mut book=crate::depth::Book::default();
     let(mut first,mut last,mut frames,mut gaps,mut funding,mut fx,mut depth,mut signed_ref)=(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64);
     let mut prior:Option<(String,u64)>=None;
     for (run,index,path) in &files{
         if prior.as_ref().is_some_and(|(r,i)|r!=run||i+1!=*index){
-            for l in &mut lanes{l.apply(0,last,&Decoded::Gap(0))?;}book.reset();gaps+=1;
+            for l in &mut lanes{l.apply(0,last,&Decoded::Gap(0))?;}
+            audit.apply(last,&Decoded::Gap(0));audit.apply(last,&Decoded::Gap(1));book.reset();gaps+=1;
         }
         prior=Some((run.clone(),*index));
         let mut child=Command::new("gzip").arg("-dc").stdin(Stdio::from(File::open(path.join("raw.ticks.gz"))?)).stdout(Stdio::piped()).spawn()?;
@@ -648,6 +652,7 @@ pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize)->R<()>{
             bytes.resize(len,0);r.read_exact(&mut bytes)?;digest.update(&h);digest.update(&bytes);
             if first==0{first=utc}last=utc;frames+=1;
             let d=rawpaper::decode_depth(source,at,&bytes,&mut book)?;
+            audit.apply(utc,&d);
             match &d{
                 Decoded::Gap(_)=>gaps+=1,Decoded::Funding(Some(_))=>funding+=1,Decoded::Fx(_)=>fx+=1,
                 Decoded::Depth(Some(_))=>depth+=1,Decoded::ReferenceTrades(_,ts)=>signed_ref+=ts.len() as u64,
@@ -666,7 +671,7 @@ pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize)->R<()>{
         "strategy_version":"dislocation-convergence-v2","segments":files.len(),"first_ns":first,"last_ns":last,
         "coverage_seconds":last.saturating_sub(first)/SEC,"raw_frames":frames,"gaps":gaps,"fx_updates":fx,
         "funding_updates":funding,"valid_depth_updates":depth,"signed_reference_trades":signed_ref,
-        "checksums_verified":true,"terminal_open_positions_not_closed":true,"strategies":rows,
+        "checksums_verified":true,"terminal_open_positions_not_closed":true,"strategies":rows,"entry_diagnostics":audit.report(),
         "limitations":["selected available raw archives only; wall-clock span includes gaps","simulated latency and fills; no authenticated orders","no profitability or reliability approval"]});
     status::durable_write(output,serde_json::to_string_pretty(&report)?.as_bytes())?;
     Ok(())
