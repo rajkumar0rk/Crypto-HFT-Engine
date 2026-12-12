@@ -615,6 +615,62 @@ fn extract(data:&Path,tmp:&Path,kind:Kind)->R<(u64,u64,u64,usize,u64)>{
     if s.rows==0{return Err("no valid three-venue samples".into());}
     Ok((s.first,s.last,s.rows,files.len(),frames))
 }
+/// Read-only, chronological replay of all twenty V2 lanes. Verify each
+/// archive's uncompressed SHA-256; no synthetic tick or terminal fill.
+#[cfg(feature="testnet-execution")]
+pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize)->R<()>{
+    if !(1..=300).contains(&max_segments){return Err("segment limit must be 1..300".into())}
+    if output.exists(){return Err("refuse to overwrite replay output".into())}
+    let mut files=segments(data)?;
+    if files.len()>max_segments{files.drain(..files.len()-max_segments);}
+    if files.is_empty(){return Err("no completed verified archive segments".into())}
+    let mut lanes:Vec<_>=Kind::ALL.into_iter().map(Forward::new).collect();
+    let mut book=crate::depth::Book::default();
+    let(mut first,mut last,mut frames,mut gaps,mut funding,mut fx,mut depth,mut signed_ref)=(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64);
+    let mut prior:Option<(String,u64)>=None;
+    for (run,index,path) in &files{
+        if prior.as_ref().is_some_and(|(r,i)|r!=run||i+1!=*index){
+            for l in &mut lanes{l.apply(0,last,&Decoded::Gap(0))?;}book.reset();gaps+=1;
+        }
+        prior=Some((run.clone(),*index));
+        let mut child=Command::new("gzip").arg("-dc").stdin(Stdio::from(File::open(path.join("raw.ticks.gz"))?)).stdout(Stdio::piped()).spawn()?;
+        let mut r=BufReader::with_capacity(256*1024,child.stdout.take().ok_or("gzip output missing")?);
+        let mut head=[0u8;16];r.read_exact(&mut head)?;
+        if &head[..8]!=b"HFTRAW01"{return Err("invalid archive header".into())}
+        let anchor=u64::from_le_bytes(head[8..].try_into()?);
+        let mut digest=ring::digest::Context::new(&ring::digest::SHA256);digest.update(&head);
+        let mut bytes=Vec::new();
+        loop{
+            let mut h=[0u8;13];if r.read(&mut h[..1])?==0{break}r.read_exact(&mut h[1..])?;
+            let source=h[0];let at=u64::from_le_bytes(h[1..9].try_into()?);let utc=anchor.checked_add(at).ok_or("archive clock overflow")?;
+            let len=u32::from_le_bytes(h[9..13].try_into()?)as usize;
+            if source>3||len>512*1024||utc<last{return Err("invalid or unordered archive".into())}
+            bytes.resize(len,0);r.read_exact(&mut bytes)?;digest.update(&h);digest.update(&bytes);
+            if first==0{first=utc}last=utc;frames+=1;
+            let d=rawpaper::decode_depth(source,at,&bytes,&mut book)?;
+            match &d{
+                Decoded::Gap(_)=>gaps+=1,Decoded::Funding(Some(_))=>funding+=1,Decoded::Fx(_)=>fx+=1,
+                Decoded::Depth(Some(_))=>depth+=1,Decoded::ReferenceTrades(_,ts)=>signed_ref+=ts.len() as u64,
+                Decoded::Ignore|Decoded::Spot(_)|Decoded::Mark(_)|Decoded::Reference(_,_)=>continue,
+                _=>{}
+            }
+            for l in &mut lanes{l.apply(anchor,at,&d)?;}
+        }
+        drop(r);if !child.wait()?.success(){return Err("archive decompression failed".into())}
+        let hash=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let expected=fs::read_to_string(path.join("raw.sha256"))?;
+        if expected.split_whitespace().next()!=Some(hash.as_str()){return Err("archive checksum mismatch".into())}
+    }
+    let rows=lanes.iter().flat_map(|f|f.report(last)).collect::<Vec<_>>();
+    let report=json!({"mode":"historical_dislocation_replay","asset":"BTCUSD","execution":"paper_only_delta",
+        "strategy_version":"dislocation-convergence-v2","segments":files.len(),"first_ns":first,"last_ns":last,
+        "coverage_seconds":last.saturating_sub(first)/SEC,"raw_frames":frames,"gaps":gaps,"fx_updates":fx,
+        "funding_updates":funding,"valid_depth_updates":depth,"signed_reference_trades":signed_ref,
+        "checksums_verified":true,"terminal_open_positions_not_closed":true,"strategies":rows,
+        "limitations":["selected available raw archives only; wall-clock span includes gaps","simulated latency and fills; no authenticated orders","no profitability or reliability approval"]});
+    status::durable_write(output,serde_json::to_string_pretty(&report)?.as_bytes())?;
+    Ok(())
+}
 fn solve(mut a:[[f64;N];N],mut b:[f64;N])->Option<[f64;N]>{
     for i in 0..N{
         // Small predeclared numerical ridge on non-intercept coefficients only.
