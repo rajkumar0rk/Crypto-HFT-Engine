@@ -1,0 +1,17 @@
+[Unit]
+Description=Crypto HFT BTC live execution (read-only commissioning)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=-%h/.config/crypto-hft-engine/live-btc.env
+Environment=HFT_LIVE_WRITE=NO
+ExecStart=%h/.local/share/crypto-hft-engine/bin/live-btc-execution %h/.local/share/crypto-hft-engine
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
