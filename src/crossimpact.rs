@@ -45,6 +45,8 @@ mod replay_audit;
 mod latency_grid;
 #[cfg(feature="testnet-execution")]
 mod independent;
+#[cfg(feature="testnet-execution")]
+mod adaptive_replay;
 mod forward;
 pub(crate) use forward::Forward;
 #[derive(Clone,Default,Serialize,Deserialize)]
@@ -630,11 +632,13 @@ pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize,mode:&str)
     let mut files=segments(data)?;
     if files.len()>max_segments{files.drain(..files.len()-max_segments);}
     if files.is_empty(){return Err("no completed verified archive segments".into())}
-    if !matches!(mode,"binance-only"|"binance-bybit"|"binance-points"|"binance-latency-grid"|"independent-latency-grid"){return Err("invalid replay reference mode".into())}
+    if !matches!(mode,"binance-only"|"binance-bybit"|"binance-points"|"binance-latency-grid"|"independent-latency-grid"|"adaptive-forecast"){return Err("invalid replay reference mode".into())}
+    let adaptive=mode=="adaptive-forecast";
+    let mut adaptive_lanes:Vec<_>=if adaptive{Kind::ALL.into_iter().map(adaptive_replay::Adaptive::new).collect()}else{vec![]};
     let independent=mode=="independent-latency-grid";
     let matched=independent||mode=="binance-latency-grid";
     let mut grid=if independent{Some(latency_grid::Grid::independent())}else{matched.then(latency_grid::Grid::new)};
-    let mut lanes:Vec<_>=if matched{vec![]}else{Kind::ALL.into_iter().map(|k|match mode{"binance-points"=>Forward::points(k),"binance-only"=>Forward::binance_only(k),_=>Forward::new(k)}).collect()};
+    let mut lanes:Vec<_>=if matched||adaptive{vec![]}else{Kind::ALL.into_iter().map(|k|match mode{"binance-points"=>Forward::points(k),"binance-only"=>Forward::binance_only(k),_=>Forward::new(k)}).collect()};
     let mut audit=replay_audit::Audit::new(if matched{"binance-points"}else{mode});
     let mut book=crate::depth::Book::default();
     let(mut first,mut last,mut frames,mut gaps,mut funding,mut fx,mut depth,mut signed_ref)=(0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64);
@@ -642,6 +646,7 @@ pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize,mode:&str)
     for (run,index,path) in &files{
         if prior.as_ref().is_some_and(|(r,i)|r!=run||i+1!=*index){
             for l in &mut lanes{l.apply(0,last,&Decoded::Gap(0))?;}
+            for l in &mut adaptive_lanes{l.apply(0,last,&Decoded::Gap(0))?;}
             audit.apply(last,&Decoded::Gap(0));audit.apply(last,&Decoded::Gap(1));if let Some(g)=grid.as_mut(){g.apply(last,&Decoded::Gap(0));}book.reset();gaps+=1;
         }
         prior=Some((run.clone(),*index));
@@ -669,15 +674,16 @@ pub fn replay_dislocations(data:&Path,output:&Path,max_segments:usize,mode:&str)
                 _=>{}
             }
             for l in &mut lanes{l.apply(anchor,at,&d)?;}
+            for l in &mut adaptive_lanes{l.apply(anchor,at,&d)?;}
         }
         drop(r);if !child.wait()?.success(){return Err("archive decompression failed".into())}
         let hash=digest.finish().as_ref().iter().map(|b|format!("{b:02x}")).collect::<String>();
         let expected=fs::read_to_string(path.join("raw.sha256"))?;
         if expected.split_whitespace().next()!=Some(hash.as_str()){return Err("archive checksum mismatch".into())}
     }
-    let rows=lanes.iter().flat_map(|f|f.report(last)).collect::<Vec<_>>();
+    let rows=lanes.iter().flat_map(|f|f.report(last)).chain(adaptive_lanes.iter().flat_map(|f|f.report(last))).collect::<Vec<_>>();
     let report=json!({"mode":"historical_dislocation_replay","asset":"BTCUSD","execution":"paper_only_delta",
-        "strategy_version":if independent{"independent-point-target-v3"}else{"dislocation-convergence-v2"},"reference_mode":mode,"point_entry":if !independent&&(matched||mode=="binance-points"){Some(100)}else{None},"point_exit":if !independent&&(matched||mode=="binance-points"){Some(25)}else{None},"segments":files.len(),"first_ns":first,"last_ns":last,
+        "strategy_version":if adaptive{"adaptive-regression-v1-replay"}else if independent{"independent-point-target-v3"}else{"dislocation-convergence-v2"},"reference_mode":mode,"point_entry":if !independent&&(matched||mode=="binance-points"){Some(100)}else{None},"point_exit":if !independent&&(matched||mode=="binance-points"){Some(25)}else{None},"segments":files.len(),"first_ns":first,"last_ns":last,
         "coverage_seconds":last.saturating_sub(first)/SEC,"raw_frames":frames,"gaps":gaps,"fx_updates":fx,
         "funding_updates":funding,"valid_depth_updates":depth,"signed_reference_trades":signed_ref,
         "checksums_verified":true,"terminal_open_positions_not_closed":true,"strategies":rows,"entry_diagnostics":audit.report(),"latency_grid":grid.as_ref().map(|g|g.report()),
