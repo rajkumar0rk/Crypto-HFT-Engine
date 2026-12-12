@@ -68,6 +68,18 @@ jobs:
           if p.is_file():
               lines=p.read_text().splitlines()
               for i in range(55,min(170,len(lines))): print('EXPORTER_LINE',i+1,lines[i])
+          for name in ('demo-settlement.json','demo-reporting-baseline.json'):
+              p=d/name
+              if p.is_file():
+                  v=json.loads(p.read_text())
+                  emit('AGGREGATE_'+name,{'mode':v.get('mode'),'updated_ns':v.get('updated_ns'),'assets':{a:{k:x for k,x in q.items() if k in ('closed_receipt_pairs','gross_e8','reported_commission_e8','posted_net_e8','funding_e8','reset_ns')} for a,q in v.get('assets',{}).items() if a in ('BTC','ETH')}})
+          p=root/'public/status.json'
+          if p.is_file():
+              v=json.loads(p.read_text());n=v.get('native_leadlag',{}).get('paper_shadow',{})
+              emit('NATIVE_PAPER',{'updated_ms':v.get('updated_ms'),'authoritative':n.get('authoritative'),'journal_failed':n.get('journal_failed'),'assets':[{k:x.get(k) for k in ('asset','entries','closed','wins','known_net_micro','unknown_trades','missing_funding','position','cash_micro','halted')} for x in n.get('assets',[])]})
+          p=root/'public/leadlag.json'
+          if p.is_file():
+              v=json.loads(p.read_text());emit('DASHBOARD_CURRENT',{'updated_ms':v.get('updated_ms'),'demo':v.get('demo',{}),'strategies':[{k:x.get(k) for k in ('asset','entries','closed','wins','closed_net_usd','position','cash','source','order_state')} for x in v.get('strategies',[])]})
           emit('DATA_NAMES',[p.name for p in d.iterdir() if 'report' in p.name or 'shadow' in p.name or 'leadlag' in p.name])
           PY
           systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID -p Result
@@ -102,3 +114,5 @@ jobs:
 # Inspect legacy baseline schema and dashboard readers without printing account details.
 
 # Inspect exact backup metadata and legacy exporter transformation.
+
+# Inspect actual dashboard accounting and native paper aggregates.
