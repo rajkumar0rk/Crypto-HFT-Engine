@@ -48,6 +48,8 @@ pub mod demo_private;
 pub mod demo_diagnostics;
 #[cfg(feature="testnet-execution")]
 pub mod execution;
+#[cfg(feature="testnet-execution")]
+pub mod live_btc;
 
 pub const PRICE_SCALE: i64 = 1_000_000;
 pub const SIZE_SCALE: i64 = 100_000_000;
