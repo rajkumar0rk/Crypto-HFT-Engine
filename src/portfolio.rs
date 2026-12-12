@@ -123,7 +123,7 @@ impl Portfolio{
     }
     pub fn enable_forward(&mut self){
         for kind in crate::crossimpact::Kind::ALL{if !self.forward.iter().any(|f|f.kind()==kind){self.forward.push(crate::crossimpact::Forward::new(kind));}}
-        for f in &mut self.forward{f.reset_market();f.focus_s9();}
+        for f in &mut self.forward{f.reset_market();if std::env::var("HFT_PRUNE_S9_ONCE").as_deref()==Ok("1"){f.review_s9_once();}f.focus_s9();}
         self.depth.reset();self.forward_last_depth=0;
     }
     pub fn checkpoint_json(&self,raw:bool)->R<String>{
