@@ -59,11 +59,12 @@ jobs:
           report="$root/data/dislocation-replays/$sha-$run.json"
           # Replay is a separate low-priority process. Never stop a trading
           # service, mutate a checkpoint, or authenticate against Delta.
-          timeout 240 nice -n 19 ionice -c 3 "$stage/crypto-hft-engine" replay-dislocations "$root/data" "$report" 30
+          timeout 240 nice -n 19 ionice -c 3 "$stage/crypto-hft-engine" replay-dislocations "$root/data" "$report" 30 binance-only
           python3 - "$report" <<'PY'
           import json,sys
           r=json.load(open(sys.argv[1]))
-          assert r['checksums_verified'] is True and len(r['strategies'])==20
+          assert r['checksums_verified'] is True and len(r['strategies'])==20 and r['reference_mode']=='binance-only'
+          assert all(a['reference_mode']=='binance-only' for a in r['strategies'])
           assert all(a['strategy_version']=='dislocation-convergence-v2' and not a['live_orders'] for a in r['strategies'])
           print('REPLAY_COVERAGE',json.dumps({k:v for k,v in r.items() if k not in ('strategies','entry_diagnostics')}))
           d=r['entry_diagnostics']
