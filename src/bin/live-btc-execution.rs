@@ -8,6 +8,10 @@ async fn run(root:&Path)->R<()>{
     std::fs::set_permissions(&private,std::fs::Permissions::from_mode(0o700))?;
     let out=public.join("live-btc.json");
     // Never accept an arm variable in commissioning mode.
+    #[cfg(feature="live-orders")]
+    if std::env::var("HFT_LIVE_WRITE").as_deref()==Ok("YES"){
+        return crypto_hft_engine::live_btc_owner::run(root).await
+    }
     if std::env::var("HFT_LIVE_WRITE").is_ok_and(|v|v!="NO"){
         status::atomic_write(&out,&live_btc::report(journal::utc_ns()?,false,None,false,None,"write_arm_rejected").to_string())?;
         return Err("production order submission not validated".into())
