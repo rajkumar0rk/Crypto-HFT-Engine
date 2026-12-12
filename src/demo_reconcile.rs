@@ -232,7 +232,7 @@ impl TerminalReceipt{
         self.exchange_order_id>0&&o.id==i.id&&o.product_id==i.product_id&&o.side==i.side&&o.size==i.size&&o.reduce_only==i.reduce_only&&
         o.filled>=0&&o.filled<=o.size&&match o.terminal{
             crate::leadlag_execution::Terminal::Filled=>o.filled==o.size,
-            crate::leadlag_execution::Terminal::Cancelled=>o.filled<o.size,
+            crate::leadlag_execution::Terminal::Cancelled=>true,
         }
     }
 }
@@ -292,7 +292,9 @@ pub(crate) async fn confirm_execution(t:&Testnet,account:u64,product:Product,i:&
 }
 pub(crate) async fn deferred_fills(t:&Testnet,a:Asset,d:&DeferredReceipt)->R<Vec<FillReceipt>>{
     if !d.valid(){return Err("invalid deferred receipt".into())}
-    let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",d.intent.product_id,d.start_us,d.end_us);
+    let end=d.end_us.min(crate::journal::utc_ns()?/1000);
+    if end<=d.start_us{return Err("deferred receipt window not ready".into())}
+    let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",d.intent.product_id,d.start_us,end);
     let rows=all(t,"/v2/fills",&fq).await?;
     fills(&rows,&d.intent,&d.receipt.order,d.receipt.exchange_order_id,a)
 }
