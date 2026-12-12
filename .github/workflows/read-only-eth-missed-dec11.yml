@@ -28,63 +28,22 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
           python3 - <<'PY'
-          import json,pathlib,time
-          root=pathlib.Path.home()/'.local/share/crypto-hft-engine'
-          d=root/'data'
+          import pathlib,json,time
+          r=pathlib.Path.home()/'.local/share/crypto-hft-engine'
           def emit(k,v): print(k,json.dumps(v,separators=(',',':')))
-          for name in ('demo-reporting-baseline.json','demo-execution-status.json'):
-              p=d/name
-              if not p.exists(): emit('MISSING',name);continue
-              v=json.loads(p.read_text())
-              if name=='demo-reporting-baseline.json': emit('BASELINE',{k:v.get(k) for k in ('version','journal_seq','epoch_ns','request')})
-              else: emit('STATUS',{k:v.get(k) for k in ('state','updated_ns','diagnostic','orders_enabled','lanes','accounting','reporting_epoch_ns','latency_paper_shadow')})
-          rows=sorted((d/'demo-execution-journal').glob('*.state.json'))
-          emit('JOURNAL_COUNT',len(rows))
-          if rows:
-              v=json.loads(rows[-1].read_text());emit('LAST_JOURNAL',{'seq':v['seq'],'lanes':[{k:l.get(k) for k in ('owned','pending','halted')} for l in v['state']['demo']]})
-          p=d/'demo-reporting-baseline.json'
-          if p.exists():
-              v=json.loads(p.read_text());seq=v.get('journal_seq')
-              if isinstance(seq,int):
-                  r=d/'demo-execution-journal'/f'{seq:020}.state.json'
-                  if r.exists():
-                      z=json.loads(r.read_text());emit('BASELINE_JOURNAL',{'seq':z['seq'],'lanes':[{k:l.get(k) for k in ('owned','pending','halted')} for l in z['state']['demo']]})
-          p=d/'demo-reporting-baseline.json'
-          if p.exists():
-              v=json.loads(p.read_text());emit('LEGACY_BASELINE_KEYS',list(v) if isinstance(v,dict) else type(v).__name__)
-              if isinstance(v,dict):
-                  emit('LEGACY_BASELINE_SHAPE',{k:list(x) if isinstance(x,dict) else type(x).__name__ for k,x in v.items() if k in ('BTC','ETH','btc','eth','assets','paper','order','accounting','baseline','created_ns','started_ns','reset_ns')})
-          for base in [root/'dashboard',root/'bin',root/'data']:
-              if base.is_dir():
-                  for p in base.iterdir():
-                      if p.is_file() and p.suffix in ('.py','.html','.js') and p.stat().st_size<2_000_000:
-                          txt=p.read_text(errors='replace')
-                          if 'demo-reporting-baseline' in txt or 'demo-execution-status' in txt:
-                              emit('DASHBOARD_SOURCE',{'path':str(p.relative_to(root)),'matches':[{'line':i+1,'text':l.strip()[:240]} for i,l in enumerate(txt.splitlines()) if 'demo-reporting-baseline' in l or 'demo-execution-status' in l][:12]})
-          for p in sorted(root.glob('backup-concurrent-demo-*'))[-8:]:
-              c=p/'DEMO_EXECUTION_COMMIT'
-              emit('BACKUP',{'name':p.name,'commit':c.read_text().strip() if c.is_file() else None,'running_binary':(p/'demo-execution.running').is_file(),'disk_binary':(p/'demo-execution').is_file()})
-          p=root/'bin/leadlag-dashboard-export.py'
-          if p.is_file():
-              lines=p.read_text().splitlines()
-              for i in range(55,min(170,len(lines))): print('EXPORTER_LINE',i+1,lines[i])
-          for name in ('demo-settlement.json','demo-reporting-baseline.json'):
-              p=d/name
-              if p.is_file():
+          for p in sorted((r/'public').glob('*.json')):
+              if p.stat().st_size>5000000: continue
+              try:
                   v=json.loads(p.read_text())
-                  emit('AGGREGATE_'+name,{'mode':v.get('mode'),'updated_ns':v.get('updated_ns'),'assets':{a:{k:x for k,x in q.items() if k in ('closed_receipt_pairs','gross_e8','reported_commission_e8','posted_net_e8','funding_e8','reset_ns')} for a,q in v.get('assets',{}).items() if a in ('BTC','ETH')}})
-          p=root/'public/status.json'
-          if p.is_file():
-              v=json.loads(p.read_text());n=v.get('native_leadlag',{}).get('paper_shadow',{})
-              emit('NATIVE_PAPER',{'updated_ms':v.get('updated_ms'),'authoritative':n.get('authoritative'),'journal_failed':n.get('journal_failed'),'assets':[{k:x.get(k) for k in ('asset','entries','closed','wins','known_net_micro','unknown_trades','missing_funding','position','cash_micro','halted')} for x in n.get('assets',[])]})
-          p=root/'public/leadlag.json'
-          if p.is_file():
-              v=json.loads(p.read_text());emit('DASHBOARD_CURRENT',{'updated_ms':v.get('updated_ms'),'demo':v.get('demo',{}),'strategies':[{k:x.get(k) for k in ('asset','entries','closed','wins','closed_net_usd','position','cash','source','order_state')} for x in v.get('strategies',[])]})
-          emit('DATA_NAMES',[p.name for p in d.iterdir() if 'report' in p.name or 'shadow' in p.name or 'leadlag' in p.name])
+                  emit('PUBLIC_SCHEMA',{'file':p.name,'keys':list(v) if isinstance(v,dict) else type(v).__name__})
+                  if not isinstance(v,dict):continue
+                  for k,x in v.items():
+                      if isinstance(x,list) and x and isinstance(x[0],dict):
+                          emit('PUBLIC_ROWS',{'file':p.name,'key':k,'count':len(x),'rows':[{a:b for a,b in q.items() if any(w in a.lower() for w in ('name','strategy','asset','pnl','net','gross','fee','trade','closed','win','funding','halt','capital','mode','lane','id')) and isinstance(b,(int,float,str,bool,type(None)))} for q in x][:100]})
+                      elif isinstance(x,dict) and k in ('portfolio','native_leadlag','paper','strategies','research','experimental'):
+                          emit('PUBLIC_SECTION',{'file':p.name,'key':k,'value':x})
+              except (OSError,ValueError):pass
           PY
-          systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p MainPID -p Result
-          cat "$HOME/.local/share/crypto-hft-engine/DEMO_EXECUTION_COMMIT"
-          journalctl --user -u crypto-hft-engine-demo-execution.service --since '2026-12-12 00:40:00 UTC' --no-pager -o cat | grep -E '^DEMO_EXECUTION_STARTUP|^DEMO_EXECUTION_FAILED|^DEMO_DIAGNOSTICS|panicked|fatal|status=' | tail -50 || true
 
           REMOTE
 
@@ -116,3 +75,5 @@ jobs:
 # Inspect exact backup metadata and legacy exporter transformation.
 
 # Inspect actual dashboard accounting and native paper aggregates.
+
+# Audit other paper strategies' net performance; no reset or trading mutation.
