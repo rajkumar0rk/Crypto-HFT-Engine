@@ -28,21 +28,65 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/DEPLOYED_COMMIT"'
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
           python3 - <<'PY'
-          import pathlib,json,time
+          import pathlib,json,datetime,os
           r=pathlib.Path.home()/'.local/share/crypto-hft-engine'
           def emit(k,v): print(k,json.dumps(v,separators=(',',':')))
-          for p in sorted((r/'public').glob('*.json')):
-              if p.stat().st_size>5000000: continue
+          def iso(ns):
+              try:return datetime.datetime.fromtimestamp(int(ns)/1e9,datetime.timezone.utc).isoformat()
+              except:return None
+          seen=set()
+          def receipt(p,x,source):
+              if not isinstance(x,dict):return
+              fields=('seq','side','entry_ns','exit_ns','entry_price','exit_price','gross','fees','net','reason')
+              v={k:x[k] for k in fields if k in x}
+              if not ('entry_ns' in v and 'exit_ns' in v):return
+              v['entry_utc']=iso(v['entry_ns']);v['exit_utc']=iso(v['exit_ns'])
+              key=json.dumps(v,sort_keys=True)
+              if key not in seen:
+                  seen.add(key);emit('S9_RECEIPT',{'source':source,'file':str(p.relative_to(r)),'receipt':v})
+          def inspect(p,v):
+              if isinstance(v,list):
+                  for x in v:inspect(p,x)
+              elif isinstance(v,dict):
+                  if v.get('strategy')=='mean-reversion-300s' and v.get('mode')=='forward-maker-entry':
+                      emit('S9_STATUS',{'file':str(p.relative_to(r)),'summary':{k:v[k] for k in ('closed','wins','signals','rejected','entries','net_micro','fees_micro','training_labels','evaluations','model_ready','strategy_version') if k in v}})
+                      receipt(p,v.get('last_trade'),'status')
+                  if v.get('kind')=='Reversion':
+                      a=v.get('accounts',[])
+                      if isinstance(a,list):
+                          for x in a:
+                              if isinstance(x,dict) and x.get('mode')=='MakerEntry':
+                                  emit('S9_CHECKPOINT',{'file':str(p.relative_to(r)),'summary':{k:x[k] for k in ('closed','wins','signals','rejected','entries','net','fees','halted') if k in x}})
+                                  receipt(p,x.get('last_receipt'),'checkpoint')
+                  for x in v.values():
+                      if isinstance(x,(dict,list)):inspect(p,x)
+          # Only local paper status/checkpoints and research backups. Do not
+          # read auth files, credentials, raw private journals, or order data.
+          candidates=[]
+          for base in (r/'public',r/'data',r/'backups'):
+              if not base.is_dir():continue
+              for root,dirs,files in os.walk(base):
+                  dirs[:]=[d for d in dirs if not d.startswith('.') and not any(t in d.lower() for t in ('secret','auth','private','demo-execution','dislocation-replays'))]
+                  for name in files:
+                      n=name.lower()
+                      if not any(t in n for t in ('status','checkpoint','forward','paper','crossimpact')) or any(t in n for t in ('demo','account','wallet','auth','secret','key','order','settlement','leadlag')):continue
+                      p=pathlib.Path(root)/name
+                      if p.is_symlink() or not p.is_file():continue
+                      try:
+                          size=p.stat().st_size
+                          if 0<size<=16000000:candidates.append(p)
+                      except OSError:pass
+          candidates=sorted(set(candidates),key=lambda p:p.stat().st_mtime,reverse=True)
+          emit('SCAN',{'candidates':len(candidates),'scanned_limit':400})
+          count=0
+          for p in candidates[:400]:
               try:
-                  v=json.loads(p.read_text())
-                  emit('PUBLIC_SCHEMA',{'file':p.name,'keys':list(v) if isinstance(v,dict) else type(v).__name__})
-                  if not isinstance(v,dict):continue
-                  for k,x in v.items():
-                      if isinstance(x,list) and x and isinstance(x[0],dict):
-                          emit('PUBLIC_ROWS',{'file':p.name,'key':k,'count':len(x),'rows':[{a:b for a,b in q.items() if any(w in a.lower() for w in ('name','strategy','asset','pnl','net','gross','fee','trade','closed','win','funding','halt','capital','mode','lane','id')) and isinstance(b,(int,float,str,bool,type(None)))} for q in x][:100]})
-                      elif isinstance(x,dict) and k in ('portfolio','native_leadlag','paper','strategies','research','experimental'):
-                          emit('PUBLIC_SECTION',{'file':p.name,'key':k,'value':x})
-              except (OSError,ValueError):pass
+                  raw=p.read_bytes()
+                  if b'Reversion' not in raw and b'mean-reversion-300s' not in raw:continue
+                  v=json.loads(raw)
+                  count+=1;inspect(p,v)
+              except (OSError,ValueError,RecursionError):pass
+          emit('SCAN_END',{'parsed_relevant_files':count,'distinct_receipts':len(seen)})
           PY
 
           REMOTE
