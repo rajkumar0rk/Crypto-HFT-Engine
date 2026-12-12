@@ -26,15 +26,17 @@ struct Account{
     mode:Mode,order:Option<Order>,position:Option<Position>,
     signals:u64,entries:u64,closed:u64,wins:u64,rejected:u64,net:f64,fees:f64,peak:f64,dd:f64,
     halted:bool,reason:Option<String>,gap_exit:bool,unresolved:u64,last_receipt:Option<Receipt>,
-    #[serde(default)] evidence:Evidence
+    #[serde(default)] evidence:Evidence,
+    #[serde(default)] review_retired:bool
 }
 impl Account{
-    fn new(mode:Mode)->Self{Self{mode,order:None,position:None,signals:0,entries:0,closed:0,wins:0,rejected:0,net:0.0,fees:0.0,peak:0.0,dd:0.0,halted:false,reason:None,gap_exit:false,unresolved:0,last_receipt:None,evidence:Evidence::default()}}
+    fn new(mode:Mode)->Self{Self{mode,order:None,position:None,signals:0,entries:0,closed:0,wins:0,rejected:0,net:0.0,fees:0.0,peak:0.0,dd:0.0,halted:false,reason:None,gap_exit:false,unresolved:0,last_receipt:None,evidence:Evidence::default(),review_retired:false}}
     fn marker(&self)->(u64,u64,u64,bool,bool,bool,u64){(self.entries,self.closed,self.rejected,self.order.is_some(),self.halted,self.gap_exit,self.unresolved)}
     fn gap(&mut self){if let Some(o)=self.order.take(){self.rejected+=1;self.evidence.event("reject",o.signal_at,json!({"reason":"market_gap_or_retirement","timestamp_kind":"original_signal"}));}if self.position.is_some(){self.gap_exit=true;}}
+    fn retire_unprofitable(&mut self){if self.closed==0||self.net<=0.0{self.review_retired=true;self.gap();}}
     fn cost(&self)->f64{match self.mode{Mode::Taker=>FEE,Mode::MakerEntry=>MAKER_FEE}}
     fn signal(&mut self,at:u64,q:Quote,side:i8,hold:u64){
-        if self.halted||self.order.is_some()||self.position.is_some()||side==0{return}
+        if self.review_retired||self.halted||self.order.is_some()||self.position.is_some()||side==0{return}
         // Avoid opening within a full hold + entry window of unknown funding.
         if at/FUNDING!=at.saturating_add(hold+MAKER_WAIT+2*SEC)/FUNDING{return}
         let limit=if side>0{q.bid}else{q.ask};
@@ -128,17 +130,24 @@ impl Learner{
 pub(crate) struct Forward{
     kind:Kind,accounts:[Account;2],#[serde(skip)] learner:Learner,
     #[serde(default)] focused:bool,
+    #[serde(default)] performance_reviewed:bool,
     #[serde(default)] variants:Vec<Variant>,
 }
 impl Forward{
-    pub fn new(kind:Kind)->Self{Self{kind,accounts:[Account::new(Mode::Taker),Account::new(Mode::MakerEntry)],learner:Learner::new(kind),focused:false,variants:vec![]}}
+    pub fn new(kind:Kind)->Self{Self{kind,accounts:[Account::new(Mode::Taker),Account::new(Mode::MakerEntry)],learner:Learner::new(kind),focused:false,performance_reviewed:false,variants:vec![]}}
     pub fn kind(&self)->Kind{self.kind}
     pub fn reset_market(&mut self){self.learner=Learner::new(self.kind);for a in &mut self.accounts{a.gap();}for v in &mut self.variants{v.reset_market();}}
     pub fn focus_s9(&mut self){self.focused=true;for (i,a) in self.accounts.iter_mut().enumerate(){if self.kind!=Kind::Reversion||i==0{a.gap();}}if self.kind==Kind::Reversion&&self.variants.is_empty(){self.variants=s9::variants();}}
-    fn retained(&self,i:usize)->bool{!self.focused||(self.kind==Kind::Reversion&&i==1)}
+    pub fn review_s9_once(&mut self){
+        if self.kind!=Kind::Reversion||self.performance_reviewed||!self.focused||self.variants.len()!=12{return}
+        self.accounts[1].retire_unprofitable();
+        for v in &mut self.variants{v.account.retire_unprofitable();if v.account.review_retired{v.reset_market();}}
+        self.performance_reviewed=true;
+    }
+    fn retained(&self,i:usize)->bool{!self.accounts[i].review_retired&&(!self.focused||(self.kind==Kind::Reversion&&i==1))}
     pub fn marker(&self)->([(u64,u64,u64,bool,bool,bool,u64);2],[u64;2],[(u64,u64,u64,bool,bool,bool,u64,u64);12]){let mut vs=[(0,0,0,false,false,false,0,0);12];for (i,v) in self.variants.iter().take(12).enumerate(){let a=&v.account;let m=a.marker();vs[i]=(m.0,m.1,m.2,m.3,m.4,m.5,m.6,a.evidence.seq)}(self.accounts.each_ref().map(|a|a.marker()),self.accounts.each_ref().map(|a|a.evidence.seq),vs)}
-    pub fn active(&self)->usize{self.accounts.iter().enumerate().filter(|(i,a)|self.retained(*i)&&!a.halted).count()+self.variants.iter().filter(|v|!v.account.halted).count()}
-    pub fn report(&self,now:u64)->Vec<Value>{let mut rows=self.accounts.iter().enumerate().map(|(i,a)|{let mut r=a.report(self.kind,&self.learner,now);r["audit_events"]=json!(a.evidence.seq);r["retired"]=json!(!self.retained(i));if !self.retained(i){r["state"]=json!(if a.position.is_some(){"retired-draining"}else{"retired"});}r}).collect::<Vec<_>>();rows.extend(self.variants.iter().map(|v|v.report(&self.learner,now)));rows}
+    pub fn active(&self)->usize{self.accounts.iter().enumerate().filter(|(i,a)|self.retained(*i)&&!a.halted).count()+self.variants.iter().filter(|v|!v.account.halted&&!v.account.review_retired).count()}
+    pub fn report(&self,now:u64)->Vec<Value>{let mut rows=self.accounts.iter().enumerate().map(|(i,a)|{let mut r=a.report(self.kind,&self.learner,now);r["audit_events"]=json!(a.evidence.seq);r["review_retired"]=json!(a.review_retired);r["retired"]=json!(!self.retained(i));if !self.retained(i){r["state"]=json!(if a.position.is_some(){"retired-draining"}else{"retired"});}r}).collect::<Vec<_>>();rows.extend(self.variants.iter().map(|v|v.report(&self.learner,now)));rows}
     pub fn apply(&mut self,anchor:u64,at:u64,d:&Decoded)->R<()>{
         let utc=anchor.checked_add(at).ok_or("forward clock overflow")?;
         if self.focused&&self.kind!=Kind::Reversion{
@@ -169,7 +178,7 @@ impl Forward{
                     let trial=Trial::for_kind(utc,x,q,self.kind);
                     if self.learner.fresh(utc){if let Some(b)=self.learner.coeff{
                         for (i,a) in self.accounts.iter_mut().enumerate(){
-                            if self.focused&&i!=1{continue}
+                            if a.review_retired||(self.focused&&i!=1){continue}
                             let f=predict(&b,&x);
                             // Maker-entry uses the actual maker-entry + taker
                             // exit cost, but still budgets full spread/slippage.
@@ -199,5 +208,6 @@ impl Forward{
  fn q(at:u64)->Quote{Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:2*SIZE_SCALE,ask_size:2*SIZE_SCALE,exchange_ns:at,received_ns:at,sequence:0}}
  #[test]fn maker_requires_queue_consumption_and_taker_exit(){let mut a=Account::new(Mode::MakerEntry);let t=SEC;a.signal(t,q(t),1,SEC);a.quote(t+LATENCY,q(t+LATENCY),SEC);assert_eq!(a.entries,0);let tr=Trade{at_ns:t+LATENCY+1,exchange_ns:t+LATENCY+1,price:q(t).bid,size:2*SIZE_SCALE,aggressor:Side::Short};a.trade(tr.at_ns,&tr);assert_eq!(a.entries,0);a.trade(tr.at_ns+1,&Trade{exchange_ns:tr.exchange_ns+1,size:SIZE_SCALE,..tr});assert_eq!(a.entries,1);a.quote(t+2*SEC,q(t+2*SEC),SEC);assert_eq!(a.closed,1);assert!(a.last_receipt.unwrap().fees>0.0);}
  #[test]fn restart_keeps_position_but_not_learning(){let mut f=Forward::new(Kind::TradeFlow);f.learner.labels=100;f.learner.pending.push_back(Trial::new(SEC,[1.0;N],q(SEC)));f.accounts[0].enter(SEC,50_000_000_000.0,1);let s=serde_json::to_string(&f).unwrap();assert!(!s.contains("learner"));let mut g:Forward=serde_json::from_str(&s).unwrap();g.reset_market();assert_eq!(g.learner.labels,0);assert_eq!(g.learner.features.kind,Kind::TradeFlow);assert!(g.accounts[0].position.is_some());assert!(g.accounts[0].gap_exit);}
+ #[test]fn performance_review_is_one_shot_preserves_ledgers_and_blocks_entries(){let mut f=Forward::new(Kind::Reversion);f.focus_s9();f.accounts[1].closed=3;f.accounts[1].wins=3;f.accounts[1].net=0.27;f.variants[0].account.closed=2;f.variants[0].account.net=-0.1;f.variants[1].account.closed=1;f.variants[1].account.net=0.1;f.variants[2].account.signal(SEC,q(SEC),1,SEC);f.review_s9_once();assert_eq!(f.active(),2);assert_eq!(f.variants[0].account.net,-0.1);assert!(f.variants[2].account.order.is_none());assert_eq!(f.variants[2].account.rejected,1);let s=serde_json::to_string(&f).unwrap();let mut g:Forward=serde_json::from_str(&s).unwrap();g.focus_s9();g.accounts[1].net=-0.2;g.review_s9_once();assert_eq!(g.active(),2);g.variants[0].account.signal(SEC,q(SEC),1,SEC);assert!(g.variants[0].account.order.is_none());}
  #[test]fn labels_only_after_observed_exit(){let mut l=Learner::new(Kind::CrossImpact);let mut t=Trial::new(SEC,[1.0;N],q(SEC));l.observe(t.finish(SEC+1,None,"gap"));assert_eq!(l.labels,0);t.entry=Some(q(SEC+LATENCY));l.observe(t.finish(3*SEC,Some(q(3*SEC)),"closed"));assert_eq!(l.labels,1);assert!(l.coeff.is_none());}
 }
