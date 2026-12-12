@@ -58,3 +58,7 @@ jobs:
           kill "$pid"
           wait "$pid" || true
           echo LIVE_BTC_COMMISSIONING_SMOKE_VERIFIED
+      - name: Verify separately gated production owner offline
+        run: |
+          cargo test --features live-orders
+          cargo build --release --features live-orders --bin live-btc-execution
