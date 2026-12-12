@@ -79,7 +79,7 @@ impl Variant{
         }
     }
     pub fn shared_sample(&mut self,at:u64,q:Quote,x:[f64;N],base:&Learner){
-        if self.style==Style::DeltaOnly{return}
+        if self.account.review_retired||self.style==Style::DeltaOnly{return}
         if self.style.own()||self.style==Style::Confidence{
             // Different hold horizons are trained against their own matured
             // labels, not against a reused 300-second outcome.
@@ -177,6 +177,7 @@ impl Variant{
         a.quote(at,q,self.style.hold());
     }
     pub fn apply(&mut self,at:u64,d:&Decoded){
+        if self.account.review_retired&&self.account.position.is_none(){return}
         if matches!(d,Decoded::Gap(_)){
             if self.style==Style::DeltaOnly&&!matches!(d,Decoded::Gap(0)){return}
             self.gap();return
@@ -188,8 +189,8 @@ impl Variant{
                 let q=Quote{received_ns:at,..*q};if !valid(q,at){return}
                 if self.last_delta.is_some_and(|p|q.exchange_ns<p.exchange_ns||q.received_ns<p.received_ns||(q.sequence!=0&&p.sequence!=0&&q.sequence<p.sequence)){self.gap();return}
                 self.last_delta=Some(q);observed=Some(q);self.quote(at,q);
-                if self.style.own()||self.style==Style::Confidence{self.mature(q);}
-                if self.style==Style::DeltaOnly{self.local_sample(at,q);}
+                if !self.account.review_retired&&(self.style.own()||self.style==Style::Confidence){self.mature(q);}
+                if !self.account.review_retired&&self.style==Style::DeltaOnly{self.local_sample(at,q);}
             }
             Decoded::DeltaTrade(t)=>{
                 if t.exchange_ns>at||at-t.exchange_ns>2*SEC{return}
@@ -207,7 +208,7 @@ impl Variant{
     pub fn report(&self,base:&Learner,at:u64)->Value{
         let learner=if self.style.own()||self.style==Style::Confidence{&self.learner}else{base};
         let mut r=self.account.report(Kind::Reversion,learner,at);
-        r["mode"]=json!(self.style.name());r["hold_seconds"]=json!(self.style.hold()/SEC);r["retired"]=json!(false);
+        r["mode"]=json!(self.style.name());r["hold_seconds"]=json!(self.style.hold()/SEC);r["review_retired"]=json!(self.account.review_retired);r["retired"]=json!(self.account.review_retired);if self.account.review_retired{r["state"]=json!(if self.account.position.is_some(){"retired-draining"}else{"retired"});}
         r["signal_source"]=json!(if self.style==Style::DeltaOnly{"delta-only"}else{"delta-binance-bybit"});
         r["exit_policy"]=json!(if self.style==Style::MakerExit{"maker-with-taker-fallback"}else{"taker"});
         if self.style==Style::MakerExit{r["exit_fee_percent"]=json!(null);}
