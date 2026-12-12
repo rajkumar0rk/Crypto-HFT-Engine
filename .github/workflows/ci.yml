@@ -40,4 +40,21 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --features testnet-execution
-      - run: cargo build --release --features testnet-execution --bin delta-testnet
+      - run: cargo build --release --features testnet-execution --bin delta-testnet --bin live-btc-execution
+      - name: Verify live service cannot arm without validated write implementation
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          mkdir -m 700 "$d/data" "$d/public"
+          if HFT_LIVE_WRITE=YES ./target/release/live-btc-execution "$d"; then exit 1; fi
+          python3 -c 'import json,sys;s=json.load(open(sys.argv[1]));assert s["orders_enabled"] is False and s["state"]=="write_arm_rejected"' "$d/public/live-btc.json"
+          HFT_LIVE_WRITE=NO env -u HFT_LIVE_API_KEY -u HFT_LIVE_API_SECRET -u HFT_LIVE_ACCOUNT_ID ./target/release/live-btc-execution "$d" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -rf "$d"' EXIT
+          for n in $(seq 1 20); do sleep 0.1; if test -S "$d/data/live-btc-ipc.sock" && grep -q awaiting_live_credentials "$d/public/live-btc.json"; then break; fi; done
+          python3 -c 'import json,sys;s=json.load(open(sys.argv[1]));assert s["orders_enabled"] is False and s["actual_entries"] is None and s["state"]=="awaiting_live_credentials" and s["lots"]==1 and s["capital_micro"]==10000000' "$d/public/live-btc.json"
+          test -S "$d/data/live-btc-ipc.sock"
+          kill "$pid"
+          wait "$pid" || true
+          echo LIVE_BTC_COMMISSIONING_SMOKE_VERIFIED
