@@ -32,11 +32,14 @@ jobs:
           r=pathlib.Path.home()/'.local/share/crypto-hft-engine'
           s=json.loads((r/'public/status.json').read_text())
           assert s['state']=='running' and 0<=time.time()*1000-s['updated_ms']<20000
+          keys=['strategy','mode','state','enabled','retired','review_retired','halted','halt_reason','closed','entries','net_micro','model_ready','model_installed','validation_passed','unresolved','position_open','order_pending','live_orders']
+          for section in ['forward_strategies','strategies','retired_strategies']:
+              print('SECTION',json.dumps({'section':section,'rows':[{k:a.get(k) for k in keys if k in a} for a in s.get(section,[])]}))
           cp=json.loads((r/'data/portfolio-checkpoint.json').read_text())['portfolio']
-          f=next(a for a in cp['forward'] if a['kind']=='Reversion')
-          for k,a in [('baseline',f['accounts'][1])]+[(v['style'],v['account']) for v in f['variants']]:
-              print('CURRENT_LEDGER',json.dumps({'id':k,**{x:a.get(x) for x in ['closed','wins','entries','signals','rejected','net','fees','halted','unresolved']},'position_open':a['position'] is not None,'pending':a['order'] is not None}))
-          print('CURRENT_STATUS',json.dumps({'updated_ms':s['updated_ms'],'active':s['forward_active_configurations'],'rows':[{k:a.get(k) for k in ['mode','closed','wins','net_micro','entries','model_ready','state']} for a in s['forward_strategies']]}))
+          print('COUNTS',json.dumps({k:s.get(k) for k in ['updated_ms','forward_active_configurations','active_paper_configurations','retired_configurations','raw_tick_recording']}))
+          for c in [cp.get('candidate')]+cp.get('additional',[]):
+              if c:print('LEGACY',json.dumps({'keys':list(c),'data':{k:c.get(k) for k in ['kind','enabled','halted','position','order','state','reason','closed','entries','net'] if k in c}}))
+          print('DASHBOARD_RENDER',json.dumps({'index_candidates':[str(p.relative_to(r)) for p in [r/'public/index.html',r/'public/research.html'] if p.exists()],'renders_legacy': '...s.strategies' in (r/'public/index.html').read_text() if (r/'public/index.html').exists() else None}))
           PY
 
           REMOTE
