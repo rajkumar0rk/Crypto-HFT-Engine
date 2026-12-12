@@ -58,6 +58,12 @@ impl State{
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         live_btc::plan(p,s,now,available,self.owned,false,&id)
     }
+    fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
+        if self.pending.is_some()||self.owned.unsigned_abs()!=1||s.observed_ns<=self.last_signal_ns{return None}
+        let intent=Intent{id:format!("lb-{:016x}",self.seq.checked_add(1)?),product_id:p.id,size:1,
+            side:if self.owned>0{Direction::Sell}else{Direction::Buy},reduce_only:true,before:self.owned};
+        p.prepare_live_btc(&intent,s,now,0)
+    }
     fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
         if self.pending.is_some()||p.intent.before!=self.owned||p.intent.product_id!=self.pid||p.intent.size!=1||
            now>=p.valid_until_ns||s.observed_ns<=self.last_signal_ns{return Err("invalid live intent".into())}
@@ -96,7 +102,7 @@ impl State{
         // Carry a previous day's open position loss into the current day
         // conservatively; never reset the baseline during unresolved exposure.
         if wallet-self.day_start_e8<= -LOSS_E8{self.day_halted=true;}
-        if day(now)>self.day{self.day=day(now);self.day_start_e8=wallet;self.day_halted=false;}
+        if day(now)>self.day{self.day=day(now);self.day_start_e8=wallet;/* retain a loss halt across an ambiguous overnight exposure */}
         Ok(())
     }
 }
@@ -161,7 +167,7 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
     let rows=r.all("/v2/fills",&q).await?;
     let fills=demo_reconcile::fills(&rows,&pend.intent,&receipt.order,receipt.exchange_order_id,Asset::Btc)?;
     let a=actual(r,p).await?;
-    let protected=protection(r,p,s.account,a).await?;
+    let protected=if a==0{protection(r,p,s.account,a).await?}else{protection(r,p,s.account,a).await.unwrap_or(false)};
     let mut next=s.clone();next.resolve(&receipt,a,&fills,protected)?;store.commit(&mut next)?;*s=next;Ok(())
 }
 async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
@@ -212,7 +218,27 @@ pub async fn run(root:&Path)->R<()>{
                 last_reconcile=Instant::now();
                 if reconcile(&reader,p,&mut s,&store).await.is_ok(){refreshed=Instant::now()-Duration::from_secs(60);startup_verified=false;}
             }
-        }else if s.integrity_halted{state="integrity_halted";}
+        }else if s.integrity_halted{
+            state="integrity_halted";
+            // A verified owned lot with missing protection must still be
+            // closable. Never open or reverse a halted lane. On mismatch
+            // retain evidence and require receipt recovery; do not guess.
+            if s.owned!=0&&last_reconcile.elapsed()>=Duration::from_millis(500){
+                last_reconcile=Instant::now();
+                if actual(&reader,p).await.ok()==Some(s.owned){
+                    let t=journal::utc_ns()?;
+                    let current=ipc.latest.borrow().signals(t)[0];
+                    if let Some(signal)=current{
+                        if let Some(prepared)=s.emergency_exit(signal,t,p){
+                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit(&mut next)?;s=next;
+                            if journal::utc_ns()?>=prepared.valid_until_ns{
+                                let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;
+                            }else{let _=reader.post_ioc(&prepared).await;state="emergency_reduce_only_reconcile";}
+                        }
+                    }
+                }
+            }
+        }
         else{
             if refreshed.elapsed()>=Duration::from_secs(5){
                 refreshed=Instant::now();available=None;startup_verified=false;
@@ -220,12 +246,15 @@ pub async fn run(root:&Path)->R<()>{
                     let a=actual(&reader,p).await?;
                     if a!=s.owned{return Err::<Option<i64>,Box<dyn std::error::Error>>("unmatched live position; manual receipt recovery required".into())}
                     let protected=protection(&reader,p,account,a).await?;
-                    if a!=0&&!protected{return Err("live stop unverified".into())}
+                    if a!=0&&!protected{
+                        let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit(&mut next)?;s=next;
+                        return Err("live stop unverified".into())
+                    }
                     if a==0{Ok(Some(cashflow(&reader,&mut s,&store).await?))}else{Ok(None)}
                 }.await;
                 if let Ok(v)=evidence{available=v;startup_verified=true;}
             }
-            if !startup_verified{state="waiting_for_verified_account";}
+            if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
             else if s.owned==0&&s.day_halted{state="daily_loss_halted";}
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
@@ -235,7 +264,7 @@ pub async fn run(root:&Path)->R<()>{
                     // deadline passed, prove no send by local transition.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
-                    if t>=prepared.valid_until_ns||current.and_then(|v|live_btc::plan(p,v,t,available.unwrap_or(0),s.owned,false,&prepared.intent.id)).is_none_or(|q|q.intent!=prepared.intent){
+                    if t>=prepared.valid_until_ns||current.and_then(|v|live_btc::plan(p,v,t,available.unwrap_or(0),s.owned,false,&prepared.intent.id)).is_none_or(|q|q.intent!=prepared.intent||q.limit_micro!=prepared.limit_micro||q.stop_micro!=prepared.stop_micro){
                         let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
