@@ -1,0 +1,217 @@
+//! Causal, BTC-only, cross-venue dislocation signals for independent paper lanes.
+//! Reference quotes are not executable on Delta. The target is a conditional
+//! convergence estimate, not locked arbitrage profit. All values are micro USD.
+use super::*;
+use crate::{Side,maker::Trade};
+const QUOTE_AGE:u64=500*MS;
+const FX_AGE:u64=15*SEC;
+const BASIS_WINDOW:u64=120*SEC;
+const MIN_BASIS:usize=60;
+const MIN_EDGE_BPS:f64=1.0;
+const EXIT_RESIDUAL_BPS:f64=1.0;
+const MAX_REF_DISAGREEMENT_BPS:f64=5.0;
+#[derive(Clone,Copy)]
+struct Sample{at:u64,reference:f64,refs:[f64;2],delta:f64,basis:f64,depth:Option<(f64,f64)>}
+#[derive(Clone,Copy,Default)]
+struct Flow{at:u64,signed:f64,total:f64}
+#[derive(Clone,Copy,Debug)]
+pub(super) struct View{
+    pub fair:f64,pub long_target:f64,pub short_target:f64,pub gap_bps:f64,pub std_bps:f64,
+    reference:f64,refs:[f64;2],delta:f64,depth:Option<(f64,f64)>,
+}
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+pub(super) struct Edge{pub side:i8,pub fair:f64,pub gap_bps:f64,pub expected_bps:f64,pub funding_at:u64}
+#[derive(Default)]
+pub(super) struct Engine{
+    quotes:[Option<Quote>;3],fx:Option<(u64,i64)>,funding:Option<(u64,u64)>,
+    history:VecDeque<Sample>,basis:Option<(f64,f64)>,
+    depth:Option<(u64,crate::depth::Levels)>,
+    ofi:[VecDeque<Flow>;2],trades:[VecDeque<Flow>;3],last_trade:[u64;3],
+}
+fn bps(a:f64,b:f64)->f64{(a/b-1.0)*10000.0}
+fn push_flow(q:&mut VecDeque<Flow>,at:u64,signed:f64,total:f64){
+    if !signed.is_finite()||!total.is_finite()||total<=0.0{return}
+    let t=at/SEC*SEC;
+    if let Some(x)=q.back_mut().filter(|x|x.at==t){x.signed+=signed;x.total+=total}
+    else{q.push_back(Flow{at:t,signed,total})}
+    while q.front().is_some_and(|x|at.saturating_sub(x.at)>305*SEC){q.pop_front();}
+}
+fn flow(q:&VecDeque<Flow>,at:u64,window:u64)->Option<f64>{
+    let (s,n)=q.iter().filter(|x|x.at>=at.saturating_sub(window)&&x.at<=at).fold((0.0,0.0),|(s,n),x|(s+x.signed,n+x.total));
+    (n>0.0).then(||s/n)
+}
+fn quote_ok(q:Quote,now:u64)->bool{
+    q.bid>0&&q.ask>q.bid&&q.bid_size>0&&q.ask_size>0&&q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=QUOTE_AGE
+}
+fn imbalance(q:Quote)->f64{(q.bid_size as f64-q.ask_size as f64)/(q.bid_size as f64+q.ask_size as f64)}
+fn ofi(p:Quote,q:Quote)->f64{
+    let b=if q.bid>p.bid{q.bid_size as f64}else if q.bid==p.bid{q.bid_size as f64-p.bid_size as f64}else{-(p.bid_size as f64)};
+    let a=if q.ask<p.ask{q.ask_size as f64}else if q.ask==p.ask{q.ask_size as f64-p.ask_size as f64}else{-(p.ask_size as f64)};
+    b-a
+}
+impl Engine{
+    pub fn clear(&mut self){*self=Self::default()}
+    fn trade(&mut self,at:u64,i:usize,t:&Trade){
+        if t.exchange_ns>at||at-t.exchange_ns>2*SEC||t.exchange_ns<self.last_trade[i]||t.size<=0||t.price<=0{return}
+        self.last_trade[i]=t.exchange_ns;
+        let v=t.size as f64;
+        push_flow(&mut self.trades[i],at,if t.aggressor==Side::Long{v}else{-v},v);
+    }
+    pub fn update(&mut self,at:u64,d:&Decoded)->bool{
+        match d{
+            Decoded::Gap(_)=>{self.clear();return false}
+            Decoded::Fx(f)=>{if *f>0{self.fx=Some((at,*f))}else{self.fx=None}}
+            Decoded::Funding(f)=>{self.funding=f.and_then(|(next,_,_)|(next>at).then_some((at,next)));}
+            Decoded::Depth(d)=>{self.depth=d.map(|l|(at,l));}
+            Decoded::DeltaTrade(t)=>self.trade(at,0,t),
+            Decoded::ReferenceTrades(v,ts)=>{if *v!=Venue::Delta{for t in ts{self.trade(at,*v as usize,t)}}}
+            Decoded::Quote(v,q)=>{
+                let q=Quote{received_ns:at,..*q};let i=*v as usize;
+                if !quote_ok(q,at){return false}
+                if let Some(p)=self.quotes[i]{
+                    if q.exchange_ns<p.exchange_ns||q.received_ns<p.received_ns||
+                        (p.sequence!=0&&q.sequence!=0&&q.sequence<p.sequence){self.clear();return false}
+                    if i>0{let f=ofi(p,q);push_flow(&mut self.ofi[i-1],at,f,f.abs().max(1.0));}
+                }
+                self.quotes[i]=Some(q);
+                if i==0{self.sample(at)}
+            },_=>{}
+        }
+        true
+    }
+    fn raw(&self,at:u64)->Option<(Quote,[Quote;2],f64)>{
+        let d=self.quotes[0]?;let b=self.quotes[1]?;let y=self.quotes[2]?;
+        if ![d,b,y].iter().all(|q|quote_ok(*q,at)){return None}
+        let (ft,fx)=self.fx?;
+        if ft>at||at-ft>FX_AGE{return None}
+        let fx=fx as f64/1e6;
+        if !(0.9..=1.1).contains(&fx){return None}
+        if bps(b.mid() as f64,y.mid() as f64).abs()>MAX_REF_DISAGREEMENT_BPS{return None}
+        Some((d,[b,y],fx))
+    }
+    fn depth(&self,at:u64)->Option<(f64,f64)>{let (t,l)=self.depth?;if at.checked_sub(t)?>QUOTE_AGE{return None}let (b,a)=l.totals();(b>0.0&&a>0.0).then_some((b,a))}
+    fn sample(&mut self,at:u64){
+        if self.history.back().is_some_and(|s|at.saturating_sub(s.at)<SEC){return}
+        let Some((d,[b,y],fx))=self.raw(at)else{return};
+        let refs=[b.mid() as f64*fx,y.mid() as f64*fx];
+        let r=(refs[0]+refs[1])*0.5;
+        // Strictly prior snapshots; current outlier never sets its own target.
+        while self.history.front().is_some_and(|s|at.saturating_sub(s.at)>305*SEC){self.history.pop_front();}
+        let (sum,ss,n)=self.history.iter().filter(|s|s.at>=at.saturating_sub(BASIS_WINDOW)&&s.at<at).fold((0.0,0.0,0usize),|(s,ss,n),x|(s+x.basis,ss+x.basis*x.basis,n+1));
+        self.basis=if n>=MIN_BASIS{let m=sum/n as f64;Some((m,(ss/n as f64-m*m).max(0.0).sqrt()))}else{None};
+        self.history.push_back(Sample{at,reference:r,refs,delta:d.mid() as f64,basis:bps(r,d.mid() as f64),depth:self.depth(at)});
+    }
+    pub fn view(&self,at:u64)->Option<View>{
+        let (d,[b,y],fx)=self.raw(at)?;let (m,std)=self.basis?;
+        if at.checked_sub(self.history.back()?.at)?>2*SEC{return None}
+        let ratio=1.0+m/10000.0;if !(0.9..=1.1).contains(&ratio){return None}
+        let refs=[b.mid() as f64*fx,y.mid() as f64*fx];let reference=(refs[0]+refs[1])*0.5;
+        let fair=reference/ratio;let delta=d.mid() as f64;
+        let long_target=b.bid.min(y.bid) as f64*fx/ratio*(1.0-EXIT_RESIDUAL_BPS/10000.0);
+        let short_target=b.ask.max(y.ask) as f64*fx/ratio*(1.0+EXIT_RESIDUAL_BPS/10000.0);
+        Some(View{fair,long_target,short_target,gap_bps:bps(fair,delta),std_bps:std,reference,refs,delta,depth:self.depth(at)})
+    }
+    fn previous(&self,at:u64,window:u64)->Option<Sample>{
+        let target=at.checked_sub(window.max(SEC))?;
+        self.history.iter().rev().find(|s|s.at<=target&&target-s.at<=3*SEC).copied()
+    }
+    fn confirms(&self,kind:Kind,at:u64,v:View,side:i8)->bool{
+        let Some(p)=self.previous(at,kind.window())else{return false};
+        let s=side as f64;let dr=bps(v.delta,p.delta);let rr=bps(v.reference,p.reference);
+        let both=v.refs.iter().zip(p.refs).all(|(n,o)|s*bps(*n,o)>0.5);
+        let lead=s*(rr-dr)>1.0;
+        let rf=|i|flow(&self.ofi[i],at,5*SEC).unwrap_or(0.0)*s;
+        let tf=|i|flow(&self.trades[i],at,kind.window().max(5*SEC)).unwrap_or(0.0)*s;
+        let ref_book=self.quotes[1].zip(self.quotes[2]).is_some_and(|(b,y)|s*(imbalance(b)+imbalance(y))*0.5>0.05);
+        let depth_imb=v.depth.is_some_and(|(b,a)|s*(b-a)/(b+a)>0.15);
+        let depletion=|opposite:bool|v.depth.zip(p.depth).is_some_and(|((b,a),(pb,pa))|{
+            if (side>0)^opposite{a<pa*0.65}else{b<pb*0.65}
+        });
+        match kind{
+            Kind::CrossImpact=>both&&lead,
+            Kind::OrderFlow=>lead&&rf(0)>0.10&&rf(1)>0.10&&ref_book,
+            Kind::TradeFlow=>lead&&tf(1)>0.15&&tf(2)>0.15,
+            Kind::MultiDepth=>depth_imb&&lead&&ref_book,
+            Kind::Spread=>v.gap_bps.abs()>=2.0*v.std_bps.max(1.0),
+            Kind::Sweep=>s*dr< -1.0&&rr.abs()<dr.abs()*0.5&&tf(0)< -0.15&&depletion(true),
+            Kind::Vacuum=>both&&lead&&depletion(false),
+            Kind::Momentum=>both&&lead&&s*rr>3.0,
+            Kind::Reversion=>s*dr< -2.0&&rr.abs()<dr.abs()*0.5,
+            Kind::Breakout=>{
+                let start=at.saturating_sub(kind.window());let mut hi=f64::NEG_INFINITY;let mut lo=f64::INFINITY;let mut n=0;
+                for x in self.history.iter().filter(|x|x.at>=start&&x.at<at.saturating_sub(SEC)){hi=hi.max(x.reference);lo=lo.min(x.reference);n+=1}
+                n>=30&&both&&lead&&(if side>0{v.reference>hi}else{v.reference<lo})
+            }
+        }
+    }
+    pub fn edge(&self,kind:Kind,at:u64,q:Quote,maker:bool,entry_fee:f64)->Option<Edge>{
+        let v=self.view(at)?;let side=if v.gap_bps>0.0{1}else{-1};
+        let (ft,next)=self.funding?;
+        if ft>at||at-ft>300*SEC||next<=at.saturating_add(kind.hold()+10*SEC){return None}
+        if !self.confirms(kind,at,v,side){return None}
+        let price=entry_price(q,side,maker);
+        let expected=expected_bps(price,side,v,entry_fee)?;
+        (expected>=MIN_EDGE_BPS).then_some(Edge{side,fair:v.fair,gap_bps:v.gap_bps,expected_bps:expected,funding_at:next})
+    }
+    pub fn recheck(&self,at:u64,edge:Edge,price:f64,entry_fee:f64)->bool{
+        self.view(at).is_some_and(|v|expected_bps(price,edge.side,v,entry_fee).is_some_and(|x|x>=MIN_EDGE_BPS))&&
+            self.funding.is_some_and(|(seen,next)|seen<=at&&at-seen<=300*SEC&&next==edge.funding_at&&next>at)
+    }
+    pub fn ready(&self,at:u64)->bool{self.view(at).is_some()}
+}
+pub(super) fn entry_price(q:Quote,side:i8,maker:bool)->f64{
+    match (side>0,maker){(true,true)=>q.bid as f64,(false,true)=>q.ask as f64,(true,false)=>q.ask as f64*(1.0+SLIP),(false,false)=>q.bid as f64*(1.0-SLIP)}
+}
+pub(super) fn exit_price(q:Quote,side:i8)->f64{if side>0{q.bid as f64*(1.0-SLIP)}else{q.ask as f64*(1.0+SLIP)}}
+fn expected_bps(entry:f64,side:i8,v:View,fee:f64)->Option<f64>{
+    if side as f64*v.gap_bps<=0.0||entry<=0.0{return None}
+    let target=if side>0{v.long_target*(1.0-SLIP)}else{v.short_target*(1.0+SLIP)};
+    let net=(target-entry)*side as f64-entry*fee-target*FEE;
+    Some(net/entry*10000.0)
+}
+pub(super) fn exit_reason(at:u64,entry_at:u64,entry:f64,edge:Edge,view:Option<View>,q:Quote,hold:u64,fee:f64)->Option<&'static str>{
+    let p=exit_price(q,edge.side);
+    let net_bps=((p-entry)*edge.side as f64-entry*fee-p*FEE)/entry*10000.0;
+    // Stop and expiry are emergency risk controls, not entry predictions.
+    if net_bps<= -25.0{return Some("risk_stop_25bps")}
+    if at>=edge.funding_at.saturating_sub(2*SEC){return Some("funding_boundary_exit")}
+    if at>=entry_at.saturating_add(hold){return Some("maximum_hold")}
+    let Some(v)=view else{return Some("reference_stale")};
+    if edge.side as f64*v.gap_bps<=EXIT_RESIDUAL_BPS{return Some("converged")}
+    if edge.side as f64*bps(v.fair,edge.fair)< -edge.gap_bps.abs()*0.5{return Some("reference_invalidation")}
+    None
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn q(mid:i64,at:u64)->Quote{Quote{bid:mid-50_000,ask:mid+50_000,bid_size:2*SIZE_SCALE,ask_size:2*SIZE_SCALE,exchange_ns:at,received_ns:at,sequence:at}}
+    fn setup()->(Engine,u64){
+        let mut e=Engine::default();let t=1000*SEC;
+        for n in 0..=120{
+            let a=t+n*SEC;e.update(a,&Decoded::Fx(1_000_000));
+            for v in [Venue::Binance,Venue::Bybit,Venue::Delta]{e.update(a,&Decoded::Quote(v,q(50_000_000_000,a)));}
+        }
+        e.update(t+120*SEC,&Decoded::Funding(Some((t+3600*SEC,3600*SEC,0))));
+        (e,t+120*SEC+100*MS)
+    }
+    #[test]fn prior_basis_and_cost_filter(){
+        let (mut e,t)=setup();
+        for v in [Venue::Binance,Venue::Bybit]{e.update(t,&Decoded::Quote(v,q(50_100_000_000,t)));}
+        let d=q(50_000_000_000,t);e.update(t,&Decoded::Quote(Venue::Delta,d));
+        let edge=e.edge(Kind::Spread,t,d,false,FEE).unwrap();assert_eq!(edge.side,1);assert!(edge.expected_bps>1.0);
+        assert!(!e.recheck(t,edge,50_099_000_000.0,FEE));
+        assert!(e.view(t+QUOTE_AGE+1).is_none());
+        e.update(t,&Decoded::Gap(1));assert!(!e.ready(t));
+    }
+    #[test]fn no_trade_when_cost_exceeds_gap(){
+        let (mut e,t)=setup();for v in [Venue::Binance,Venue::Bybit]{e.update(t,&Decoded::Quote(v,q(50_010_000_000,t)));}
+        let d=q(50_000_000_000,t);e.update(t,&Decoded::Quote(Venue::Delta,d));
+        assert!(e.edge(Kind::Spread,t,d,false,FEE).is_none());
+    }
+    #[test]fn convergence_exit_not_timer(){
+        let (mut e,t)=setup();for v in [Venue::Binance,Venue::Bybit]{e.update(t,&Decoded::Quote(v,q(50_100_000_000,t)));}
+        let d=q(50_000_000_000,t);e.update(t,&Decoded::Quote(Venue::Delta,d));let edge=e.edge(Kind::Spread,t,d,false,FEE).unwrap();
+        let n=t+100*MS;for v in [Venue::Binance,Venue::Bybit,Venue::Delta]{e.update(n,&Decoded::Quote(v,q(50_100_000_000,n)));}
+        assert_eq!(exit_reason(n,t,entry_price(d,1,false),edge,e.view(n),q(50_100_000_000,n),60*SEC,FEE),Some("converged"));
+    }
+}
