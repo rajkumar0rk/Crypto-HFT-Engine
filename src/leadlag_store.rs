@@ -59,6 +59,7 @@ pub struct DurableRuntime{
     #[cfg(feature="testnet-execution")] last_direct_intents:[Option<Intent>;2],
     #[cfg(feature="testnet-execution")] deferred:[std::collections::VecDeque<crate::demo_reconcile::DeferredReceipt>;2],
     #[cfg(feature="testnet-execution")] flat_check_pending:[bool;2],
+    #[cfg(feature="testnet-execution")] reporting_baseline:Option<(u64,Value)>,
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
@@ -110,6 +111,21 @@ impl DurableRuntime{
         #[cfg(feature="testnet-execution")] let mut last_direct_intents:[Option<Intent>;2]=[None,None];
         #[cfg(feature="testnet-execution")] let mut deferred:[std::collections::VecDeque<crate::demo_reconcile::DeferredReceipt>;2]=Default::default();
         #[cfg(feature="testnet-execution")] let mut flat_check_pending=[false;2];
+        #[cfg(feature="testnet-execution")] let reset=match dir.parent(){
+            Some(parent)=>match fs::read(parent.join("demo-reporting-baseline.json")){
+                Ok(bytes)=>{
+                    let v:Value=serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+                    let seq=v["journal_seq"].as_u64().ok_or_else(||err("invalid reporting baseline sequence"))?;
+                    let epoch=v["epoch_ns"].as_u64().filter(|v|*v>0).ok_or_else(||err("invalid reporting epoch"))?;
+                    if v["version"]!=1{return Err(err("invalid reporting baseline version"))}
+                    Some((seq,epoch))
+                }
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>None,
+                Err(e)=>return Err(e),
+            },
+            None=>None,
+        };
+        #[cfg(feature="testnet-execution")] let mut reporting_baseline=None;
         for (index,s) in seqs.iter().enumerate(){
             if *s!=index as u64{return Err(err("journal sequence gap"))}
             let r:Record=read(&dir.join(filename(*s)))?;
@@ -143,6 +159,14 @@ impl DurableRuntime{
                     flat_check_pending[i]=false;
                 }
                 accounting.replay(&r.event)?;
+                if let Some((seq,epoch))=reset{
+                    if seq==r.seq{
+                        if r.state.demo.iter().any(|l|l.owned!=0||l.pending.is_some()||l.halted)||deferred.iter().any(|q|!q.is_empty())||flat_check_pending.iter().any(|x|*x){return Err(err("reporting baseline not flat and reconciled"))}
+                        let totals=accounting.report();
+                        if totals["assets"].as_array().is_none_or(|rows|rows.iter().any(|x|x["entry_receipt_retained"]!=false||x["partial_exit_unresolved"]!=false)){return Err(err("reporting baseline accounting not settled"))}
+                        reporting_baseline=Some((epoch,totals));
+                    }
+                }
                 if r.event["kind"]=="intent_prepared"{
                     let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid admission asset"))? as usize;
                     last_direct_intents[i]=r.state.demo[i].pending.clone();
@@ -151,14 +175,31 @@ impl DurableRuntime{
             last=Some(r);
         }
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
+        #[cfg(feature="testnet-execution")] if reset.is_some()&&reporting_baseline.is_none(){return Err(err("reporting baseline sequence missing"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending,#[cfg(feature="testnet-execution")] reporting_baseline};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
     pub fn runtime(&self)->&Runtime{&self.runtime}
-    #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report["post_exit_flat_check_pending"]=json!(self.flat_check_pending);report}
+    #[cfg(feature="testnet-execution")] pub fn reporting_epoch(&self)->Option<u64>{self.reporting_baseline.as_ref().map(|(epoch,_)|*epoch)}
+    #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{
+        let mut report=self.accounting.report();
+        if let Some((epoch,base))=&self.reporting_baseline{
+            report["lifetime_assets"]=report["assets"].clone();
+            for i in 0..2{
+                for key in ["closed_receipt_pairs","gross_e8","reported_commission_e8"]{
+                    if let (Some(a),Some(b))=(report["assets"][i][key].as_i64(),base["assets"][i][key].as_i64()){
+                        report["assets"][i][key]=json!(a-b);
+                    }else{report["assets"][i][key]=Value::Null;}
+                }
+            }
+            report["reporting_epoch_ns"]=json!(epoch);
+        }
+        report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));
+        report["post_exit_flat_check_pending"]=json!(self.flat_check_pending);report
+    }
     #[cfg(feature="testnet-execution")] pub(crate) fn last_direct_intents(&self)->[Option<Intent>;2]{self.last_direct_intents.clone()}
     pub fn account_identity(&self)->u64{self.account}
     pub fn product_ids(&self)->[u64;2]{self.products}
