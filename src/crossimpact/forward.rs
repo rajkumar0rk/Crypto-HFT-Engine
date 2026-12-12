@@ -225,6 +225,7 @@ pub(crate) struct Forward{
 impl Forward{
     pub fn new(kind:Kind)->Self{Self{kind,accounts:[Account::new(Mode::Taker),Account::new(Mode::MakerEntry)],learner:Learner::new(kind),convergence_accounts:Some([ConvergenceAccount::new(Mode::Taker),ConvergenceAccount::new(Mode::MakerEntry)]),dislocation:Engine::default(),last_evaluation:0,dislocation_evaluations:0}}
     pub fn binance_only(kind:Kind)->Self{Self{dislocation:Engine::binance_only(),..Self::new(kind)}}
+    pub fn points(kind:Kind)->Self{Self{dislocation:Engine::points(),..Self::new(kind)}}
     pub fn kind(&self)->Kind{self.kind}
     pub fn reset_market(&mut self){
         self.learner=Learner::new(self.kind);self.dislocation.clear();self.last_evaluation=0;
@@ -243,7 +244,7 @@ impl Forward{
             old["strategy_version"]=json!("legacy-forecast-v1");
             if let Some(a)=self.convergence_accounts.as_ref(){
                 let mut r=a[i].report(self.kind,&self.learner,&self.dislocation,now,self.blocked(i));
-                r["legacy_forecast"]=old;r["evaluations"]=json!(self.dislocation_evaluations);r["reference_mode"]=json!(if self.dislocation.is_binance_only(){"binance-only"}else{"binance-bybit"});r
+                r["legacy_forecast"]=old;r["evaluations"]=json!(self.dislocation_evaluations);r["reference_mode"]=json!(self.dislocation.mode());r
             }else{old}
         })
     }
