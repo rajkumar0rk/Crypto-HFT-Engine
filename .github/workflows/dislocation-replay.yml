@@ -59,22 +59,16 @@ jobs:
           report="$root/data/dislocation-replays/$sha-$run.json"
           # Replay is a separate low-priority process. Never stop a trading
           # service, mutate a checkpoint, or authenticate against Delta.
-          timeout 600 nice -n 19 ionice -c 3 "$stage/crypto-hft-engine" replay-dislocations "$root/data" "$report" 60 independent-latency-grid
+          timeout 600 nice -n 19 ionice -c 3 "$stage/crypto-hft-engine" replay-dislocations "$root/data" "$report" 60 adaptive-forecast
           python3 - "$report" <<'PY'
           import json,sys
           r=json.load(open(sys.argv[1]))
-          assert r['checksums_verified'] is True and r['reference_mode']=='independent-latency-grid' and r['point_entry'] is None and r['point_exit'] is None
-          grid=r['latency_grid'];rows=grid['rows']
-          assert grid['independent_signals'] and sum(a['signal_source']=='delta-only' for a in rows)==80
-          assert sum(a['independent'] for a in rows)==100
-          assert len(rows)==110 and len({(a['strategy'],a['mode'],a['latency_ms']) for a in rows})==110
-          assert all(a['lots']==5 and a['leverage']==10 and a['signals']==a['entries']+sum(a['rejections'].values())+int(a['order_pending']) for a in rows)
+          assert r['checksums_verified'] is True and r['reference_mode']=='adaptive-forecast' and r['point_entry'] is None and r['point_exit'] is None
+          rows=r['strategies']
+          assert len(rows)==40 and len({(a['strategy'],a['mode'],a['lots']) for a in rows})==40
+          assert all(a['latency_ms']==100 and not a['live_orders'] and a['signals']==a['entries']+a['rejected']+int(a['order_pending']) for a in rows)
           print('REPLAY_COVERAGE',json.dumps({k:v for k,v in r.items() if k not in ('strategies','entry_diagnostics','latency_grid')}))
-          print('GRID_COMMON',json.dumps({k:v for k,v in grid.items() if k!='rows'}))
-          print('ORIGINAL_LEADLAG',json.dumps(r['entry_diagnostics']['original_leadlag']))
           for a in rows:
-              print('GRID_RESULT',json.dumps({k:v for k,v in a.items() if k not in ('rejection_examples',)}))
-              if a['rejection_examples']:
-                  print('REJECT_EXAMPLE',json.dumps({'strategy':a['strategy'],'mode':a['mode'],'latency_ms':a['latency_ms'],'first':a['rejection_examples'][0]}))
+              print('ADAPTIVE_RESULT',json.dumps(a))
           PY
           REMOTE
