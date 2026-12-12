@@ -393,7 +393,10 @@ impl DurableRuntime{
         if front.intent!=d.intent||front.receipt.exchange_order_id!=d.receipt.exchange_order_id{return Ok(false)}
         let Some(leg)=crate::demo_accounting::Leg::from_receipts(&d.receipt.order,d.receipt.exchange_order_id,fills)else{return Ok(false)};
         let mut ledger=self.accounting.clone();
-        let closed=ledger.apply(a,d.intent.reduce_only,&leg)?;
+        let closed=match ledger.apply(a,d.intent.reduce_only,&leg){
+            Ok(c)=>c,
+            Err(_)=>{crate::demo_diagnostics::emit("deferred_accounting_integrity_error",json!({"asset":i,"client_order_id":d.intent.id}));return Ok(false)}
+        };
         self.record(json!({"kind":"exchange_reconcile","asset":i,"outcome":"Reconciled","deferred_accounting":true,
             "evidence":{"order":d.receipt.order,"exchange_order_id":d.receipt.exchange_order_id,"fills":fills,"order_diagnostics":d.receipt.diagnostics},
             "accounting_leg":leg,"accounting_accepted":true,"closed_accounting":closed,"gst_verified":false,"funding_complete":false}))?;
@@ -442,6 +445,45 @@ impl DurableRuntime{
     fn q(b:i64,a:i64,t:u64)->Quote{Quote{bid:b,ask:a,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t}}
     fn paper(t:u64)->PaperEvidence{PaperEvidence{terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),funding:Some(Funding{at:t,due:3600*T,interval:3600*T,rate_ppm:100}),mark:Some(Mark{at:t,price:50_000_000_000})}}
     fn ev(a:Asset,t:u64,owned:i32)->DemoEvidence{let (pid,p)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};DemoEvidence{product:Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:DemoQuote{quote:q(p,p+100_000,t),mark_micro:p,mark_at:t},account_verified:true,isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
+    #[cfg(feature="testnet-execution")]
+    #[test]fn confirmed_entry_can_exit_during_accounting_outage_and_restart(){
+        use crate::demo_reconcile::{ExecutionProof,TerminalReceipt,OrderDiagnostics,FillReceipt};
+        let a=Asset::Btc;let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        let t=10*T;let product=ev(a,t,0).product;
+        let entry=Intent{id:"split-entry".into(),product_id:12,side:Direction::Buy,size:5,reduce_only:false,before:0};
+        let p=product.prepare(&entry,ev(a,t,0).quote,t,100_000_000).unwrap();
+        assert!(s.admit_local(a,p,100_000_000,t,t+MAX_AGE_NS).unwrap().is_some());
+        let receipt=|i:&Intent,oid:u64|TerminalReceipt{order:OrderEvidence{id:i.id.clone(),product_id:i.product_id,side:i.side,size:i.size,filled:i.size,reduce_only:i.reduce_only,terminal:Terminal::Filled},exchange_order_id:oid,diagnostics:OrderDiagnostics::default()};
+        let mut proof=ExecutionProof{receipt:receipt(&entry,77),actual_lots:0,observed_ns:t+1,zero_fills_verified:false};
+        assert_eq!(s.confirm_execution(a,&proof,t/1000-1000,t+1).unwrap(),Outcome::Wait);
+        assert!(s.runtime().demo[0].pending.is_some());
+        proof.actual_lots=5;
+        assert_eq!(s.confirm_execution(a,&proof,t/1000-1000,t+1).unwrap(),Outcome::Reconciled);
+        assert_eq!(s.deferred_count(a),1);assert_eq!(s.runtime().demo[0].owned,5);
+        drop(s);let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert_eq!(s.deferred_count(a),1);assert_eq!(s.runtime().demo[0].owned,5);
+        let exit=Intent{id:"split-exit".into(),product_id:12,side:Direction::Sell,size:5,reduce_only:true,before:5};
+        let t=t+1000;let p=product.prepare(&exit,ev(a,t,5).quote,t,100_000_000).unwrap();
+        assert!(s.admit_local(a,p.clone(),100_000_000,t,t+MAX_AGE_NS).unwrap().is_some());
+        assert!(s.admit_local(a,p,100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
+        let proof=ExecutionProof{receipt:receipt(&exit,78),actual_lots:0,observed_ns:t+1,zero_fills_verified:false};
+        assert_eq!(s.confirm_execution(a,&proof,t/1000-1000,t+1).unwrap(),Outcome::Reconciled);
+        assert_eq!(s.runtime().demo[0].owned,0);assert_eq!(s.deferred_count(a),2);
+        let new=Intent{id:"split-next".into(),..entry.clone()};
+        let p=product.prepare(&new,ev(a,t,0).quote,t,100_000_000).unwrap();
+        assert!(s.admit_local(a,p,100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
+        drop(s);let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert_eq!(s.deferred_count(a),2);
+        for (id,price) in [("f77",5_000_000_000_000),("f78",5_020_000_000_000)]{
+            let pending=s.deferred_front(a).unwrap();
+            let fills=[FillReceipt{id:id.into(),lots:5,price_e8:price,commission_e8:10_000_000,created_at:"mock".into()}];
+            assert!(s.complete_deferred(a,&pending,&fills).unwrap());
+            assert!(!s.complete_deferred(a,&pending,&fills).unwrap());
+        }
+        drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert_eq!(s.deferred_count(a),0);assert_eq!(s.accounting_report()["assets"][0]["closed_receipt_pairs"],1);
+        assert_eq!(s.accounting_report()["assets"][0]["gross_e8"],100_000_000);
+        drop(s);fs::remove_dir_all(d).unwrap();
+    }
     #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         for a in [Asset::Btc,Asset::Eth]{
