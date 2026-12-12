@@ -1,0 +1,72 @@
+name: Verify V2 dislocation historical replay
+on:
+  push:
+    branches: [feat/convergence-hft-s1-s10]
+    paths: ['.github/workflows/dislocation-replay.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: dislocation-read-only-replay
+  cancel-in-progress: false
+jobs:
+  replay:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Test and build replay binary
+        run: |
+          cargo test --features testnet-execution
+          cargo build --release --features testnet-execution --bin crypto-hft-engine
+          mkdir replay-package
+          cp target/release/crypto-hft-engine replay-package/
+          (cd replay-package && sha256sum crypto-hft-engine > SHA256SUMS)
+          tar -czf replay.tar.gz -C replay-package .
+      - name: Run bounded read-only historical replay on existing archives
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -d "$HOME/.local/share/crypto-hft-engine/data/live"'
+          scp "${opts[@]}" replay.tar.gz "$VPS_USER@$VPS_HOST:.hft-dislocation-replay-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          run="$1";sha="$2"
+          [[ "$run" =~ ^[0-9]+$ && "$sha" =~ ^[a-f0-9]{40}$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          stage=$(mktemp -d "$HOME/.hft-dislocation-replay-XXXXXX")
+          trap 'rm -rf "$stage"; rm -f "$HOME/.hft-dislocation-replay-$run.tar.gz"' EXIT
+          tar -xzf "$HOME/.hft-dislocation-replay-$run.tar.gz" -C "$stage"
+          (cd "$stage" && sha256sum -c SHA256SUMS)
+          mkdir -p "$root/data/dislocation-replays"
+          exec 9>"$root/data/dislocation-replays/replay.lock"
+          flock -n 9
+          test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 262144
+          report="$root/data/dislocation-replays/$sha-$run.json"
+          # Replay is a separate low-priority process. Never stop a trading
+          # service, mutate a checkpoint, or authenticate against Delta.
+          timeout 240 nice -n 19 ionice -c 3 "$stage/crypto-hft-engine" replay-dislocations "$root/data" "$report" 30
+          python3 - "$report" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          assert r['checksums_verified'] is True and len(r['strategies'])==20
+          assert all(a['strategy_version']=='dislocation-convergence-v2' and not a['live_orders'] for a in r['strategies'])
+          print('REPLAY_COVERAGE',json.dumps({k:v for k,v in r.items() if k!='strategies'}))
+          for a in r['strategies']:
+              print('REPLAY_RESULT',json.dumps({k:a.get(k) for k in ('strategy','mode','entries','closed','wins','net_micro','fees_micro','unresolved','max_drawdown_usd','signals','state')}))
+          PY
+          REMOTE
