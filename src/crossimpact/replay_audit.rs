@@ -25,7 +25,7 @@ pub(super) struct Audit{
     original_funding:i128,original_max_abs_spread_points:f64,
 }
 impl Audit{
-    pub fn new()->Self{Self{counts:(0..10).map(|_|[Counts::default(),Counts::default()]).collect(),..Self::default()}}
+    pub fn new(binance_only:bool)->Self{Self{engine:if binance_only{Engine::binance_only()}else{Engine::default()},counts:(0..10).map(|_|[Counts::default(),Counts::default()]).collect(),..Self::default()}}
     fn original(&mut self,at:u64,d:&Decoded){
         let asset=Asset::Btc;
         let signal=match d{
@@ -55,6 +55,7 @@ impl Audit{
     }
     pub fn apply(&mut self,at:u64,d:&Decoded){
         self.original(at,d);
+        if self.engine.ignores(d){return}
         if let Decoded::Quote(v,q)=d{
             let q=Quote{received_ns:at,..*q};
             if !dislocation::quote_ok(q,at){
@@ -109,7 +110,7 @@ impl Audit{
         json!({"delta_evaluations":self.delta_evals,"invalid_quote_events_delta_binance_bybit":self.invalid_quotes,
             "common_first_rejection":self.common_reject,"common_view_ready":self.view_ready,
             "max_abs_basis_adjusted_gap_bps":self.max_abs_adjusted_gap_bps,
-            "max_reference_disagreement_bps":self.max_reference_disagreement_bps,"strategy_gates":rows,
+            "max_reference_disagreement_bps":if self.engine.is_binance_only(){None}else{Some(self.max_reference_disagreement_bps)},"reference_mode":if self.engine.is_binance_only(){"binance-only"}else{"binance-bybit"},"strategy_gates":rows,
             "original_leadlag":{"mode":"native_paper_model_assumed_terms","asset":"BTCUSD","capital_usd":100,"lots":5,"leverage":10,
                 "valid_pair_events":self.original_pairs,"long_candidate_events":self.original_long_candidates,
                 "short_candidate_events":self.original_short_candidates,"same_delta_sample_valid_pairs":self.original_sampled_pairs,
