@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 umask 077
-commit="$1";run="$2"
+commit="$1";run="$2";reset_request="${3:-}"
+[[ -z "$reset_request" || "$reset_request" == reset-reporting-20261212 ]]
 [[ "$(hostname -s)" == delta-demo-trading && "$(uname -m)" == x86_64 ]]
 [[ "$commit" =~ ^[a-f0-9]{40}$ && "$run" =~ ^[0-9]+$ ]]
 root="$HOME/.local/share/crypto-hft-engine"
@@ -60,6 +61,50 @@ then
   systemctl --user start "$unit"
   echo "RESTART_DEFERRED_JOURNAL_CHANGED; existing owner restored, journal preserved"
   exit 1
+fi
+# One explicitly requested reporting reset, idempotent across deployment
+# retries. Keep immutable order journal and all historical shadow files.
+if [[ "$reset_request" == reset-reporting-20261212 && ! -e "$root/data/demo-reporting-baseline.json" ]]; then
+  if ! python3 - "$root/data" <<'PY'
+import json,pathlib,sys,time,os
+d=pathlib.Path(sys.argv[1])
+rows=sorted((d/"demo-execution-journal").glob("*.state.json"))
+assert rows
+pending=[[],[]];flat=[False,False]
+for p in rows:
+    r=json.loads(p.read_text());e=r["event"];i=e.get("asset")
+    if i not in (0,1): continue
+    if e["kind"]=="execution_confirmed":
+        if e.get("deferred") is not None: pending[i].append(e["deferred"]["intent"]["id"])
+        if e.get("flat_check_pending"): flat[i]=True
+    if e["kind"]=="exchange_reconcile" and e.get("deferred_accounting"):
+        assert pending[i] and pending[i][0]==e["evidence"]["order"]["id"]
+        pending[i].pop(0)
+    if e["kind"]=="post_exit_flat_verified": flat[i]=False
+assert not any(pending) and not any(flat), "receipt or flat-check pending; defer reset"
+last=json.loads(rows[-1].read_text())
+assert all(x["owned"]==0 and x["pending"] is None and not x["halted"] for x in last["state"]["demo"])
+s=json.loads((d/"demo-execution-status.json").read_text())
+assert s.get("write_armed") is True and s.get("state")=="ready_no_intent"
+assert s.get("rest_order_baseline_verified") is True
+assert all(x["owned_lots"]==0 and not x["pending"] and not x["halted"] for x in s["lanes"])
+assert s["accounting"]["pending_receipts"]==[0,0] and s["accounting"]["post_exit_flat_check_pending"]==[False,False]
+assert all(not x["entry_receipt_retained"] and not x["partial_exit_unresolved"] for x in s["accounting"]["assets"])
+epoch=time.time_ns()
+v={"version":1,"journal_seq":last["seq"],"epoch_ns":epoch,"request":"reset-reporting-20261212"}
+tmp=d/"demo-reporting-baseline.json.tmp";target=d/"demo-reporting-baseline.json"
+with tmp.open("x") as f:
+    json.dump(v,f);f.flush();os.fsync(f.fileno())
+os.replace(tmp,target)
+fd=os.open(d,os.O_RDONLY);os.fsync(fd);os.close(fd)
+print("REPORTING_BASELINE_CREATED",json.dumps(v))
+PY
+  then
+    systemctl --user reset-failed "$unit"
+    systemctl --user start "$unit"
+    echo "REPORTING_RESET_DEFERRED; original owner restored"
+    exit 1
+  fi
 fi
 install -m 0700 "$stage/demo-execution" "$root/bin/demo-execution.concurrent"
 mv "$root/bin/demo-execution.concurrent" "$root/bin/demo-execution"
@@ -123,6 +168,12 @@ assert s["latency_paper_shadow"]["mode"]=="counterfactual_demo_bbo_paper"
 assert s["latency_paper_shadow"]["execution_model"]=="direct_signal_payload_v3"
 assert len(s["latency_paper_shadow"]["fill_delay_ms"])==2
 assert s["latency_paper_shadow"]["verification_delay_ms"]==0
+baseline=r/"data/demo-reporting-baseline.json"
+if baseline.exists():
+    b=json.loads(baseline.read_text())
+    assert s["reporting_epoch_ns"]==b["epoch_ns"]==s["accounting"]["reporting_epoch_ns"]
+    assert len(s["accounting"]["lifetime_assets"])==2
+    print("REPORTING_EPOCH_VERIFIED",json.dumps({"epoch_ns":b["epoch_ns"],"accounting":s["accounting"],"paper":s["latency_paper_shadow"]}))
 print("CONCURRENT_DEMO_RUNTIME_VERIFIED",json.dumps({k:s[k] for k in ("state","orders_enabled","diagnostic","execution_pipeline","latency_paper_shadow","lanes")}))
 PY
   then ok=1;break;fi
