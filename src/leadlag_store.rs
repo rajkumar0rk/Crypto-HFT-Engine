@@ -57,6 +57,7 @@ pub struct DurableRuntime{
     _owner:File,dir_handle:File,recovery:[bool;2],pending_risk:[bool;2],poisoned:bool,known_ids:HashSet<String>,
     #[cfg(feature="testnet-execution")] accounting:crate::demo_accounting::Ledger,
     #[cfg(feature="testnet-execution")] last_direct_intents:[Option<Intent>;2],
+    #[cfg(feature="testnet-execution")] deferred:[std::collections::VecDeque<crate::demo_reconcile::DeferredReceipt>;2],
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
@@ -106,6 +107,7 @@ impl DurableRuntime{
         seqs.sort_unstable();let mut last=None;let mut known_ids=HashSet::new();
         #[cfg(feature="testnet-execution")] let mut accounting=crate::demo_accounting::Ledger::default();
         #[cfg(feature="testnet-execution")] let mut last_direct_intents:[Option<Intent>;2]=[None,None];
+        #[cfg(feature="testnet-execution")] let mut deferred:[std::collections::VecDeque<crate::demo_reconcile::DeferredReceipt>;2]=Default::default();
         for (index,s) in seqs.iter().enumerate(){
             if *s!=index as u64{return Err(err("journal sequence gap"))}
             let r:Record=read(&dir.join(filename(*s)))?;
@@ -116,6 +118,18 @@ impl DurableRuntime{
                 known_ids.insert(i.id.clone());
             }}
             #[cfg(feature="testnet-execution")] {
+                if r.event["kind"]=="execution_confirmed"&&!r.event["deferred"].is_null(){
+                    let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid deferred asset"))? as usize;
+                    let d:crate::demo_reconcile::DeferredReceipt=serde_json::from_value(r.event["deferred"].clone()).map_err(io::Error::other)?;
+                    if !d.valid()||d.intent.product_id!=products[i]||!known_ids.contains(&d.intent.id)||deferred[i].len()>=2||deferred[i].iter().any(|x|x.intent.id==d.intent.id){return Err(err("invalid deferred journal receipt"))}
+                    deferred[i].push_back(d);
+                }
+                if r.event["kind"]=="exchange_reconcile"&&r.event["deferred_accounting"]==true{
+                    let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid deferred asset"))? as usize;
+                    let d=deferred[i].front().ok_or_else(||err("missing deferred receipt"))?;
+                    if r.event["evidence"]["order"]["id"]!=d.intent.id||r.event["evidence"]["exchange_order_id"]!=d.receipt.exchange_order_id{return Err(err("deferred receipt replay mismatch"))}
+                    deferred[i].pop_front();
+                }
                 accounting.replay(&r.event)?;
                 if r.event["kind"]=="intent_prepared"{
                     let i=r.event["asset"].as_u64().filter(|i|*i<2).ok_or_else(||err("invalid admission asset"))? as usize;
@@ -127,12 +141,12 @@ impl DurableRuntime{
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
     pub fn runtime(&self)->&Runtime{&self.runtime}
-    #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{self.accounting.report()}
+    #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report}
     #[cfg(feature="testnet-execution")] pub(crate) fn last_direct_intents(&self)->[Option<Intent>;2]{self.last_direct_intents.clone()}
     pub fn account_identity(&self)->u64{self.account}
     pub fn product_ids(&self)->[u64;2]{self.products}
@@ -149,6 +163,17 @@ impl DurableRuntime{
             }
         }
         Err(err("missing pending intent record"))
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn pending_terminal_receipt(&self,a:Asset)->io::Result<Option<crate::demo_reconcile::TerminalReceipt>>{
+        let Some(ack)=self.pending_ack_id(a)? else{return Ok(None)};
+        let i=self.runtime.demo[idx(a)].pending.as_ref().ok_or_else(||err("missing pending intent"))?;
+        let raw=fs::read_to_string(self.dir.join(format!("{}.submission.jsonl",i.id)))?;
+        let last:Value=serde_json::from_str(raw.lines().last().ok_or_else(||err("missing ack"))?).map_err(io::Error::other)?;
+        if last["terminal_receipt"].is_null(){return Ok(None)}
+        let r:crate::demo_reconcile::TerminalReceipt=serde_json::from_value(last["terminal_receipt"].clone()).map_err(io::Error::other)?;
+        if !r.matches(i)||r.exchange_order_id!=ack{return Err(err("invalid persisted terminal receipt"))}
+        Ok(Some(r))
     }
     #[cfg(feature="testnet-execution")]
     pub(crate) fn pending_ack_id(&self,a:Asset)->io::Result<Option<u64>>{
@@ -255,7 +280,7 @@ impl DurableRuntime{
     pub(crate) fn admit_local(&mut self,a:Asset,mut p:Prepared,available:i64,now:u64,deadline:u64)->io::Result<Option<Prepared>>{
         self.healthy()?;let i=idx(a);let intent=&p.intent;let lane=&self.runtime.demo[i];
         p.valid_until_ns=p.valid_until_ns.min(deadline);
-        if lane.halted||lane.pending.is_some()||
+        if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&!self.deferred[i].is_empty())||
            !valid_id(&intent.id)||self.known_ids.contains(&intent.id)||intent.product_id!=self.products[i]||
            intent.before!=lane.owned||intent.size<=0||intent.size>LOTS||p.valid_until_ns<=now||
            p.valid_until_ns-now>MAX_AGE_NS||p.limit_micro<=0||available<0{return Ok(None)}
@@ -327,6 +352,52 @@ impl DurableRuntime{
         self.healthy()?;
         self.runtime.update_signal_only(a,b,d,now);
         Ok(())
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn deferred_count(&self,a:Asset)->usize{self.deferred[idx(a)].len()}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn deferred_front(&self,a:Asset)->Option<crate::demo_reconcile::DeferredReceipt>{self.deferred[idx(a)].front().cloned()}
+    /// Commit execution ownership only after an exact terminal receipt and
+    /// independent real-time position agree. Fee and protection evidence
+    /// are deliberately NOT claimed by this event.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn confirm_execution(&mut self,a:Asset,p:&crate::demo_reconcile::ExecutionProof,start_us:u64,now:u64)->io::Result<Outcome>{
+        self.healthy()?;let i=idx(a);
+        let Some(intent)=self.runtime.demo[i].pending.clone()else{return Ok(Outcome::Wait)};
+        let o=&p.receipt.order;
+        if !p.receipt.matches(&intent)||p.observed_ns>now||now-p.observed_ns>MAX_AGE_NS||
+            self.runtime.demo[i].halted||intent.before!=self.runtime.demo[i].owned||
+            (o.filled==0&&!p.zero_fills_verified){return Ok(Outcome::Wait)}
+        let actual=intent.before+if intent.side==crate::leadlag_execution::Direction::Buy{o.filled}else{-o.filled};
+        if actual!=p.actual_lots||actual.unsigned_abs()>LOTS as u32{return Ok(Outcome::Wait)}
+        let deferred=if o.filled>0{
+            let d=crate::demo_reconcile::DeferredReceipt{intent:intent.clone(),receipt:p.receipt.clone(),start_us,end_us:p.observed_ns/1000+1_000_000};
+            if !d.valid()||self.deferred[i].len()>=2{return Ok(Outcome::Wait)}
+            Some(d)
+        }else{None};
+        let partial=o.filled>0&&o.filled<o.size;
+        let lane=&mut self.runtime.demo[i];lane.owned=actual;lane.pending=None;
+        // Preserve the existing partial-fill halt policy; do not authorize
+        // more entries or infer that a partially executed order is complete.
+        if partial{lane.halted=true;}
+        let outcome=if partial{Outcome::PartialHalt}else{Outcome::Reconciled};
+        if actual==0&&!partial{self.runtime.wallet.release_reconciled_flat(a,0,false);}
+        self.record(json!({"kind":"execution_confirmed","asset":i,"proof":p,"deferred":deferred,"outcome":format!("{outcome:?}"),"protection_verified":false,"accounting_pending":deferred.is_some()}))?;
+        if let Some(d)=deferred{self.deferred[i].push_back(d);}
+        self.invalidate_recovery();Ok(outcome)
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn complete_deferred(&mut self,a:Asset,d:&crate::demo_reconcile::DeferredReceipt,fills:&[crate::demo_reconcile::FillReceipt])->io::Result<bool>{
+        self.healthy()?;let i=idx(a);
+        let Some(front)=self.deferred[i].front()else{return Ok(false)};
+        if front.intent!=d.intent||front.receipt.exchange_order_id!=d.receipt.exchange_order_id{return Ok(false)}
+        let Some(leg)=crate::demo_accounting::Leg::from_receipts(&d.receipt.order,d.receipt.exchange_order_id,fills)else{return Ok(false)};
+        let mut ledger=self.accounting.clone();
+        let closed=ledger.apply(a,d.intent.reduce_only,&leg)?;
+        self.record(json!({"kind":"exchange_reconcile","asset":i,"outcome":"Reconciled","deferred_accounting":true,
+            "evidence":{"order":d.receipt.order,"exchange_order_id":d.receipt.exchange_order_id,"fills":fills,"order_diagnostics":d.receipt.diagnostics},
+            "accounting_leg":leg,"accounting_accepted":true,"closed_accounting":closed,"gst_verified":false,"funding_complete":false}))?;
+        self.accounting=ledger;self.deferred[i].pop_front();Ok(true)
     }
     // Persist read-only exchange evidence before reporting resolution.
     // Funding completeness is not inferred from an empty receipt list.
