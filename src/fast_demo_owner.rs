@@ -194,7 +194,7 @@ impl FastOwner{
     pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
     pub fn product(&self,a:Asset)->Option<Product>{self.reader.known_product(a)}
     pub fn product_ready(&self)->[bool;2]{self.reader.startup_ready()}
-    pub fn lane_permits(&self)->[bool;2]{let ready=self.product_ready();[0,1].map(|i|ready[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none()&&(self.state.runtime().demo[i].owned!=0||self.state.deferred_count(ASSETS[i])==0))}
+    pub fn lane_permits(&self)->[bool;2]{let ready=self.product_ready();[0,1].map(|i|ready[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none()&&(self.state.runtime().demo[i].owned!=0||(self.state.deferred_count(ASSETS[i])==0&&!self.state.flat_check_pending(ASSETS[i]))))}
     pub fn paper_settings(&self)->([Option<Product>;2],[Option<u64>;2]){
         let ready=self.product_ready();
         (ASSETS.map(|a|if ready[index(a)]{self.product(a)}else{None}),[0,1].map(|i|self.metrics.post_latency[i].percentile(50)))
@@ -214,7 +214,7 @@ impl FastOwner{
             "snapshot_refresh_min_ms":FAST_REFRESH.as_millis(),"configuration_refresh_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
             "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
-            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),"accounting_in_flight":self.accounting_tasks.each_ref().map(|p|p.is_some()),"accounting_pending":ASSETS.map(|a|self.state.deferred_count(a)),"accounting_failures":self.accounting_failures,"verified_unprotected_exit_required":self.unprotected_exit});
+            "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),"accounting_in_flight":self.accounting_tasks.each_ref().map(|p|p.is_some()),"accounting_pending":ASSETS.map(|a|self.state.deferred_count(a)),"post_exit_flat_check_pending":ASSETS.map(|a|self.state.flat_check_pending(a)),"accounting_failures":self.accounting_failures,"verified_unprotected_exit_required":self.unprotected_exit});
         report["assets"]=json!(ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
                 "demo_quote_payloads":m.demo_payloads[i],"signal_fallback_payloads":m.signal_fallback_payloads[i],"payload_unavailable":m.payload_unavailable[i],"same_asset_pending_episodes":m.same_asset_pending[i],
                 "ioc_retry_eligible":m.ioc_retry_eligible[i],"ioc_retry_submitted":m.ioc_retry_submitted[i],"ioc_retry_filled":m.ioc_retry_filled[i],"ioc_retry_zero_fill":m.ioc_retry_zero[i],"ws_terminal_hints":m.ws_terminal_hints[i],
@@ -369,8 +369,9 @@ impl FastOwner{
                         if let Some(reason)=self.group_errors[i].take(){crate::demo_diagnostics::emit("background_recovered",json!({"group":GROUPS[i],"asset":if i==2{"BTC"}else if i==3{"ETH"}else{"shared"},"previous_reason":reason,"failures":self.failures[i],"elapsed_ms":self.last_refresh_start[i].elapsed().as_millis()}));}
                         self.failures[i]=0;
                         self.metrics.group_latency[i].push(p.finished.saturating_sub(p.part.at())/1_000_000);
-                        if let Part::Risk(actual,protected,_,_)=p.part{
+                        if let Part::Risk(actual,protected,active,at)=p.part{
                             for j in 0..2{
+                                if actual[j]==0&&active[j].is_none(){self.state.post_exit_flat_verified(ASSETS[j],at,crate::journal::utc_ns()?)?;}
                                 let lane=&self.state.runtime().demo[j];
                                 if lane.pending.is_none()&&lane.owned!=0&&actual[j]==lane.owned&&!protected[j]&&!self.unprotected_exit[j]{
                                     self.unprotected_exit[j]=true;
@@ -456,6 +457,7 @@ impl FastOwner{
                 continue
             }
             if entry(next)&&self.state.deferred_count(a)>0{self.audit.block(i,now,"deferred_accounting_pending");continue}
+            if entry(next)&&self.state.flat_check_pending(a){self.audit.block(i,now,"post_exit_flat_check_pending");continue}
             let Some(sig)=production[i]else{continue};
             // If an IOC was sent for this signal, only the single confirmed
             // cancellation retry is eligible. No automatic price chasing.
