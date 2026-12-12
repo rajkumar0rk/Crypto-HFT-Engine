@@ -145,7 +145,28 @@ pub fn plan(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&
         Action::CloseLong=>(Direction::Sell,true),Action::CloseShort=>(Direction::Buy,true),Action::Hold=>return None
     };
     let intent=Intent{id:id.to_owned(),product_id:p.id,side:direction,size:LOTS,reduce_only,before:owned};
-    p.prepare_live_btc(&intent,s,now,available.min(CAPITAL_MICRO))
+    let mut prepared=p.prepare_live_btc(&intent,s,now,available.min(CAPITAL_MICRO))?;
+    if !reduce_only{
+        // Keep the proposed $1 planned risk budget independent of the 10x
+        // liquidation buffer. This is an estimate, never a guaranteed stop fill.
+        let tick=p.tick_micro as i128;
+        let limit=prepared.limit_micro as i128;
+        let fee_ppm=(p.fee_gst_ppm as i128*2).max(2000);
+        let notional=(limit+999)/1000;
+        let fee=(notional*fee_ppm+999999)/1000000;
+        let reserve_for_slippage=100_000i128;
+        let distance=(1_000_000i128-fee-reserve_for_slippage).checked_mul(1000)?;
+        if distance<=0{return None}
+        let old=prepared.stop_micro? as i128;
+        let stop=if direction==Direction::Buy{old.max((limit-distance+tick-1)/tick*tick)}
+            else{old.min((limit+distance)/tick*tick)};
+        if stop<=0||stop>i64::MAX as i128||
+            (direction==Direction::Buy&&stop>=s.delta.bid as i128)||
+            (direction==Direction::Sell&&stop<=s.delta.ask as i128){return None}
+        prepared.stop_micro=Some(stop as i64);
+        prepared.body["bracket_stop_loss_price"]=json!(format!("{}.{:06}",stop/1_000_000,stop%1_000_000));
+    }
+    Some(prepared)
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{
     json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":CAPITAL_MICRO,"lots":LOTS,"leverage":LEVERAGE,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
@@ -174,6 +195,7 @@ pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option
         let s=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let a=plan(p,s,t,CAPITAL_MICRO,0,false,"live-test").unwrap();
         assert_eq!(a.body["size"],1);assert_eq!(a.body["reduce_only"],false);
+        assert!(a.limit_micro-a.stop_micro.unwrap()<=1_000_000_000);
         assert!(plan(p,s,t,CAPITAL_MICRO,0,true,"live-test").is_none());
         assert!(plan(p,s,t,1,0,false,"live-test").is_none());
         assert!(plan(p,s,t+crate::leadlag::MAX_AGE_NS+1,CAPITAL_MICRO,0,false,"live-test").is_none());
