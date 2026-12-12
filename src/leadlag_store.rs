@@ -550,6 +550,35 @@ impl DurableRuntime{
         drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert!(!s.flat_check_pending(a));
         drop(s);fs::remove_dir_all(d).unwrap();
     }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn reporting_epoch_keeps_lifetime_receipts_and_zeroes_view(){
+        use crate::demo_reconcile::{ExecutionProof,TerminalReceipt,OrderDiagnostics,FillReceipt};
+        let a=Asset::Btc;let parent=dir();let d=parent.join("journal");fs::create_dir(&d).unwrap();
+        #[cfg(unix)]fs::set_permissions(&d,fs::Permissions::from_mode(0o700)).unwrap();
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();let t=10*T;
+        for (id,before,side,oid,price) in [("reset-entry",0,Direction::Buy,77,5_000_000_000_000i64),("reset-exit",5,Direction::Sell,78,5_020_000_000_000i64)]{
+            let i=Intent{id:id.into(),product_id:12,side,size:5,reduce_only:before!=0,before};
+            let e=ev(a,t,before);let p=e.product.prepare(&i,e.quote,t,100_000_000).unwrap();
+            assert!(s.admit_local(a,p,100_000_000,t,t+MAX_AGE_NS).unwrap().is_some());
+            let proof=ExecutionProof{receipt:TerminalReceipt{order:OrderEvidence{id:i.id.clone(),product_id:12,side,size:5,filled:5,reduce_only:i.reduce_only,terminal:Terminal::Filled},exchange_order_id:oid,diagnostics:OrderDiagnostics::default()},actual_lots:if before==0{5}else{0},observed_ns:t+1,zero_fills_verified:false};
+            assert_eq!(s.confirm_execution(a,&proof,t/1000-1000,t+1).unwrap(),Outcome::Reconciled);
+            let pending=s.deferred_front(a).unwrap();let fills=[FillReceipt{id:format!("f{oid}"),lots:5,price_e8:price,commission_e8:10_000_000,created_at:"mock".into()}];
+            assert!(s.complete_deferred(a,&pending,&fills).unwrap());
+        }
+        assert!(s.post_exit_flat_verified(a,t,t+1).unwrap());
+        assert_eq!(s.accounting_report()["assets"][0]["gross_e8"],100_000_000);
+        let seq=s.seq;drop(s);
+        fs::write(parent.join("demo-reporting-baseline.json"),json!({"version":1,"journal_seq":seq,"epoch_ns":t+2}).to_string()).unwrap();
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        let report=s.accounting_report();
+        assert_eq!(report["assets"][0]["closed_receipt_pairs"],0);assert_eq!(report["assets"][0]["gross_e8"],0);
+        assert_eq!(report["assets"][0]["reported_commission_e8"],0);assert_eq!(report["lifetime_assets"][0]["gross_e8"],100_000_000);
+        assert_eq!(s.reporting_epoch(),Some(t+2));
+        let i=Intent{id:"reset-entry".into(),product_id:12,side:Direction::Buy,size:5,reduce_only:false,before:0};
+        let e=ev(a,t,0);let p=e.product.prepare(&i,e.quote,t,100_000_000).unwrap();
+        assert!(s.admit_local(a,p,100_000_000,t,t+MAX_AGE_NS).unwrap().is_none());
+        drop(s);fs::remove_dir_all(parent).unwrap();
+    }
     #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         for a in [Asset::Btc,Asset::Eth]{
