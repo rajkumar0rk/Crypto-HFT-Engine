@@ -86,6 +86,10 @@ jobs:
                   v=json.loads(raw)
                   count+=1;inspect(p,v)
               except (OSError,ValueError,RecursionError):pass
+          for p in sorted((r/'data'/'forward-trades').glob('Reversion-MakerEntry-*.json')):
+              try:
+                  v=json.loads(p.read_text());receipt(p,v.get('trade'),'durable_receipt')
+              except (OSError,ValueError):pass
           emit('SCAN_END',{'parsed_relevant_files':count,'distinct_receipts':len(seen)})
           PY
 
