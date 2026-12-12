@@ -39,7 +39,16 @@ jobs:
           test "$(cat "$root/DEMO_EXECUTION_COMMIT")" = b67b335372cef0253c5b476bd5146242a8121fee
           test "$(systemctl --user show "$unit" -p MainPID --value)" = 0
           test "$(systemctl --user show "$unit" -p ActiveState --value)" = failed
-          test "$(cat "$backup/DEMO_EXECUTION_COMMIT")" = "$expected"
+          # The local-arm installer updated the disk commit marker before
+          # activation. Restore the separately captured RUNNING executable.
+          test "$(cat "$backup/DEMO_EXECUTION_COMMIT")" = b67b335372cef0253c5b476bd5146242a8121fee
+          python3 - "$backup/demo-execution.running" <<'PY'
+          import sys,pathlib
+          raw=pathlib.Path(sys.argv[1]).read_bytes()
+          assert b'same_asset_exit_independent_of_accounting' in raw
+          assert b'invalid reporting baseline sequence' not in raw
+          print('PRE_RESET_RUNNING_BINARY_VERIFIED')
+          PY
           python3 - "$root" <<'PY'
           import pathlib,json,sys
           r=pathlib.Path(sys.argv[1]);d=r/'data'
@@ -54,7 +63,7 @@ jobs:
           p=r/'bin/leadlag-dashboard-export.py'
           if p.is_file():
               lines=p.read_text().splitlines()
-              for i in range(55,min(180,len(lines))): print('EXPORTER_LINE',i+1,lines[i])
+              for i in range(0,min(65,len(lines))): print('EXPORTER_LINE',i+1,lines[i])
           PY
           test -x "$backup/demo-execution.running"
           "$backup/demo-execution.running" --help
