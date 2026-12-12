@@ -502,7 +502,7 @@ impl DurableRuntime{
             assert!(s.complete_deferred(a,&pending,&fills).unwrap());
             assert!(!s.complete_deferred(a,&pending,&fills).unwrap());
         }
-        drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        drop(s);let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         assert_eq!(s.deferred_count(a),0);assert!(s.flat_check_pending(a));assert_eq!(s.accounting_report()["assets"][0]["closed_receipt_pairs"],1);
         assert_eq!(s.accounting_report()["assets"][0]["gross_e8"],100_000_000);
         assert!(s.post_exit_flat_verified(a,t,t+1).unwrap());
