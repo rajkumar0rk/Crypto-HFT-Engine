@@ -1,0 +1,150 @@
+name: BTC production account evidence audit (GET only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-btc-account-audit.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify account-specific read-only production evidence
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          [[ "$1" =~ ^[0-9]+$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-live-btc-execution.service
+          systemctl --user is-active --quiet "$unit"
+          pid=$(systemctl --user show "$unit" -p MainPID --value)
+          test "$pid" -gt 0
+          test -f "$root/LIVE_BTC_CANDIDATE_COMMIT"
+          python3 - "$pid" "$root/public/live-btc.json" <<'PY'
+          import json,sys,time
+          with open("/proc/"+sys.argv[1]+"/environ","rb") as f:
+              assert [x for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]==[b"HFT_LIVE_WRITE=NO"]
+          s=json.load(open(sys.argv[2]))
+          assert s["state"]=="preview_only" and s["orders_enabled"] is False
+          assert s["account_preflight_verified"] is True and s["signal_fresh"] is True
+          assert 0<=time.time()*1000-s["updated_ms"]<10000
+          PY
+          tmp=$(mktemp -d "$HOME/.hft-account-audit-XXXXXX")
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/audit.py" <<'PY'
+          import hashlib,hmac,json,os,time,urllib.request
+          from decimal import Decimal
+          from urllib.parse import urlencode
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+
+          opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+          assert os.environ["HFT_LIVE_WRITE"]=="NO"
+          key=os.environ["HFT_LIVE_API_KEY"]
+          secret=os.environ["HFT_LIVE_API_SECRET"].encode()
+          account=int(os.environ["HFT_LIVE_ACCOUNT_ID"])
+          assert key and secret and account>0
+          base="https://api.india.delta.exchange"
+          def read(path,params=None,public=False):
+              query="?"+urlencode(params) if params else ""
+              ts=str(int(time.time()))
+              headers={"Accept":"application/json","User-Agent":"crypto-hft-read-only-audit"}
+              if not public:
+                  signature=hmac.new(secret,("GET"+ts+path+query).encode(),hashlib.sha256).hexdigest()
+                  headers.update({"api-key":key,"timestamp":ts,"signature":signature})
+              request=urllib.request.Request(base+path+query,headers=headers,method="GET")
+              with opener.open(request,timeout=5) as response:
+                  raw=response.read(1048577)
+                  assert response.status==200 and len(raw)<=1048576
+              v=json.loads(raw)
+              assert v["success"] is True and "result" in v
+              return v
+          def rows(v):
+              assert v.get("meta",{}).get("after") in (None,"")
+              assert isinstance(v["result"],list)
+              return v["result"]
+          def dec(v):
+              d=Decimal(str(v));assert d.is_finite();return d
+          def check(label,fn):
+              try:
+                  value=fn()
+                  print(label+": PASS",flush=True)
+                  return value
+              except Exception:
+                  print(label+": FAIL (response unavailable or incompatible)",flush=True)
+                  raise SystemExit(1)
+
+          def product():
+              p=read("/v2/products/BTCUSD",public=True)["result"]
+              assert p["symbol"]=="BTCUSD" and p["state"]=="live" and p["trading_status"]=="operational"
+              assert p["contract_type"]=="perpetual_futures" and dec(p["contract_value"])==Decimal("0.001")
+              assert p["settling_asset"]["symbol"]==p["quoting_asset"]["symbol"]=="USD"
+              assert int(p["settling_asset"]["id"])==14 and dec(p["tick_size"])>0
+              return int(p["id"])
+          pid=check("BTC_CONTRACT_AND_SETTLEMENT_ASSET",product)
+          def identity():
+              p=read("/v2/profile")["result"]; t=read("/v2/users/trading_preferences")["result"]
+              assert int(p["id"])==int(t["user_id"])==account
+              assert p["margin_mode"]=="isolated" and t["default_auto_topup"] is False
+              l=read("/v2/products/"+str(pid)+"/orders/leverage")["result"]
+              assert int(l["product_id"])==pid and dec(l["leverage"])==10
+          check("ACCOUNT_ISOLATION_AND_LEVERAGE",identity)
+          def flat():
+              p=read("/v2/positions",{"product_id":pid})["result"]
+              assert int(p["size"])==0
+              for x in rows(read("/v2/positions/margined")):
+                  assert int(x["user_id"])==account and int(x["product_id"])==pid and int(x["size"])==0
+              assert not rows(read("/v2/orders",{"state":"open,pending","page_size":100}))
+          check("OWNER_FLAT_AND_NO_RESIDUAL_ORDERS",flat)
+          def wallet():
+              allrows=rows(read("/v2/wallet/balances"))
+              usd=[r for r in allrows if r["asset_symbol"]=="USD"]
+              assert len(usd)==1 and int(usd[0]["user_id"])==account
+              assert all(dec(r["balance"])==0 for r in allrows if r["asset_symbol"]!="USD")
+              total=dec(usd[0]["balance"]); avail=dec(usd[0]["available_balance"])
+              assert isinstance(usd[0]["balance"],str) and isinstance(usd[0]["available_balance"],str)
+              assert total*10**8==(total*10**8).to_integral_value() and total>=avail>=10
+          check("OWNER_WALLET_PRECISION_AND_MINIMUM",wallet)
+          def mark():
+              t=read("/v2/tickers/BTCUSD",public=True)["result"]
+              assert t["symbol"]=="BTCUSD" and dec(t["mark_price"])>0
+          check("PUBLIC_MARK_PRICE_FIELD",mark)
+          end=time.time_ns()//1000; start=end-60_000_000
+          for name,path,scope in [
+              ("FILL_READ_ENVELOPE","/v2/fills",{"product_ids":pid}),
+              ("ORDER_HISTORY_READ_ENVELOPE","/v2/orders/history",{"product_ids":pid}),
+              ("WALLET_TRANSACTION_READ_ENVELOPE","/v2/wallet/transactions",{"asset_ids":14}),
+          ]:
+              evidence=check(name,lambda:rows(read(path,{**scope,"start_time":start,"end_time":end,"page_size":50})))
+              print(name+"_ROWS_PRESENT="+str(bool(evidence)).lower(),flush=True)
+          print("READ_ONLY_AUDIT_COMPLETE; NONEMPTY_FILL_STOP_AND_CASHFLOW_VALIDATION_NOT_ESTABLISHED",flush=True)
+          PY
+          systemd-run --user --wait --pipe --collect --quiet --unit="hft-btc-audit-$1" \
+            --property="EnvironmentFile=$HOME/.config/crypto-hft-engine/live-btc.env" \
+            --property=NoNewPrivileges=yes /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py"
+          test "$pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
+          echo SERVICE_UNCHANGED_NO_ORDERS
+          REMOTE
