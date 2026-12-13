@@ -607,6 +607,34 @@ pub async fn run(root:&Path)->R<()>{
         assert!(!stop_at_least_as_protective(&o("49000"),1,None));
         assert!(!stop_at_least_as_protective(&o("49000.00000001"),1,Some(49_000_000_000)));
     }
+    #[test]fn production_one_lot_protection_requires_complete_account_evidence(){
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        for (owned,side,liq,stop,expected) in [
+            (1,"sell","45000","49000",49_000_000_000i64),
+            (-1,"buy","55000","51000",51_000_000_000i64),
+        ]{
+            let pos=json!({"success":true,"result":[{"user_id":42,"product_id":27,"product_symbol":"BTCUSD","size":owned,"margin_mode":"isolated","auto_topup":false,"liquidation_price":liq,"mark_price":"50000"}]});
+            let orders=json!({"success":true,"result":[{"id":123,"user_id":42,"product_id":27,"side":side,"size":1,"reduce_only":true,"state":"pending","stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":stop}]});
+            assert!(demo_reconcile::protection(&pos,&orders,p,42,owned).unwrap());
+            assert!(stop_at_least_as_protective(&orders["result"][0],owned,Some(expected)));
+            for (key,value) in [("reduce_only",json!(false)),("size",json!(2)),("stop_trigger_method",json!("last_traded_price")),("state",json!("closed")),("stop_price",json!("50000"))]{
+                let mut bad=orders.clone();bad["result"][0][key]=value;
+                assert!(!demo_reconcile::protection(&pos,&bad,p,42,owned).unwrap(),"{key}");
+            }
+            let mut missing=pos.clone();missing["result"][0].as_object_mut().unwrap().remove("liquidation_price");
+            assert!(demo_reconcile::protection(&missing,&orders,p,42,owned).is_err());
+            let mut foreign=orders.clone();foreign["result"][0]["user_id"]=json!(43);
+            assert!(demo_reconcile::protection(&pos,&foreign,p,42,owned).is_err());
+            let mut paged=orders.clone();paged["meta"]=json!({"after":"more"});
+            assert!(demo_reconcile::protection(&pos,&paged,p,42,owned).is_err());
+            let mut duplicate=orders.clone();duplicate["result"].as_array_mut().unwrap().push(orders["result"][0].clone());
+            assert!(!demo_reconcile::protection(&pos,&duplicate,p,42,owned).unwrap());
+            let mut boundary=pos.clone();let mut near=orders.clone();
+            boundary["result"][0]["liquidation_price"]=json!(if owned>0{"45000.00000001"}else{"54999.99999999"});
+            near["result"][0]["stop_price"]=json!(if owned>0{"45001"}else{"54999"});
+            assert!(!demo_reconcile::protection(&boundary,&near,p,42,owned).unwrap());
+        }
+    }
     #[test]fn uncommitted_temp_can_be_recovered_without_discarding_pending(){
         let t=1_775_000_000_000_000_000u64;
         let d=std::env::temp_dir().join(format!("live-temp-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
