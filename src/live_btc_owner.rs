@@ -274,7 +274,7 @@ fn discover_stop(rows:&[Value],account:u64,pid:u64,entry_id:u64,owned:i32,start:
         let created=u(&o["created_at"]).ok_or("missing history creation time")?;
         if created<start/1000{return Err("history precedes entry".into())}
         if id==entry_id{
-            if entry.is_some()||o["reduce_only"]!=false||o["side"]==side||o["state"]!="closed"||
+            if entry.is_some()||o["reduce_only"]!=false||o["side"]!=(if owned>0{"buy"}else{"sell"})||o["state"]!="closed"||
                u(&o["size"])!=Some(1)||u(&o["unfilled_size"])!=Some(0){return Err("entry history mismatch".into())}
             entry=Some(created);
         }else{
@@ -548,6 +548,24 @@ pub async fn run(root:&Path)->R<()>{
         s.account_front(&[fill("entry",5_000_000_000_000)]).unwrap();
         s.account_front(&[fill("stop",4_990_000_000_000)]).unwrap();
         assert!(s.deferred.is_empty());assert_eq!(s.gross_e8,-10_000_000);assert!(s.posted_net_e8.is_none());
+    }
+    #[test]fn immediate_native_stop_recovers_two_receipts_without_reentry(){
+        let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_176_000_000,t).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let a=s.admit(sig,t,p,10_000_000).unwrap();s.begin(&a,sig,t).unwrap();
+        let entry=json!({"id":123,"user_id":42,"product_id":27,"product_symbol":"BTCUSD","created_at":t/1000,"client_order_id":a.intent.id,"reduce_only":false,"side":"buy","state":"closed","size":1,"unfilled_size":0});
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":entry}),&a.intent,42,Asset::Btc).unwrap();
+        assert!(s.clone().confirm(&receipt,0,false,None,t).is_err());
+        s.confirm(&receipt,1,false,None,t).unwrap();
+        assert_eq!(s.entry_exchange_id,Some(123));assert_eq!(s.expected_stop_micro,a.stop_micro);
+        let stop=json!({"id":124,"user_id":42,"product_id":27,"product_symbol":"BTCUSD","created_at":t/1000+1,"reduce_only":true,"side":"sell","state":"closed","size":1,"unfilled_size":0,"bracket_order":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":a.body["bracket_stop_loss_price"]});
+        let evidence=discover_stop(&[entry,stop],42,27,123,1,t,a.stop_micro.unwrap()).unwrap();
+        s.recover_discovered_stop(&evidence,t+2000).unwrap();
+        assert_eq!((s.entries,s.closed,s.owned,s.deferred.len()),(1,1,0,2));
+        assert!(s.integrity_halted);assert!(s.pending.is_none());assert!(s.posted_net_e8.is_none());
+        assert!(s.admit(sig,t,p,10_000_000).is_none());assert!(s.recover_discovered_stop(&evidence,t+3000).is_err());
     }
     #[test]fn unknown_stop_requires_unique_exact_bracket_history(){
         let t=1_775_000_000_000_000_000u64;
