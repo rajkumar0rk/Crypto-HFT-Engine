@@ -47,7 +47,7 @@ struct State{
 }
 impl State{
     fn new(account:u64,pid:u64,wallet:i128,now:u64)->R<Self>{
-        if account==0||pid==0||wallet<=0||wallet>1_000_000_000{return Err("initial capital outside $10".into())}
+        if account==0||pid==0||wallet<1_000_000_000{return Err("initial wallet below $10".into())}
         Ok(Self{seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
             posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,stop_id:None,entry_started_ns:None,deferred:vec![]})
@@ -63,7 +63,10 @@ impl State{
         if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns||
             (self.owned==0&&(self.day_halted||!self.deferred.is_empty()||self.posted_net_e8.is_none()||day(now)!=self.day)){return None}
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
-        live_btc::plan(p,s,now,available,self.owned,false,&id)
+        // Profits do not increase the allocation; realized losses reduce it.
+        // Excess account collateral is not an additional strategy budget.
+        let budget=if self.owned==0{((live_btc::CAPITAL_MICRO as i128*100+self.posted_net_e8?)/100).clamp(0,live_btc::CAPITAL_MICRO as i128) as i64}else{available};
+        live_btc::plan(p,s,now,available.min(budget),self.owned,false,&id)
     }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned.unsigned_abs()!=1||s.observed_ns<=self.last_signal_ns{return None}
@@ -281,7 +284,7 @@ pub async fn run(root:&Path)->R<()>{
     let p=reader.identity_product(account).await?;
     let mut s=if let Some(s)=store.load()?{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
         let (_,available)=reader.preflight(account).await?;
-        if available<=0{return Err("insufficient initial margin".into())}
+        if available<live_btc::CAPITAL_MICRO{return Err("insufficient initial margin".into())}
         let (wallet,_)=wallet_balance(&reader.get("/v2/wallet/balances","",false).await?,account)?;
         let mut s=State::new(account,p.id,wallet,journal::utc_ns()?)?;store.commit(&mut s)?;s
     };
