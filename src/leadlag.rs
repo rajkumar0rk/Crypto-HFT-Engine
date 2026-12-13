@@ -28,6 +28,16 @@ impl Signal{
         Rules{flat:if el{Action::OpenLong}else if es{Action::OpenShort}else{Action::Hold},
               long:if xl{Action::CloseLong}else{Action::Hold},short:if xs{Action::CloseShort}else{Action::Hold}}
     }
+    /// Separate paper research variant. 0.2222% = 2222/1e6;
+    /// 0.05555% = 2222/4e6. No rounding or floats at boundaries.
+    pub fn evaluate_2222_paper(self)->Rules{
+        let l=self.binance.bid as i128-self.delta.ask as i128;
+        let s=self.binance.ask as i128-self.delta.bid as i128;
+        let ask=self.delta.ask as i128;let bid=self.delta.bid as i128;
+        Rules{flat:if l*1_000_000>=ask*2222{Action::OpenLong}else if s*1_000_000<=-bid*2222{Action::OpenShort}else{Action::Hold},
+              long:if s*4_000_000<=bid*2222{Action::CloseLong}else{Action::Hold},
+              short:if l*4_000_000>=-ask*2222{Action::CloseShort}else{Action::Hold}}
+    }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Rules{pub flat:Action,pub long:Action,pub short:Action}
 impl Rules{pub fn for_position(self,p:Option<Side>)->Action{match p{None=>self.flat,Some(Side::Long)=>self.long,Some(Side::Short)=>self.short}}}
@@ -77,6 +87,18 @@ pub fn benchmark(n:u64){
         assert_eq!((x.paper,x.demo),(Action::OpenLong,Action::CloseShort));
         let x=s.update(Asset::Btc,Venue::Binance,Some(q(49_899_000_000,49_900_000_000,3)),3,None,Some(Side::Long)).unwrap();
         assert_eq!((x.paper,x.demo),(Action::OpenShort,Action::CloseLong));
+    }
+    #[test]fn percent_2222_paper_exact_boundaries_both_assets(){
+        for (a,p) in [(Asset::Btc,48_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
+            let d=q(p,p,1);let en=p*2222/1_000_000;let ex=p*2222/4_000_000;
+            let rules=|x:i64|Signal::new(a,q(p+x,p+x,1),d,1).unwrap().evaluate_2222_paper();
+            assert_eq!(rules(en).flat,Action::OpenLong);assert_eq!(rules(en-1).flat,Action::Hold);
+            assert_eq!(rules(-en).flat,Action::OpenShort);assert_eq!(rules(-en+1).flat,Action::Hold);
+            assert_eq!(rules(ex).long,Action::CloseLong);assert_eq!(rules(ex+1).long,Action::Hold);
+            assert_eq!(rules(-ex).short,Action::CloseShort);assert_eq!(rules(-ex-1).short,Action::Hold);
+            let original=Signal::new(a,q(p+en-1,p+en-1,1),d,1).unwrap().evaluate();
+            assert_eq!(original.flat,Action::OpenLong);
+        }
     }
     #[test]fn eth_exact_entry_and_exit(){
         let d=q(2_000_000_000,2_000_000_000,1);
