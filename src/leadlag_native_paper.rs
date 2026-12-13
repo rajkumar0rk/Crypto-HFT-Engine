@@ -59,8 +59,8 @@ impl Journal{
     }
 }
 impl Drop for Journal{fn drop(&mut self){let _=fs2::FileExt::unlock(&self._lock);}}
-pub struct Shadow{runtime:Runtime,e:[Evidence;2],updates:[u64;2],closed:[u64;2],journal:Option<Journal>,active:bool,failed:bool,percent_2222:bool}
-impl Default for Shadow{fn default()->Self{Self{runtime:Runtime::new(1,2).unwrap(),e:[Evidence::default();2],updates:[0;2],closed:[0;2],journal:None,active:false,failed:false,percent_2222:false}}}
+pub struct Shadow{runtime:Runtime,e:[Evidence;2],updates:[u64;2],closed:[u64;2],journal:Option<Journal>,active:bool,failed:bool,gap_ppm:Option<u32>}
+impl Default for Shadow{fn default()->Self{Self{runtime:Runtime::new(1,2).unwrap(),e:[Evidence::default();2],updates:[0;2],closed:[0;2],journal:None,active:false,failed:false,gap_ppm:None}}}
 impl Shadow{
     pub fn open(dir:&Path)->io::Result<Self>{
         let mut buf=Vec::new();File::open(dir.join("manifest.json"))?.take(1_048_577).read_to_end(&mut buf)?;
@@ -72,16 +72,17 @@ impl Shadow{
     }
     /// Brand-new, independent research ledger. Never seed from or write to
     /// the baseline journal. An explicit marker prevents accidental activation.
-    pub fn open_2222(dir:&Path)->io::Result<Self>{
+    pub fn open_percent(dir:&Path,gap_ppm:u32)->io::Result<Self>{
+        if !crate::leadlag::PAPER_GAPS_PPM.contains(&gap_ppm){return Err(io::Error::other("unsupported paper gap"))}
         fs::create_dir_all(dir)?;
         #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(dir,fs::Permissions::from_mode(0o700))?;}
         let seed=[Lane::default();2];
         let (j,lanes)=Journal::open(dir,seed)?;
-        let mut s=Self::default();s.percent_2222=true;s.runtime.paper=lanes;s.journal=Some(j);
+        let mut s=Self::default();s.gap_ppm=Some(gap_ppm);s.runtime.paper=lanes;s.journal=Some(j);
         s.refresh_activation();Ok(s)
     }
     fn market(&mut self,a:Asset,v:Venue,q:Option<crate::Quote>,now:u64,ev:PaperEvidence)->Option<Trade>{
-        if self.percent_2222{self.runtime.market_2222(a,v,q,now,ev)}else{self.runtime.market(a,v,q,now,ev)}
+        if let Some(gap)=self.gap_ppm{self.runtime.market_percent(a,v,q,now,ev,gap)}else{self.runtime.market(a,v,q,now,ev)}
     }
     pub fn refresh_activation(&mut self){
         if let Some(j)=&self.journal{self.active=j.dir.join("active").is_file()&&!self.failed;}
@@ -178,7 +179,7 @@ impl Shadow{
                 "funding_fresh":e.rate.is_some_and(|f|f.at<=now&&now-f.at<=300*SEC&&f.due>now),
                 "terms_fresh":e.terms.is_some_and(|t|t.at<=now&&now-t.at<=600*SEC)})
         }).collect::<Vec<_>>();
-        json!({"strategy":if self.percent_2222{"leadlag-b-2222-paper"}else{"leadlag-b-original"},"entry_gap_pct":if self.percent_2222{Some(0.2222)}else{None},"exit_gap_pct":if self.percent_2222{Some(0.05555)}else{None},"lots_per_asset":5,"initial_capital_usd_per_asset":100,"leverage":10,"mode":if self.authoritative(){"native_paper"}else if self.journal.is_some(){"native_paper_staged"}else{"native_paper_shadow"},"authoritative":self.authoritative(),"journal_failed":self.failed,"orders_enabled":false,"assets":rows})
+        json!({"strategy":self.gap_ppm.map(|gap|format!("leadlag-b-{gap}-paper")).unwrap_or_else(||"leadlag-b-original".into()),"entry_gap_ppm":self.gap_ppm,"entry_gap_pct":self.gap_ppm.map(|g|g as f64/10000.0),"exit_gap_pct":self.gap_ppm.map(|g|g as f64/40000.0),"lots_per_asset":5,"initial_capital_usd_per_asset":100,"leverage":10,"mode":if self.authoritative(){"native_paper"}else if self.journal.is_some(){"native_paper_staged"}else{"native_paper_shadow"},"authoritative":self.authoritative(),"journal_failed":self.failed,"orders_enabled":false,"assets":rows})
     }
 }
 /// Validate a flat staged import. Existing paper balances are independent;
@@ -208,11 +209,11 @@ pub fn flat_seed(manifest:&Value)->Option<[Lane;2]>{
     }
     #[test]fn percent_variant_has_own_zero_seed_and_restart_ledger(){
         let d=std::env::temp_dir().join(format!("paper-2222-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
-        let mut s=Shadow::open_2222(&d).unwrap();assert!(!s.authoritative());
+        let mut s=Shadow::open_percent(&d,2222).unwrap();assert!(!s.authoritative());
         fs::write(d.join("active"),b"paper-only").unwrap();s.refresh_activation();
         assert!(s.authoritative());assert_eq!(s.runtime.paper,[Lane::default();2]);
         let before=s.runtime.paper;s.runtime.paper[1].halted=true;s.persist(before,1,None);drop(s);
-        let s=Shadow::open_2222(&d).unwrap();assert!(s.authoritative());assert!(s.runtime.paper[1].halted);
+        let s=Shadow::open_percent(&d,2222).unwrap();assert!(s.authoritative());assert!(s.runtime.paper[1].halted);
         assert!(!s.runtime.paper[0].halted);assert_eq!(s.report(1)["entry_gap_pct"],json!(0.2222));
         drop(s);fs::remove_dir_all(d).unwrap();
     }
