@@ -43,11 +43,12 @@ mv "$root/bin/crypto-hft-engine.new" "$root/bin/crypto-hft-engine"
 install -m 0700 "$stage/live.sh" "$root/bin/live.sh.new"
 mv "$root/bin/live.sh.new" "$root/bin/live.sh"
 # Explicit paper-only activation; retain the marker and all prior receipts.
-mkdir -p "$root/data/native-paper-2222"
-chmod 700 "$root/data/native-paper-2222"
-if ! test -f "$root/data/native-paper-2222/active"; then
-  printf 'paper-only\n' > "$root/data/native-paper-2222/active"
-fi
+for gap in 1667 1250 2000 2222; do
+  dir="$root/data/native-paper-$gap"
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  if ! test -f "$dir/active"; then printf 'paper-only\n' > "$dir/active"; fi
+done
 systemctl --user reset-failed "$unit"
 systemctl --user start "$unit"
 verify(){
@@ -65,12 +66,15 @@ assert 0<=time.time()*1000-s["updated_ms"]<10000
 n=s["native_leadlag"];p=n["paper_shadow"]
 assert p["authoritative"] and not p["journal_failed"] and not n["orders_enabled"]
 assert all(a["fresh"] for a in n["assets"])
-v=n.get("paper_2222")
-assert v and v["authoritative"] and not v["journal_failed"] and v["orders_enabled"] is False
-assert v["entry_gap_pct"]==0.2222 and v["exit_gap_pct"]==0.05555 and v["lots_per_asset"]==5 and v["leverage"]==10
-assert [a["asset"] for a in v["assets"]]==["BTC","ETH"]
-print("PAPER_2222_VERIFIED",json.dumps([{k:a.get(k) for k in ("asset","entries","closed","wins","known_net_micro","cash_micro","halted")} for a in v["assets"]]))
-
+variants=n.get("paper_gap_variants")
+assert isinstance(variants,list) and len(variants)==4
+assert {v["entry_gap_ppm"] for v in variants}=={1667,1250,2000,2222}
+for v in variants:
+    assert v["authoritative"] and not v["journal_failed"] and v["orders_enabled"] is False
+    assert v["entry_gap_pct"]==v["entry_gap_ppm"]/10000 and v["exit_gap_pct"]==v["entry_gap_ppm"]/40000
+    assert v["lots_per_asset"]==5 and v["leverage"]==10
+    assert [a["asset"] for a in v["assets"]]==["BTC","ETH"]
+    print("PAPER_GAP_VERIFIED",v["entry_gap_pct"],json.dumps([{k:a.get(k) for k in ("asset","entries","closed","wins","known_net_micro","cash_micro","halted")} for a in v["assets"]]))
 assert not (r/"data/live"/s["session"]).exists()
 assert (r/"data/signal-samples").is_dir()
 print("NO_RAW_VERIFIED",json.dumps({"session":s["session"],"events":s["events"],"checkpoint_version":c["version"],"paper":[{k:a.get(k) for k in ("asset","entries","closed")} for a in p["assets"]]}))
