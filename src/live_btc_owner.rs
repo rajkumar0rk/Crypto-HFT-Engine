@@ -100,6 +100,30 @@ impl State{
         self.last_terminal=Some(json!({"order":e,"position_lots":actual,"stop_verified":self.stop_verified,"accounting_pending":filled>0}));
         if !self.valid(){return Err("invalid confirmed live state".into())}Ok(())
     }
+    fn recover_stop(&mut self,v:&Value,now:u64)->R<()>{
+        let id=self.stop_id.ok_or("no durably verified stop id")?;
+        let start=self.entry_started_ns.ok_or("entry time absent")?;
+        if self.owned.unsigned_abs()!=1||self.pending.is_some()||v["success"]!=true{return Err("stop recovery not eligible".into())}
+        let o=&v["result"];
+        let side=if self.owned>0{Direction::Sell}else{Direction::Buy};
+        if u(&o["id"])!=Some(id)||u(&o["user_id"])!=Some(self.account)||u(&o["product_id"])!=Some(self.pid)||
+            o["product_symbol"]!="BTCUSD"||o["reduce_only"]!=true||o["stop_order_type"]!="stop_loss_order"||
+            o["stop_trigger_method"]!="mark_price"||o["state"]!="closed"||o["side"]!=if side==Direction::Sell{"sell"}else{"buy"}{
+            return Err("stop terminal identity not verified".into())
+        }
+        // Exchange-generated stops may not have a client order id. Use a
+        // deterministic local receipt label only after matching the stored
+        // exchange id, never as an exchange-submitted order identifier.
+        let mut evidence=v.clone();
+        let label=format!("stop-{id}");
+        if o["client_order_id"].is_null()||o["client_order_id"]==""{evidence["result"]["client_order_id"]=json!(label);}
+        let cid=evidence["result"]["client_order_id"].as_str().ok_or("invalid stop client id")?.to_owned();
+        let intent=Intent{id:cid,product_id:self.pid,side,size:1,reduce_only:true,before:self.owned};
+        let receipt=demo_reconcile::terminal_receipt(&evidence,&intent,self.account,Asset::Btc)?;
+        if receipt.order.filled!=1{return Err("stop fill not terminal".into())}
+        self.pending=Some(Pending{intent,started_ns:start,body:json!({"source":"verified_exchange_stop","exchange_order_id":id})});
+        self.confirm(&receipt,0,false,None,now)
+    }
     fn account_front(&mut self,fills:&[demo_reconcile::FillReceipt])->R<()>{
         let d=self.deferred.first().ok_or("no deferred receipt")?;
         let l=Leg::from_receipts(&d.receipt.order,d.receipt.exchange_order_id,fills).ok_or("incomplete live fill receipts")?;
@@ -200,6 +224,13 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
     let zero=if receipt.order.filled==0{receipt_fills(r,p,&pend.intent,&receipt,pend.started_ns).await?.is_empty()}else{false};
     let mut next=s.clone();next.confirm(&receipt,a,zero,stop,journal::utc_ns()?)?;store.commit(&mut next)?;*s=next;Ok(())
 }
+async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
+    let id=s.stop_id.ok_or("no known protective stop")?;
+    if actual(r,p).await?!=0{return Err("account not flat".into())}
+    protection(r,p,s.account,0).await?;
+    let v=r.get(&format!("/v2/orders/{id}"),"",false).await?;
+    let mut next=s.clone();next.recover_stop(&v,journal::utc_ns()?)?;store.commit(&mut next)?;*s=next;Ok(())
+}
 async fn deferred_accounting(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
     let d=s.deferred.first().cloned().ok_or("no deferred receipt")?;
     let fills=receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;
@@ -264,7 +295,9 @@ pub async fn run(root:&Path)->R<()>{
             }
             if s.owned!=0&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
-                if actual(&reader,p).await.ok()==Some(s.owned){
+                let observed=actual(&reader,p).await.ok();
+                if observed==Some(0)&&s.stop_id.is_some(){let _=recover_native_stop(&reader,p,&mut s,&store).await;}
+                else if observed==Some(s.owned){
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
                     if let Some(signal)=current{
@@ -283,7 +316,10 @@ pub async fn run(root:&Path)->R<()>{
                 refreshed=Instant::now();available=None;startup_verified=false;
                 let evidence=async{
                     let a=actual(&reader,p).await?;
-                    if a!=s.owned{return Err::<Option<i64>,Box<dyn std::error::Error>>("unmatched live position; manual receipt recovery required".into())}
+                    if a!=s.owned{
+                        if a==0&&s.owned!=0&&s.stop_id.is_some(){recover_native_stop(&reader,p,&mut s,&store).await?;return Ok(None)}
+                        return Err::<Option<i64>,Box<dyn std::error::Error>>("unmatched live position; receipt recovery required".into())
+                    }
                     let protected=protection(&reader,p,account,a).await?;
                     if a!=0&&protected.is_none(){
                         let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit(&mut next)?;s=next;
@@ -366,6 +402,28 @@ pub async fn run(root:&Path)->R<()>{
         let receipt=terminal(&p.intent,124,"sell");s.resolve(&receipt,0,&[fill("b",5_020_000_000_000)],false).unwrap();
         assert_eq!(s.closed,1);assert_eq!(s.gross_e8,20_000_000);assert_eq!(s.commission_e8,6_000_000);assert!(s.posted_net_e8.is_none());
         s.flat_cashflow(1_014_000_000,14_000_000,t).unwrap();assert_eq!(s.posted_net_e8,Some(14_000_000));
+    }
+    #[test]fn verified_stop_and_deferred_receipts_allow_exit_before_fees_arrive(){
+        let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let a=s.admit(sig,t,p,10_000_000).unwrap();s.begin(&a,sig,t).unwrap();
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":a.intent.id,"side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&a.intent,42,Asset::Btc).unwrap();
+        s.confirm(&receipt,1,false,Some(456),t).unwrap();s.seq+=2;
+        assert_eq!(s.deferred.len(),1);assert!(s.entry.is_none());assert_eq!(s.owned,1);
+        let t=t+1_000_000;let q=crate::Quote{exchange_ns:t,received_ns:t,..q};
+        let sig=Signal::new(Asset::Btc,q,q,t).unwrap();
+        assert!(s.admit(sig,t,p,0).unwrap().intent.reduce_only);
+        let mut stop=json!({"success":true,"result":{"id":456,"user_id":42,"product_id":27,"product_symbol":"BTCUSD","reduce_only":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","state":"closed","side":"sell","size":1,"unfilled_size":0}});
+        stop["result"]["id"]=json!(457);assert!(s.recover_stop(&stop,t).is_err());
+        stop["result"]["id"]=json!(456);s.recover_stop(&stop,t).unwrap();
+        assert_eq!(s.owned,0);assert_eq!(s.closed,1);assert_eq!(s.deferred.len(),2);
+        assert!(s.admit(sig,t,p,10_000_000).is_none());
+        let fill=|id:&str,price:i64|demo_reconcile::FillReceipt{id:id.into(),lots:1,price_e8:price,commission_e8:3_000_000,created_at:"2026-04-01T00:00:00Z".into()};
+        s.account_front(&[fill("entry",5_000_000_000_000)]).unwrap();
+        s.account_front(&[fill("stop",4_990_000_000_000)]).unwrap();
+        assert!(s.deferred.is_empty());assert_eq!(s.gross_e8,-10_000_000);assert!(s.posted_net_e8.is_none());
     }
     #[test]fn posted_cashflow_and_daily_loss_are_fail_closed(){
         let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
