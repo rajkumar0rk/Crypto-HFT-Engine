@@ -32,6 +32,8 @@ fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Pending{intent:Intent,started_ns:u64,body:Value}
 #[derive(Clone,Debug,Serialize,Deserialize)]
+struct Deferred{intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64}
+#[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
     seq:u64,account:u64,pid:u64,owned:i32,pending:Option<Pending>,entry:Option<Leg>,
     entries:u64,closed:u64,gross_e8:i128,commission_e8:i128,
@@ -39,22 +41,27 @@ struct State{
     day:u64,day_start_e8:i128,day_halted:bool,integrity_halted:bool,
     posted_net_e8:Option<i128>,last_trade:Option<Value>,last_terminal:Option<Value>,
     stop_verified:bool,last_signal_ns:u64,
+    #[serde(default)] stop_id:Option<u64>,
+    #[serde(default)] entry_started_ns:Option<u64>,
+    #[serde(default)] deferred:Vec<Deferred>,
 }
 impl State{
     fn new(account:u64,pid:u64,wallet:i128,now:u64)->R<Self>{
         if account==0||pid==0||wallet<=0||wallet>1_000_000_000{return Err("initial capital outside $10".into())}
         Ok(Self{seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0})
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,stop_id:None,entry_started_ns:None,deferred:vec![]})
     }
     fn valid(&self)->bool{
         self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=1&&self.closed<=self.entries&&
-        self.entries-self.closed==u64::from(self.owned!=0)&&self.entry.is_some()==(self.owned!=0)&&
+        self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=2&&
+        self.deferred.iter().all(|d|d.receipt.matches(&d.intent)&&d.receipt.order.filled==1&&d.intent.size==1&&d.intent.product_id==self.pid&&d.confirmed_ns>=d.started_ns)&&
+        (self.deferred.is_empty().then_some(self.entry.is_some()==(self.owned!=0)).unwrap_or(true))&&
         self.pending.as_ref().is_none_or(|p|p.intent.product_id==self.pid&&p.intent.size==1&&p.intent.before==self.owned&&p.started_ns>0)
     }
     fn admit(&self,s:Signal,now:u64,p:Product,available:i64)->Option<Prepared>{
         if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns||
-            (self.owned==0&&(self.day_halted||self.posted_net_e8.is_none()||day(now)!=self.day)){return None}
+            (self.owned==0&&(self.day_halted||!self.deferred.is_empty()||self.posted_net_e8.is_none()||day(now)!=self.day)){return None}
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         live_btc::plan(p,s,now,available,self.owned,false,&id)
     }
@@ -69,35 +76,54 @@ impl State{
            now>=p.valid_until_ns||s.observed_ns<=self.last_signal_ns{return Err("invalid live intent".into())}
         self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone()});self.last_signal_ns=s.observed_ns;Ok(())
     }
-    fn resolve(&mut self,e:&demo_reconcile::TerminalReceipt,actual:i32,fills:&[demo_reconcile::FillReceipt],protected:bool)->R<()>{
+    // Execution ownership depends on terminal IOC and independent position,
+    // not availability of fee history. Zero fills still require a complete
+    // empty fill-history observation before permitting another intent.
+    fn confirm(&mut self,e:&demo_reconcile::TerminalReceipt,actual:i32,zero_verified:bool,stop:Option<u64>,now:u64)->R<()>{
         let p=self.pending.as_ref().ok_or("no pending live intent")?;
         if !e.matches(&p.intent)||p.intent.size!=1{return Err("foreign terminal evidence".into())}
         let filled=e.order.filled;
         let expected=self.owned+if p.intent.side==Direction::Buy{filled}else{-filled};
         if actual!=expected||actual.unsigned_abs()>1{return Err("live position mismatch".into())}
         if filled==0{
-            if !fills.is_empty(){return Err("zero fill contradicted by receipts".into())}
+            if !zero_verified{return Err("zero fill not verified".into())}
         }else{
-            let l=Leg::from_receipts(&e.order,e.exchange_order_id,fills).ok_or("incomplete live fill receipts")?;
-            if p.intent.reduce_only{
-                let entry=self.entry.as_ref().ok_or("missing owned entry receipt")?;
-                let c=crate::demo_accounting::closed(Asset::Btc,entry,&l,None,None).ok_or("invalid live close accounting")?;
-                self.closed+=1;self.gross_e8+=c.gross_e8;self.commission_e8+=c.reported_commission_e8;
-                self.last_trade=Some(serde_json::to_value(c)?);self.entry=None;
-                self.posted_net_e8=None; // not verified until wallet cashflow reconciliation
-            }else{
-                if self.entry.is_some(){return Err("duplicate live position".into())}
-                self.entries+=1;self.entry=Some(l);
-                self.posted_net_e8=None;
-            }
+            if self.deferred.len()>=2{return Err("deferred accounting queue full".into())}
+            self.deferred.push(Deferred{intent:p.intent.clone(),receipt:e.clone(),started_ns:p.started_ns,confirmed_ns:now});
+            if p.intent.reduce_only{self.closed+=1;}else{self.entries+=1;self.entry_started_ns=Some(p.started_ns);}
+            self.posted_net_e8=None;
         }
-        self.owned=actual;self.pending=None;self.stop_verified=actual!=0&&protected;
-        if actual!=0&&!protected{self.integrity_halted=true;}
-        self.last_terminal=Some(json!({"order":e,"fills":fills,"position_lots":actual,"stop_verified":protected}));
-        if !self.valid(){return Err("invalid reconciled live state".into())}Ok(())
+        self.owned=actual;self.pending=None;self.stop_verified=actual!=0&&stop.is_some();
+        self.stop_id=if actual!=0{stop.or(self.stop_id)}else{None};
+        if actual==0{self.entry_started_ns=None;}
+        if actual!=0&&!self.stop_verified{self.integrity_halted=true;}
+        self.last_terminal=Some(json!({"order":e,"position_lots":actual,"stop_verified":self.stop_verified,"accounting_pending":filled>0}));
+        if !self.valid(){return Err("invalid confirmed live state".into())}Ok(())
+    }
+    fn account_front(&mut self,fills:&[demo_reconcile::FillReceipt])->R<()>{
+        let d=self.deferred.first().ok_or("no deferred receipt")?;
+        let l=Leg::from_receipts(&d.receipt.order,d.receipt.exchange_order_id,fills).ok_or("incomplete live fill receipts")?;
+        if d.intent.reduce_only{
+            let entry=self.entry.as_ref().ok_or("missing owned entry receipt")?;
+            let c=crate::demo_accounting::closed(Asset::Btc,entry,&l,None,None).ok_or("invalid live close accounting")?;
+            self.gross_e8+=c.gross_e8;self.commission_e8+=c.reported_commission_e8;
+            self.last_trade=Some(serde_json::to_value(c)?);self.entry=None;
+        }else{
+            if self.entry.is_some(){return Err("duplicate live position".into())}
+            self.entry=Some(l);
+        }
+        self.deferred.remove(0);if !self.valid(){return Err("invalid deferred state".into())}Ok(())
+    }
+    #[cfg(test)]
+    fn resolve(&mut self,e:&demo_reconcile::TerminalReceipt,actual:i32,fills:&[demo_reconcile::FillReceipt],protected:bool)->R<()>{
+        // Test-only helper exercises both transitions atomically.
+        let mut n=self.clone();let now=n.pending.as_ref().ok_or("missing intent")?.started_ns;
+        n.confirm(e,actual,fills.is_empty(),protected.then_some(999),now)?;
+        if e.order.filled>0{n.account_front(fills)?;}
+        *self=n;Ok(())
     }
     fn flat_cashflow(&mut self,wallet:i128,posted:i128,now:u64)->R<()>{
-        if self.pending.is_some()||self.owned!=0||wallet<0||wallet-self.initial_wallet_e8!=posted{return Err("wallet cashflow mismatch".into())}
+        if self.pending.is_some()||self.owned!=0||!self.deferred.is_empty()||wallet<0||wallet-self.initial_wallet_e8!=posted{return Err("wallet cashflow mismatch".into())}
         let previous_flat=self.posted_net_e8.is_some()&&wallet==self.flat_wallet_e8;
         self.flat_wallet_e8=wallet;self.posted_net_e8=Some(posted);
         // Carry a previous day's open position loss into the current day
@@ -154,22 +180,30 @@ async fn actual(r:&Reader,p:Product)->R<i32>{
     let a=demo_reconcile::position(&r.get("/v2/positions",&format!("?product_id={}",p.id),false).await?)?;
     if a.unsigned_abs()>1{return Err("position exceeds one lot".into())}Ok(a)
 }
-async fn protection(r:&Reader,p:Product,account:u64,a:i32)->R<bool>{
+async fn protection(r:&Reader,p:Product,account:u64,a:i32)->R<Option<u64>>{
     let (pos,orders)=tokio::try_join!(r.get("/v2/positions/margined","",false),r.get("/v2/orders","?state=open,pending&page_size=100",false))?;
-    demo_reconcile::protection(&pos,&orders,p,account,a)
+    let verified=demo_reconcile::protection(&pos,&orders,p,account,a)?;
+    if verified{Ok(Some(u(&orders["result"][0]["id"]).filter(|x|*x>0).ok_or("missing stop identity")?))}else{Ok(None)}
+}
+async fn receipt_fills(r:&Reader,p:Product,i:&Intent,e:&demo_reconcile::TerminalReceipt,start_ns:u64)->R<Vec<demo_reconcile::FillReceipt>>{
+    let end=journal::utc_ns()?/1000;let start=start_ns/1000;
+    let q=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",p.id,start.saturating_sub(1_000_000),end);
+    let rows=r.all("/v2/fills",&q).await?;
+    demo_reconcile::fills(&rows,i,&e.order,e.exchange_order_id,Asset::Btc)
 }
 async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
     let receipt=demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?;
-    let end=journal::utc_ns()?/1000;
-    let start=pend.started_ns/1000;
-    let q=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",p.id,start.saturating_sub(1_000_000),end);
-    let rows=r.all("/v2/fills",&q).await?;
-    let fills=demo_reconcile::fills(&rows,&pend.intent,&receipt.order,receipt.exchange_order_id,Asset::Btc)?;
     let a=actual(r,p).await?;
-    let protected=if a==0{protection(r,p,s.account,a).await?}else{protection(r,p,s.account,a).await.unwrap_or(false)};
-    let mut next=s.clone();next.resolve(&receipt,a,&fills,protected)?;store.commit(&mut next)?;*s=next;Ok(())
+    let stop=if a==0{protection(r,p,s.account,a).await?}else{protection(r,p,s.account,a).await.unwrap_or(None)};
+    let zero=if receipt.order.filled==0{receipt_fills(r,p,&pend.intent,&receipt,pend.started_ns).await?.is_empty()}else{false};
+    let mut next=s.clone();next.confirm(&receipt,a,zero,stop,journal::utc_ns()?)?;store.commit(&mut next)?;*s=next;Ok(())
+}
+async fn deferred_accounting(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
+    let d=s.deferred.first().cloned().ok_or("no deferred receipt")?;
+    let fills=receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;
+    let mut next=s.clone();next.account_front(&fills)?;store.commit(&mut next)?;*s=next;Ok(())
 }
 async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
     let w=r.get("/v2/wallet/balances","",false).await?;
@@ -187,7 +221,7 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "capital_micro":live_btc::CAPITAL_MICRO,"lots":1,"leverage":10,"account_preflight_verified":true,"available_micro":available,
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.posted_net_e8.is_some()&&day(now)==s.day)),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
-       "owned_lots":s.owned,"pending":s.pending.is_some(),"stop_verified":s.stop_verified,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
+       "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
 pub async fn run(root:&Path)->R<()>{
     // Unit ships with NO. This code path requires explicit live feature and
@@ -210,6 +244,7 @@ pub async fn run(root:&Path)->R<()>{
     let mut last_status=Instant::now()-Duration::from_secs(60);
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     let mut startup_verified=false;
+    let mut last_accounting=Instant::now()-Duration::from_secs(60);
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
@@ -250,7 +285,7 @@ pub async fn run(root:&Path)->R<()>{
                     let a=actual(&reader,p).await?;
                     if a!=s.owned{return Err::<Option<i64>,Box<dyn std::error::Error>>("unmatched live position; manual receipt recovery required".into())}
                     let protected=protection(&reader,p,account,a).await?;
-                    if a!=0&&!protected{
+                    if a!=0&&protected.is_none(){
                         let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit(&mut next)?;s=next;
                         return Err("live stop unverified".into())
                     }
@@ -278,6 +313,14 @@ pub async fn run(root:&Path)->R<()>{
                     available=None;startup_verified=false;refreshed=Instant::now()-Duration::from_secs(60);
                 }
             }
+        }
+        // Prioritize order/position decisions; bounded receipt work cannot
+        // keep the lane hostage to missing accounting history.
+        if s.pending.is_none()&&!s.deferred.is_empty()&&last_accounting.elapsed()>=Duration::from_secs(2){
+            last_accounting=Instant::now();
+            // An open position gets a short deadline; missing fees are not
+            // an execution gate. Flat state can wait for complete accounting.
+            let _=tokio::time::timeout(Duration::from_millis(if s.owned==0{1000}else{150}),deferred_accounting(&reader,p,&mut s,&store)).await;
         }
         if last_status.elapsed()>=Duration::from_secs(1){
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
