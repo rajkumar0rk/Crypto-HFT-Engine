@@ -11,18 +11,18 @@ const HEARTBEAT_NS:u64=500_000_000;
 pub enum Payload{Production([Option<Signal>;2]),Demo([Option<DemoQuote>;2])}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 struct Packet{sent_ns:u64,payload:Payload}
-pub struct Publisher{socket:UnixDatagram,target:PathBuf,last_ns:u64,last_rules:[Option<Rules>;2],last_demo:[bool;2]}
+pub struct Publisher{socket:UnixDatagram,target:PathBuf,live_target:PathBuf,last_ns:u64,last_rules:[Option<Rules>;2],last_demo:[bool;2]}
 impl Publisher{
     pub fn new(data:&Path)->io::Result<Self>{
         let socket=UnixDatagram::unbound()?;socket.set_nonblocking(true)?;
-        Ok(Self{socket,target:data.join("signal-ipc.sock"),last_ns:0,last_rules:[None;2],last_demo:[false;2]})
+        Ok(Self{socket,target:data.join("signal-ipc.sock"),live_target:data.join("live-btc-ipc.sock"),last_ns:0,last_rules:[None;2],last_demo:[false;2]})
     }
     fn publish(&mut self,payload:Payload,now:u64,changed:bool){
         if !changed&&now.saturating_sub(self.last_ns)<REFRESH_NS{return}
         self.last_ns=now;
         let Ok(sent_ns)=crate::journal::utc_ns()else{return};
         if let Ok(v)=serde_json::to_vec(&Packet{sent_ns,payload}){
-            if v.len()<=MAX_PACKET{let _=self.socket.send_to(&v,&self.target);}
+            if v.len()<=MAX_PACKET{let _=self.socket.send_to(&v,&self.target);if let Payload::Production(s)=payload{let btc=Payload::Production([s[0],None]);if let Ok(packet)=serde_json::to_vec(&Packet{sent_ns,payload:btc}){if packet.len()<=MAX_PACKET{let _=self.socket.send_to(&packet,&self.live_target);}}}}
         }
     }
     pub fn production(&mut self,p:[Option<Signal>;2],now:u64){
@@ -63,12 +63,14 @@ impl Latest{
 }
 pub struct Receiver{_lock:File,path:PathBuf,task:tokio::task::JoinHandle<()>,pub latest:tokio::sync::watch::Receiver<Latest>}
 impl Receiver{
-    pub fn bind(data:&Path)->io::Result<Self>{
+    pub fn bind(data:&Path)->io::Result<Self>{Self::bind_named(data,"signal-ipc")}
+    pub fn bind_live_btc(data:&Path)->io::Result<Self>{Self::bind_named(data,"live-btc-ipc")}
+    fn bind_named(data:&Path,name:&str)->io::Result<Self>{
         let md=fs::symlink_metadata(data)?;
         if !md.is_dir()||md.permissions().mode()&0o077!=0{return Err(io::Error::other("IPC directory must be private"))}
-        let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(data.join("signal-ipc.lock"))?;
+        let lock=OpenOptions::new().read(true).write(true).create(true).truncate(false).open(data.join(format!("{name}.lock")))?;
         fs2::FileExt::try_lock_exclusive(&lock)?;
-        let path=data.join("signal-ipc.sock");
+        let path=data.join(format!("{name}.sock"));
         match fs::symlink_metadata(&path){
             Ok(m) if m.file_type().is_socket()=>fs::remove_file(&path)?,
             Ok(_)=>return Err(io::Error::other("unexpected IPC path")),
@@ -94,6 +96,24 @@ impl Receiver{
 impl Drop for Receiver{fn drop(&mut self){self.task.abort();let _=fs::remove_file(&self.path);}}
 #[cfg(test)]mod tests{
     use super::*;
+    #[tokio::test]async fn live_and_demo_receive_same_btc_signal_on_separate_sockets(){
+        let d=std::env::temp_dir().join(format!("hft-live-ipc-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        fs::create_dir(&d).unwrap();fs::set_permissions(&d,fs::Permissions::from_mode(0o700)).unwrap();
+        let mut demo=Receiver::bind(&d).unwrap();let mut live=Receiver::bind_live_btc(&d).unwrap();
+        assert!(Receiver::bind_live_btc(&d).is_err());
+        let mut tx=Publisher::new(&d).unwrap();let t=crate::journal::utc_ns().unwrap();
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:1,ask_size:1,exchange_ns:t,received_ns:t,sequence:1};
+        let b=crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q};
+        let btc=Signal::new(Asset::Btc,b,q,t).unwrap();let eth=Signal::new(Asset::Eth,b,q,t).unwrap();
+        tx.production([Some(btc),Some(eth)],t);
+        for rx in [&mut demo,&mut live]{tokio::time::timeout(std::time::Duration::from_secs(1),rx.latest.changed()).await.unwrap().unwrap();}
+        assert_eq!(demo.latest.borrow().signals(crate::journal::utc_ns().unwrap()),[Some(btc),Some(eth)]);
+        assert_eq!(live.latest.borrow().signals(crate::journal::utc_ns().unwrap()),[Some(btc),None]);
+        tx.production([None;2],crate::journal::utc_ns().unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(1),live.latest.changed()).await.unwrap().unwrap();
+        assert_eq!(live.latest.borrow().signals(crate::journal::utc_ns().unwrap()),[None;2]);
+        drop(live);drop(demo);fs::remove_dir_all(d).unwrap();
+    }
     #[tokio::test]async fn socket_delivers_signal_and_gap_without_disk_snapshot(){
         let d=std::env::temp_dir().join(format!("hft-ipc-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
         fs::create_dir(&d).unwrap();fs::set_permissions(&d,fs::Permissions::from_mode(0o700)).unwrap();

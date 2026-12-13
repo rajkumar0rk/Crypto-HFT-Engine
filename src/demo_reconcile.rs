@@ -58,7 +58,7 @@ fn order(v:&Value,i:&Intent,account:u64,asset:Asset)->R<(OrderEvidence,u64)>{
     if e.id!=i.id||e.product_id!=i.product_id||e.side!=i.side||e.size!=i.size||e.reduce_only!=i.reduce_only{return Err("order identity mismatch".into())}
     Ok((e,o.get("id").and_then(u).filter(|v|*v>0).ok_or("missing exchange order id")?))
 }
-fn fills(rows:&[Value],i:&Intent,e:&OrderEvidence,oid:u64,asset:Asset)->R<Vec<FillReceipt>>{
+pub(crate) fn fills(rows:&[Value],i:&Intent,e:&OrderEvidence,oid:u64,asset:Asset)->R<Vec<FillReceipt>>{
     let mut ids=HashSet::new();let mut sum=0i32;let mut out=Vec::new();
     for f in rows{
         let order_id=f.get("order_id").and_then(u).ok_or("missing fill order identity")?;
