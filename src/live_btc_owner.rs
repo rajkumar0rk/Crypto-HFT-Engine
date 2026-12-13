@@ -14,7 +14,7 @@ fn signed(v:&Value)->Option<i128>{
 }
 fn u(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
 fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
-    if v["success"]!=true{return Err("wallet response unverified".into())}
+    if v["success"]!=true||v.get("meta").and_then(|m|m.get("after")).is_some_and(|a|!a.is_null()&&a.as_str()!=Some("")){return Err("wallet response unverified".into())}
     let rows=v["result"].as_array().ok_or("wallet rows missing")?;
     let mut usd=rows.iter().filter(|r|r["asset_symbol"]=="USD");
     let r=usd.next().ok_or("missing USD wallet")?;
@@ -24,9 +24,9 @@ fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
     // Available margin may have >8 decimals. Round down, never up.
     let raw=r["available_balance"].as_str().ok_or("missing available margin")?;
     let (whole,frac)=raw.split_once('.').unwrap_or((raw,""));
-    if !frac.bytes().all(|x|x.is_ascii_digit()){return Err("invalid available margin".into())}
+    if whole.is_empty()||!whole.bytes().all(|x|x.is_ascii_digit())||!frac.bytes().all(|x|x.is_ascii_digit()){return Err("invalid available margin".into())}
     let avail=crate::fixed(&format!("{whole}.{}",&frac[..frac.len().min(6)]),6).ok_or("invalid available margin")?;
-    if avail as i128*100>b{return Err("available exceeds total".into())}
+    if avail<0||avail as i128*100>b{return Err("available exceeds total or negative".into())}
     Ok((b,avail.min(live_btc::CAPITAL_MICRO)))
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -478,6 +478,15 @@ pub async fn run(root:&Path)->R<()>{
         s.account_front(&[fill("stop",4_990_000_000_000)]).unwrap();
         assert!(s.deferred.is_empty());assert_eq!(s.gross_e8,-10_000_000);assert!(s.posted_net_e8.is_none());
     }
+    #[test]fn wallet_snapshot_rejects_partial_negative_and_foreign_evidence(){
+        let row=|a:&str|json!({"success":true,"result":[{"user_id":42,"asset_symbol":"USD","balance":"11.76","available_balance":a}]});
+        assert_eq!(wallet_balance(&row("11.76"),42).unwrap(),(1_176_000_000,10_000_000));
+        assert_eq!(wallet_balance(&row("9.123456789"),42).unwrap().1,9_123_456);
+        assert!(wallet_balance(&row("-0.00000001"),42).is_err());
+        assert!(wallet_balance(&row("12"),42).is_err());
+        assert!(wallet_balance(&row("11"),43).is_err());
+        let mut bad=row("11");bad["meta"]=json!({"after":"next"});assert!(wallet_balance(&bad,42).is_err());
+    }
     #[test]fn wallet_surplus_never_increases_strategy_allocation(){
         let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_176_000_000,t).unwrap();
         assert_eq!(s.entry_budget(11_760_000),Some(10_000_000));
@@ -499,9 +508,14 @@ pub async fn run(root:&Path)->R<()>{
         let t=1_775_000_000_000_000_000u64;
         let d=std::env::temp_dir().join(format!("live-temp-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
         let store=Store::open(&d).unwrap();let mut s=State::new(42,27,1_176_000_000,t).unwrap();store.commit(&mut s).unwrap();
-        fs::write(d.join("00000000000000000002.tmp"),b"partial").unwrap();drop(store);
-        let store=Store::open(&d).unwrap();let mut s=store.load().unwrap().unwrap();assert_eq!(s.seq,1);
-        assert!(!d.join("00000000000000000002.tmp").exists());store.commit(&mut s).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let pending=s.admit(sig,t,p,10_000_000).unwrap();s.begin(&pending,sig,t).unwrap();store.commit(&mut s).unwrap();
+        fs::write(d.join("00000000000000000003.tmp"),b"partial").unwrap();drop(store);
+        let store=Store::open(&d).unwrap();let mut s=store.load().unwrap().unwrap();assert_eq!(s.seq,2);
+        assert_eq!(s.pending.as_ref().unwrap().intent,pending.intent);assert!(s.admit(sig,t,p,10_000_000).is_none());
+        assert!(!d.join("00000000000000000003.tmp").exists());store.commit(&mut s).unwrap();
         drop(store);fs::remove_dir_all(d).unwrap();
     }
     #[test]fn posted_cashflow_and_daily_loss_are_fail_closed(){
