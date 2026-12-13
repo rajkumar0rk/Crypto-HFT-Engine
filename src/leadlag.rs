@@ -164,17 +164,27 @@ pub(crate) fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue
 }
 #[derive(Default)]pub struct Observer{
     engine:Shared,updates:[u64;2],valid_pairs:[u64;2],last:[Option<Signal>;2],
-    hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,
+    hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,variant_2222:Option<crate::leadlag_native_paper::Shadow>,
 }
 impl Observer{
-    pub fn open_paper(dir:&std::path::Path)->std::io::Result<Self>{let mut s=Self::default();s.shadow=crate::leadlag_native_paper::Shadow::open(dir)?;Ok(s)}
-    pub fn refresh_paper_activation(&mut self){self.shadow.refresh_activation();}
-    pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);}
+    pub fn open_paper(dir:&std::path::Path)->std::io::Result<Self>{
+        let mut s=Self::default();s.shadow=crate::leadlag_native_paper::Shadow::open(dir)?;
+        let variant=dir.with_file_name("native-paper-2222");
+        if variant.join("active").is_file(){
+            match crate::leadlag_native_paper::Shadow::open_2222(&variant){
+                Ok(v)=>s.variant_2222=Some(v),
+                Err(e)=>eprintln!("isolated 2222 research journal unavailable: {e}")
+            }
+        }
+        Ok(s)
+    }
+    pub fn refresh_paper_activation(&mut self){self.shadow.refresh_activation();if let Some(v)=&mut self.variant_2222{v.refresh_activation();}}
+    pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);if let Some(p)=&mut self.variant_2222{p.load_terms(v,now);}}
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
         let venue=if source==0{Venue::Delta}else{Venue::Binance};
         if bytes.is_empty(){
-            self.shadow.observe(source,received,bytes,now);
+            self.shadow.observe(source,received,bytes,now);if let Some(p)=&mut self.variant_2222{p.observe(source,received,bytes,now);}
             for asset in [Asset::Btc,Asset::Eth]{
                 self.engine.update(asset,venue,None,now,None,None);
             }
@@ -182,7 +192,7 @@ impl Observer{
         }
         // Avoid JSON decoding depth and trade frames a second time.
         let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
-        if !bytes.windows(marker.len()).any(|w|w==marker){if source==0{self.shadow.observe(source,received,bytes,now);}return}
+        if !bytes.windows(marker.len()).any(|w|w==marker){if source==0{self.shadow.observe(source,received,bytes,now);if let Some(p)=&mut self.variant_2222{p.observe(source,received,bytes,now);}}return}
         let begin=Instant::now();
         if let Some((asset,v,q))=decode_l1(source,bytes,received){
             let i=if asset==Asset::Btc{0}else{1};
@@ -190,8 +200,8 @@ impl Observer{
             let d=self.engine.update(asset,v,Some(q),now,None,None);
             self.last[i]=d.map(|d|d.signal);
             self.valid_pairs[i]+=u64::from(d.is_some());
-            self.shadow.on_quote(asset,v,q,now);
-        }else{self.shadow.observe(source,received,b"",now);for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}self.last=[None;2];}
+            self.shadow.on_quote(asset,v,q,now);if let Some(p)=&mut self.variant_2222{p.on_quote(asset,v,q,now);}
+        }else{self.shadow.observe(source,received,b"",now);if let Some(p)=&mut self.variant_2222{p.observe(source,received,b"",now);}for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}self.last=[None;2];}
         self.hist.add(begin.elapsed().as_nanos().min(u64::MAX as u128)as u64);
     }
     pub fn live_signals(&self,now:u64)->[Option<Signal>;2]{
@@ -208,7 +218,7 @@ impl Observer{
         }).collect::<Vec<_>>();
         serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":self.shadow.authoritative(),
             "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
-            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now)})
+            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now),"paper_2222":self.variant_2222.as_ref().map(|v|{let mut r=v.report(now);if let Some(rows)=r["assets"].as_array_mut(){for a in rows{if let Some(o)=a.as_object_mut(){o.remove("native_history");}}}r})})
     }
 }
 #[cfg(test)]mod observer_tests{
