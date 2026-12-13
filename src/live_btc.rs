@@ -7,6 +7,8 @@ type R<T>=Result<T,Box<dyn std::error::Error>>;
 pub const BASE:&str="https://api.india.delta.exchange";
 pub const CAPITAL_MICRO:i64=10_000_000;
 pub const LOTS:i32=1;
+// Shared receipt and risk validators currently support at most five lots.
+pub const MAX_LIVE_LOTS:i32=crate::leadlag_execution::LOTS;
 pub const LEVERAGE:u32=10;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
@@ -21,7 +23,7 @@ impl Default for LiveConfig {
 impl LiveConfig {
     pub fn valid(self)->bool{
         (1_000_000..=1_000_000_000).contains(&self.capital_micro)&&
-        (1..=10).contains(&self.leverage)&&self.lots==1&&
+        (1..=10).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
         (1_000_000..=10_000_000_000).contains(&self.entry_gap_micro)&&
         self.exit_gap_micro>=0&&self.exit_gap_micro<self.entry_gap_micro&&
         self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
@@ -51,7 +53,7 @@ impl LiveConfig {
         let en=self.entry_gap_micro as i128;let ex=self.exit_gap_micro as i128;
         match owned{
             0 if l>=en=>Action::OpenLong,0 if sh<=-en=>Action::OpenShort,
-            1 if sh<=ex=>Action::CloseLong,-1 if l>=-ex=>Action::CloseShort,
+            n if n>0&&sh<=ex=>Action::CloseLong,n if n<0&&l>=-ex=>Action::CloseShort,
             _=>Action::Hold,
         }
     }
@@ -198,15 +200,15 @@ fn submission_shape(p:&Prepared,now:u64)->bool{submission_shape_config(p,now,Liv
 #[cfg(feature="live-orders")]
 fn submission_shape_config(p:&Prepared,now:u64,c:LiveConfig)->bool{
     let i=&p.intent;let buy=i.side==Direction::Buy;
-    if i.product_id==0||i.size!=1||p.body["size"]!=1||p.body["product_id"]!=i.product_id||
+    if i.product_id==0||i.size<=0||i.size>c.lots||p.body["size"]!=i.size||p.body["product_id"]!=i.product_id||
         p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["time_in_force"]!="ioc"||
         p.body["order_type"]!="limit_order"||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
         positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro)||now>=p.valid_until_ns{return false}
     if i.reduce_only{
-        i.before==if buy{-1}else{1}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
+        i.before==if buy{-i.size}else{i.size}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
-        i.before==0&&p.reserve_micro>0&&p.reserve_micro<=c.capital_micro&&
+        i.before==0&&i.size==c.lots&&p.reserve_micro>0&&p.reserve_micro<=c.capital_micro&&
         p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
         positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
     }
@@ -215,23 +217,23 @@ fn submission_shape_config(p:&Prepared,now:u64,c:LiveConfig)->bool{
 // Reuse the exact original signal thresholds and Demo bounded IOC builder.
 pub fn plan(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str)->Option<Prepared>{plan_config(p,s,now,available,owned,pending,id,LiveConfig::default())}
 pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str,c:LiveConfig)->Option<Prepared>{
-    if pending||owned.unsigned_abs()>1||s.asset!=Asset::Btc||p.asset!=Asset::Btc{return None}
+    if pending||owned.unsigned_abs()>c.lots as u32||s.asset!=Asset::Btc||p.asset!=Asset::Btc{return None}
     let (direction,reduce_only)=match c.action(s,owned){
         Action::OpenLong=>(Direction::Buy,false),Action::OpenShort=>(Direction::Sell,false),
         Action::CloseLong=>(Direction::Sell,true),Action::CloseShort=>(Direction::Buy,true),Action::Hold=>return None
     };
-    let intent=Intent{id:id.to_owned(),product_id:p.id,side:direction,size:c.lots,reduce_only,before:owned};
-    let mut prepared=p.prepare_live_btc_config(&intent,s,now,available.min(c.capital_micro),c.capital_micro,c.leverage)?;
+    let intent=Intent{id:id.to_owned(),product_id:p.id,side:direction,size:if reduce_only{owned.abs()}else{c.lots},reduce_only,before:owned};
+    let mut prepared=p.prepare_live_btc_config(&intent,s,now,available.min(c.capital_micro),c.capital_micro,c.leverage,c.lots)?;
     if !reduce_only{
         // Keep the proposed $1 planned risk budget independent of the 10x
         // liquidation buffer. This is an estimate, never a guaranteed stop fill.
         let tick=p.tick_micro as i128;
         let limit=prepared.limit_micro as i128;
         let fee_ppm=(p.fee_gst_ppm as i128*2).max(2000);
-        let notional=(limit+999)/1000;
+        let notional=(limit.max(s.delta.ask as i128)*intent.size as i128+999)/1000;
         let fee=(notional*fee_ppm+999999)/1000000;
         let reserve_for_slippage=100_000i128;
-        let distance=(1_000_000i128-fee-reserve_for_slippage).checked_mul(1000)?;
+        let distance=(1_000_000i128-fee-reserve_for_slippage).checked_mul(1000)?/intent.size as i128;
         if distance<=0{return None}
         let old=prepared.stop_micro? as i128;
         let stop=if direction==Direction::Buy{old.max((limit-distance+tick-1)/tick*tick)}
@@ -255,7 +257,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(read(&[]).unwrap(),LiveConfig::default());
         let c=read(&[("HFT_LIVE_CAPITAL_USD","20.50"),("HFT_LIVE_LEVERAGE","5"),("HFT_LIVE_ENTRY_GAP","150"),("HFT_LIVE_EXIT_GAP","30"),("HFT_LIVE_DAILY_LOSS_USD","2")]).unwrap();
         assert_eq!((c.capital_micro,c.leverage,c.entry_gap_micro,c.exit_gap_micro,c.daily_loss_micro),(20_500_000,5,150_000_000,30_000_000,2_000_000));
-        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","2"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_EXIT_GAP","100"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
+        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_EXIT_GAP","100"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
     }
     #[test]fn configured_action_preserves_default_boundaries(){
         let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
