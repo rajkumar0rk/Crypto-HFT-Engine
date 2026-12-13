@@ -103,10 +103,7 @@ impl Reader{
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
-        if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES")||p.intent.size!=1||p.body["size"]!=1||
-            p.body["product_id"]!=p.intent.product_id||p.body["time_in_force"]!="ioc"||p.body["order_type"]!="limit_order"||
-            p.body["reduce_only"]!=p.intent.reduce_only||p.body["client_order_id"]!=p.intent.id||
-            crate::journal::utc_ns()?>=p.valid_until_ns{return Err("live submission gate closed".into())}
+        if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES")||!submission_shape(p,crate::journal::utc_ns()?){return Err("live submission gate closed".into())}
         let body=p.body.to_string();let path="/v2/orders";
         let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
         let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
@@ -123,7 +120,7 @@ impl Reader{
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn all(&self,path:&str,query:&str)->R<Vec<Value>>{
-        if !matches!(path,"/v2/fills"|"/v2/wallet/transactions"){return Err("unapproved live pagination route".into())}
+        if !matches!(path,"/v2/fills"|"/v2/wallet/transactions"|"/v2/orders/history"){return Err("unapproved live pagination route".into())}
         let mut out=Vec::new();let mut q=query.to_owned();let mut seen=std::collections::HashSet::new();
         for _ in 0..16{
             let v=self.get(path,&q,false).await?;
@@ -134,6 +131,24 @@ impl Reader{
             let mut url=reqwest::Url::parse(&format!("https://invalid.example/{query}"))?;
             url.query_pairs_mut().append_pair("after",c);q=format!("?{}",url.query().ok_or("missing query")?);
         }Err("incomplete live evidence".into())
+    }
+}
+// Last pure guard immediately before signing. Reject mismatches instead of
+// silently repairing an immutable intent or allowing an unbounded market order.
+#[cfg(feature="live-orders")]
+fn submission_shape(p:&Prepared,now:u64)->bool{
+    let i=&p.intent;let buy=i.side==Direction::Buy;
+    if i.product_id==0||i.size!=1||p.body["size"]!=1||p.body["product_id"]!=i.product_id||
+        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["time_in_force"]!="ioc"||
+        p.body["order_type"]!="limit_order"||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
+        positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro)||now>=p.valid_until_ns{return false}
+    if i.reduce_only{
+        i.before==if buy{-1}else{1}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
+            p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
+    }else{
+        i.before==0&&p.reserve_micro>0&&p.reserve_micro<=CAPITAL_MICRO&&
+        p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
+        positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
     }
 }
 // This is a pure, locally verified intent. It cannot submit a real order.
@@ -200,6 +215,13 @@ pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option
         let s=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let a=plan(p,s,t,CAPITAL_MICRO,0,false,"live-test").unwrap();
         assert_eq!(a.body["size"],1);assert_eq!(a.body["reduce_only"],false);
+        #[cfg(feature="live-orders")]{
+            assert!(submission_shape(&a,t));
+            for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("market_order")),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
+                let mut bad=a.clone();bad.body[key]=value;assert!(!submission_shape(&bad,t),"{key}");
+            }
+            assert!(!submission_shape(&a,a.valid_until_ns));
+        }
         assert!(a.limit_micro-a.stop_micro.unwrap()<=1_000_000_000);
         assert!(plan(p,s,t,CAPITAL_MICRO,0,true,"live-test").is_none());
         assert!(plan(p,s,t,1,0,false,"live-test").is_none());

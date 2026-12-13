@@ -14,7 +14,7 @@ fn signed(v:&Value)->Option<i128>{
 }
 fn u(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
 fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
-    if v["success"]!=true{return Err("wallet response unverified".into())}
+    if v["success"]!=true||v.get("meta").and_then(|m|m.get("after")).is_some_and(|a|!a.is_null()&&a.as_str()!=Some("")){return Err("wallet response unverified".into())}
     let rows=v["result"].as_array().ok_or("wallet rows missing")?;
     let mut usd=rows.iter().filter(|r|r["asset_symbol"]=="USD");
     let r=usd.next().ok_or("missing USD wallet")?;
@@ -24,9 +24,9 @@ fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
     // Available margin may have >8 decimals. Round down, never up.
     let raw=r["available_balance"].as_str().ok_or("missing available margin")?;
     let (whole,frac)=raw.split_once('.').unwrap_or((raw,""));
-    if !frac.bytes().all(|x|x.is_ascii_digit()){return Err("invalid available margin".into())}
+    if whole.is_empty()||!whole.bytes().all(|x|x.is_ascii_digit())||!frac.bytes().all(|x|x.is_ascii_digit()){return Err("invalid available margin".into())}
     let avail=crate::fixed(&format!("{whole}.{}",&frac[..frac.len().min(6)]),6).ok_or("invalid available margin")?;
-    if avail as i128*100>b{return Err("available exceeds total".into())}
+    if avail<0||avail as i128*100>b{return Err("available exceeds total or negative".into())}
     Ok((b,avail.min(live_btc::CAPITAL_MICRO)))
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -42,6 +42,8 @@ struct State{
     posted_net_e8:Option<i128>,last_trade:Option<Value>,last_terminal:Option<Value>,
     stop_verified:bool,last_signal_ns:u64,
     #[serde(default)] stop_id:Option<u64>,
+    #[serde(default)] expected_stop_micro:Option<i64>,
+    #[serde(default)] entry_exchange_id:Option<u64>,
     #[serde(default)] entry_started_ns:Option<u64>,
     #[serde(default)] deferred:Vec<Deferred>,
 }
@@ -50,7 +52,7 @@ impl State{
         if account==0||pid==0||wallet<1_000_000_000{return Err("initial wallet below $10".into())}
         Ok(Self{seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,stop_id:None,entry_started_ns:None,deferred:vec![]})
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![]})
     }
     fn valid(&self)->bool{
         self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=1&&self.closed<=self.entries&&
@@ -59,13 +61,18 @@ impl State{
         (self.deferred.is_empty().then_some(self.entry.is_some()==(self.owned!=0)).unwrap_or(true))&&
         self.pending.as_ref().is_none_or(|p|p.intent.product_id==self.pid&&p.intent.size==1&&p.intent.before==self.owned&&p.started_ns>0)
     }
+    fn entry_budget(&self,available:i64)->Option<i64>{
+        let net=self.posted_net_e8?;
+        let remaining=(live_btc::CAPITAL_MICRO as i128*100).checked_add(net)?/100;
+        Some(available.min(remaining.clamp(0,live_btc::CAPITAL_MICRO as i128) as i64))
+    }
     fn admit(&self,s:Signal,now:u64,p:Product,available:i64)->Option<Prepared>{
         if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns||
             (self.owned==0&&(self.day_halted||!self.deferred.is_empty()||self.posted_net_e8.is_none()||day(now)!=self.day)){return None}
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         // Profits do not increase the allocation; realized losses reduce it.
         // Excess account collateral is not an additional strategy budget.
-        let budget=if self.owned==0{((live_btc::CAPITAL_MICRO as i128*100+self.posted_net_e8?)/100).clamp(0,live_btc::CAPITAL_MICRO as i128) as i64}else{available};
+        let budget=if self.owned==0{self.entry_budget(available)?}else{available};
         live_btc::plan(p,s,now,available.min(budget),self.owned,false,&id)
     }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
@@ -93,12 +100,12 @@ impl State{
         }else{
             if self.deferred.len()>=2{return Err("deferred accounting queue full".into())}
             self.deferred.push(Deferred{intent:p.intent.clone(),receipt:e.clone(),started_ns:p.started_ns,confirmed_ns:now});
-            if p.intent.reduce_only{self.closed+=1;}else{self.entries+=1;self.entry_started_ns=Some(p.started_ns);}
+            if p.intent.reduce_only{self.closed+=1;}else{self.entries+=1;self.entry_started_ns=Some(p.started_ns);self.entry_exchange_id=Some(e.exchange_order_id);self.expected_stop_micro=stop_price_micro(&p.body["bracket_stop_loss_price"]);}
             self.posted_net_e8=None;
         }
         self.owned=actual;self.pending=None;self.stop_verified=actual!=0&&stop.is_some();
         self.stop_id=if actual!=0{stop.or(self.stop_id)}else{None};
-        if actual==0{self.entry_started_ns=None;}
+        if actual==0{self.entry_started_ns=None;self.expected_stop_micro=None;self.entry_exchange_id=None;}
         if actual!=0&&!self.stop_verified{self.integrity_halted=true;}
         self.last_terminal=Some(json!({"order":e,"position_lots":actual,"stop_verified":self.stop_verified,"accounting_pending":filled>0}));
         if !self.valid(){return Err("invalid confirmed live state".into())}Ok(())
@@ -126,6 +133,15 @@ impl State{
         if receipt.order.filled!=1{return Err("stop fill not terminal".into())}
         self.pending=Some(Pending{intent,started_ns:start,body:json!({"source":"verified_exchange_stop","exchange_order_id":id})});
         self.confirm(&receipt,0,false,None,now)
+    }
+    // Discovery is accepted only on a dedicated account with a complete
+    // entry/stop history and independently verified fills and flat state.
+    fn recover_discovered_stop(&mut self,evidence:&Value,now:u64)->R<()>{
+        if self.stop_id.is_some(){return Err("stop already identified".into())}
+        let id=u(&evidence["result"]["id"]).filter(|id|*id>0).ok_or("missing discovered stop id")?;
+        let mut n=self.clone();n.stop_id=Some(id);n.recover_stop(evidence,now)?;
+        // Discovery is deliberately a manual-review halt after accounting.
+        n.integrity_halted=true;*self=n;Ok(())
     }
     fn recover_stop_race(&mut self,exit:&demo_reconcile::TerminalReceipt,stop:&Value,now:u64)->R<()>{
         let p=self.pending.as_ref().ok_or("no pending exit")?;
@@ -188,7 +204,14 @@ impl Store{
             if !s.valid()||s.seq!=i as u64+1||path.file_name().and_then(|n|n.to_str())!=Some(format!("{:020}.state.json",s.seq).as_str())||
                prior.as_ref().is_some_and(|p|p.account!=s.account||p.pid!=s.pid||p.epoch_ns!=s.epoch_ns||p.entries>s.entries||p.closed>s.closed){return Err("live journal integrity failure".into())}
             prior=Some(s);
-        }Ok(prior)
+        }
+        // A leftover next-sequence temp file was never renamed into authority.
+        // POST is only allowed after commit returns. Remove it under the owner
+        // lock, preserving every durable intent and never retrying a POST.
+        let next=prior.as_ref().map_or(1,|s|s.seq.saturating_add(1));
+        let temp=self.dir.join(format!("{next:020}.tmp"));
+        if temp.exists(){if !fs::symlink_metadata(&temp)?.file_type().is_file(){return Err("invalid journal temp".into())}fs::remove_file(temp)?;File::open(&self.dir)?.sync_all()?;}
+        Ok(prior)
     }
     fn commit(&self,s:&mut State)->R<()>{
         if !s.valid(){return Err("invalid journal state".into())}
@@ -216,10 +239,22 @@ async fn actual(r:&Reader,p:Product)->R<i32>{
     let a=demo_reconcile::position(&r.get("/v2/positions",&format!("?product_id={}",p.id),false).await?)?;
     if a.unsigned_abs()>1{return Err("position exceeds one lot".into())}Ok(a)
 }
-async fn protection(r:&Reader,p:Product,account:u64,a:i32)->R<Option<u64>>{
+fn stop_price_micro(v:&Value)->Option<i64>{
+    let raw=v.as_str()?;let (whole,frac)=raw.split_once('.').unwrap_or((raw,""));
+    if whole.is_empty()||!whole.bytes().all(|x|x.is_ascii_digit())||!frac.bytes().all(|x|x.is_ascii_digit())||frac.as_bytes().get(6..).is_some_and(|s|s.iter().any(|b|*b!=b'0')){return None}
+    crate::fixed(&format!("{whole}.{}",&frac[..frac.len().min(6)]),6).filter(|p|*p>0)
+}
+fn stop_at_least_as_protective(o:&Value,owned:i32,expected:Option<i64>)->bool{
+    match (stop_price_micro(&o["stop_price"]),expected){
+        (Some(actual),Some(wanted)) if owned>0=>actual>=wanted,
+        (Some(actual),Some(wanted)) if owned<0=>actual<=wanted,
+        _=>false
+    }
+}
+async fn protection(r:&Reader,p:Product,account:u64,a:i32,expected:Option<i64>)->R<Option<u64>>{
     let (pos,orders)=tokio::try_join!(r.get("/v2/positions/margined","",false),r.get("/v2/orders","?state=open,pending&page_size=100",false))?;
     let verified=demo_reconcile::protection(&pos,&orders,p,account,a)?;
-    if verified{Ok(Some(u(&orders["result"][0]["id"]).filter(|x|*x>0).ok_or("missing stop identity")?))}else{Ok(None)}
+    if verified&&stop_at_least_as_protective(&orders["result"][0],a,expected){Ok(Some(u(&orders["result"][0]["id"]).filter(|x|*x>0).ok_or("missing stop identity")?))}else{Ok(None)}
 }
 async fn receipt_fills(r:&Reader,p:Product,i:&Intent,e:&demo_reconcile::TerminalReceipt,start_ns:u64)->R<Vec<demo_reconcile::FillReceipt>>{
     let end=journal::utc_ns()?/1000;let start=start_ns/1000;
@@ -227,15 +262,71 @@ async fn receipt_fills(r:&Reader,p:Product,i:&Intent,e:&demo_reconcile::Terminal
     let rows=r.all("/v2/fills",&q).await?;
     demo_reconcile::fills(&rows,i,&e.order,e.exchange_order_id,Asset::Btc)
 }
+// Refuse ambiguous history, unrelated orders, non-bracket exits and wrong
+// trigger prices. No guessed identifiers or synthetic exchange fills.
+fn discover_stop(rows:&[Value],account:u64,pid:u64,entry_id:u64,owned:i32,start:u64,expected:i64)->R<Value>{
+    if owned.unsigned_abs()!=1||entry_id==0||expected<=0{return Err("invalid stop discovery context".into())}
+    let mut entry=None;let mut stop=None;
+    let side=if owned>0{"sell"}else{"buy"};
+    for o in rows{
+        let id=u(&o["id"]).filter(|id|*id>0).ok_or("missing history id")?;
+        if u(&o["user_id"])!=Some(account)||u(&o["product_id"])!=Some(pid)||o["product_symbol"]!="BTCUSD"{return Err("foreign history row".into())}
+        let created=u(&o["created_at"]).ok_or("missing history creation time")?;
+        if created<start/1000{return Err("history precedes entry".into())}
+        if id==entry_id{
+            if entry.is_some()||o["reduce_only"]!=false||o["side"]!=(if owned>0{"buy"}else{"sell"})||o["state"]!="closed"||
+               u(&o["size"])!=Some(1)||u(&o["unfilled_size"])!=Some(0){return Err("entry history mismatch".into())}
+            entry=Some(created);
+        }else{
+            if stop.is_some()||o["bracket_order"]!=true||o["side"]!=side||o["reduce_only"]!=true||
+                o["state"]!="closed"||o["stop_order_type"]!="stop_loss_order"||o["stop_trigger_method"]!="mark_price"||
+                u(&o["size"])!=Some(1)||u(&o["unfilled_size"])!=Some(0)||stop_price_micro(&o["stop_price"])!=Some(expected){
+                return Err("ambiguous or unrelated stop history".into())
+            }
+            stop=Some((created,o.clone()));
+        }
+    }
+    let entry=entry.ok_or("missing entry history")?;
+    let (created,o)=stop.ok_or("missing terminal bracket")?;
+    if created<entry{return Err("stop predates entry".into())}
+    Ok(json!({"success":true,"result":o}))
+}
+async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
+    let start=s.entry_started_ns.ok_or("missing entry epoch")?;
+    let entry=s.entry_exchange_id.ok_or("missing entry exchange id")?;
+    let expected=s.expected_stop_micro.ok_or("missing planned stop")?;
+    let end=journal::utc_ns()?/1000;
+    let q=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",p.id,start/1000,end);
+    let rows=r.all("/v2/orders/history",&q).await?;
+    let evidence=discover_stop(&rows,s.account,p.id,entry,s.owned,start,expected)?;
+    let id=u(&evidence["result"]["id"]).ok_or("stop id missing")?;
+    // Get the full terminal order again, not only the history row.
+    let terminal=r.get(&format!("/v2/orders/{id}"),"",false).await?;
+    if u(&terminal["result"]["id"])!=Some(id)||terminal["result"]["bracket_order"]!=true||stop_price_micro(&terminal["result"]["stop_price"])!=Some(expected)||u(&terminal["result"]["created_at"])!=u(&evidence["result"]["created_at"]){return Err("stop details changed".into())}
+    let mut trial=s.clone();trial.recover_discovered_stop(&terminal,journal::utc_ns()?)?;
+    // Verify the complete entry and stop fills before changing durable state.
+    for d in &trial.deferred{receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;}
+    if actual(r,p).await?!=0{return Err("account no longer flat".into())}
+    protection(r,p,s.account,0,None).await?;
+    Ok(terminal)
+}
 async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
     let receipt=demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?;
     let a=actual(r,p).await?;
-    let stop=if a==0{protection(r,p,s.account,a).await?}else{protection(r,p,s.account,a).await.unwrap_or(None)};
+    let expected=if pend.intent.reduce_only{s.expected_stop_micro}else{stop_price_micro(&pend.body["bracket_stop_loss_price"])};
+    let stop=if a==0{protection(r,p,s.account,a,None).await?}else{protection(r,p,s.account,a,expected).await.unwrap_or(None)};
     let zero=if receipt.order.filled==0{receipt_fills(r,p,&pend.intent,&receipt,pend.started_ns).await?.is_empty()}else{false};
     let mut next=s.clone();
-    if a==0&&s.owned!=0&&pend.intent.reduce_only&&zero{
+    if a==0&&s.owned==0&&!pend.intent.reduce_only&&receipt.order.filled==1{
+        // Entry filled and bracket closed before our first position read.
+        // Stage the entry only in memory until both terminal receipts agree.
+        let owned=if pend.intent.side==Direction::Buy{1}else{-1};
+        next.confirm(&receipt,owned,false,None,journal::utc_ns()?)?;
+        let terminal=discover_native_stop(r,p,&next).await?;
+        next.recover_discovered_stop(&terminal,journal::utc_ns()?)?;
+    }else if a==0&&s.owned!=0&&pend.intent.reduce_only&&zero{
         let id=s.stop_id.ok_or("no verified stop for exit race")?;
         let evidence=r.get(&format!("/v2/orders/{id}"),"",false).await?;
         next.recover_stop_race(&receipt,&evidence,journal::utc_ns()?)?;
@@ -243,11 +334,17 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
     store.commit(&mut next)?;*s=next;Ok(())
 }
 async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
-    let id=s.stop_id.ok_or("no known protective stop")?;
     if actual(r,p).await?!=0{return Err("account not flat".into())}
-    protection(r,p,s.account,0).await?;
-    let v=r.get(&format!("/v2/orders/{id}"),"",false).await?;
-    let mut next=s.clone();next.recover_stop(&v,journal::utc_ns()?)?;store.commit(&mut next)?;*s=next;Ok(())
+    protection(r,p,s.account,0,None).await?;
+    let mut next=s.clone();
+    if let Some(id)=s.stop_id{
+        let v=r.get(&format!("/v2/orders/{id}"),"",false).await?;
+        next.recover_stop(&v,journal::utc_ns()?)?;
+    }else{
+        let v=discover_native_stop(r,p,s).await?;
+        next.recover_discovered_stop(&v,journal::utc_ns()?)?;
+    }
+    store.commit(&mut next)?;*s=next;Ok(())
 }
 async fn deferred_accounting(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
     let d=s.deferred.first().cloned().ok_or("no deferred receipt")?;
@@ -309,12 +406,12 @@ pub async fn run(root:&Path)->R<()>{
             // closable. Never open or reverse a halted lane. On mismatch
             // retain evidence and require receipt recovery; do not guess.
             if s.owned==0&&refreshed.elapsed()>=Duration::from_secs(5){
-                refreshed=Instant::now();if actual(&reader,p).await.ok()==Some(0)&&protection(&reader,p,account,0).await.is_ok(){let _=cashflow(&reader,&mut s,&store).await;}
+                refreshed=Instant::now();if actual(&reader,p).await.ok()==Some(0)&&protection(&reader,p,account,0,None).await.is_ok(){let _=cashflow(&reader,&mut s,&store).await;}
             }
             if s.owned!=0&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
                 let observed=actual(&reader,p).await.ok();
-                if observed==Some(0)&&s.stop_id.is_some(){let _=recover_native_stop(&reader,p,&mut s,&store).await;}
+                if observed==Some(0){let _=recover_native_stop(&reader,p,&mut s,&store).await;}
                 else if observed==Some(s.owned){
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
@@ -335,10 +432,10 @@ pub async fn run(root:&Path)->R<()>{
                 let evidence=async{
                     let a=actual(&reader,p).await?;
                     if a!=s.owned{
-                        if a==0&&s.owned!=0&&s.stop_id.is_some(){recover_native_stop(&reader,p,&mut s,&store).await?;return Ok(None)}
+                        if a==0&&s.owned!=0{recover_native_stop(&reader,p,&mut s,&store).await?;return Ok(None)}
                         return Err::<Option<i64>,Box<dyn std::error::Error>>("unmatched live position; receipt recovery required".into())
                     }
-                    let protected=protection(&reader,p,account,a).await?;
+                    let protected=protection(&reader,p,account,a,s.expected_stop_micro).await?;
                     if a!=0&&protected.is_some()&&s.stop_id!=protected{
                         let mut next=s.clone();next.stop_id=protected;next.stop_verified=true;store.commit(&mut next)?;s=next;
                     }
@@ -360,7 +457,7 @@ pub async fn run(root:&Path)->R<()>{
                     // deadline passed, prove no send by local transition.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
-                    if t>=prepared.valid_until_ns||current.and_then(|v|live_btc::plan(p,v,t,available.unwrap_or(0),s.owned,false,&prepared.intent.id)).is_none_or(|q|q.intent!=prepared.intent||q.limit_micro!=prepared.limit_micro||q.stop_micro!=prepared.stop_micro){
+                    if t>=prepared.valid_until_ns||current.and_then(|v|{let avail=available.unwrap_or(0);let budget=if s.owned==0{s.entry_budget(avail)?}else{avail};live_btc::plan(p,v,t,budget,s.owned,false,&prepared.intent.id)}).is_none_or(|q|q.intent!=prepared.intent||q.limit_micro!=prepared.limit_micro||q.stop_micro!=prepared.stop_micro){
                         let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
@@ -381,6 +478,8 @@ pub async fn run(root:&Path)->R<()>{
         }
         if last_status.elapsed()>=Duration::from_secs(1){
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
+            v["account_preflight_verified"]=json!(startup_verified);
+            v["orders_enabled"]=json!(startup_verified&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
         }
@@ -449,6 +548,78 @@ pub async fn run(root:&Path)->R<()>{
         s.account_front(&[fill("entry",5_000_000_000_000)]).unwrap();
         s.account_front(&[fill("stop",4_990_000_000_000)]).unwrap();
         assert!(s.deferred.is_empty());assert_eq!(s.gross_e8,-10_000_000);assert!(s.posted_net_e8.is_none());
+    }
+    #[test]fn immediate_native_stop_recovers_two_receipts_without_reentry(){
+        let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_176_000_000,t).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let a=s.admit(sig,t,p,10_000_000).unwrap();s.begin(&a,sig,t).unwrap();
+        let entry=json!({"id":123,"user_id":42,"product_id":27,"product_symbol":"BTCUSD","created_at":t/1000,"client_order_id":a.intent.id,"reduce_only":false,"side":"buy","state":"closed","size":1,"unfilled_size":0});
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":entry}),&a.intent,42,Asset::Btc).unwrap();
+        assert!(s.clone().confirm(&receipt,0,false,None,t).is_err());
+        s.confirm(&receipt,1,false,None,t).unwrap();
+        assert_eq!(s.entry_exchange_id,Some(123));assert_eq!(s.expected_stop_micro,a.stop_micro);
+        let stop=json!({"id":124,"user_id":42,"product_id":27,"product_symbol":"BTCUSD","created_at":t/1000+1,"reduce_only":true,"side":"sell","state":"closed","size":1,"unfilled_size":0,"bracket_order":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":a.body["bracket_stop_loss_price"]});
+        let evidence=discover_stop(&[entry,stop],42,27,123,1,t,a.stop_micro.unwrap()).unwrap();
+        s.recover_discovered_stop(&evidence,t+2000).unwrap();
+        assert_eq!((s.entries,s.closed,s.owned,s.deferred.len()),(1,1,0,2));
+        assert!(s.integrity_halted);assert!(s.pending.is_none());assert!(s.posted_net_e8.is_none());
+        assert!(s.admit(sig,t,p,10_000_000).is_none());assert!(s.recover_discovered_stop(&evidence,t+3000).is_err());
+    }
+    #[test]fn unknown_stop_requires_unique_exact_bracket_history(){
+        let t=1_775_000_000_000_000_000u64;
+        let entry=json!({"id":123,"user_id":42,"product_id":27,"product_symbol":"BTCUSD","created_at":t/1000,"reduce_only":false,"side":"buy","state":"closed","size":1,"unfilled_size":0});
+        let stop=json!({"id":124,"user_id":42,"product_id":27,"product_symbol":"BTCUSD","created_at":t/1000+1,"reduce_only":true,"side":"sell","state":"closed","size":1,"unfilled_size":0,"bracket_order":true,"stop_order_type":"stop_loss_order","stop_trigger_method":"mark_price","stop_price":"49000"});
+        let rows=vec![entry.clone(),stop.clone()];
+        assert_eq!(discover_stop(&rows,42,27,123,1,t,49_000_000_000).unwrap()["result"]["id"],124);
+        assert!(discover_stop(&rows,42,27,123,1,t,49_000_000_001).is_err());
+        assert!(discover_stop(&rows,43,27,123,1,t,49_000_000_000).is_err());
+        assert!(discover_stop(&[entry.clone(),stop.clone(),stop.clone()],42,27,123,1,t,49_000_000_000).is_err());
+        let mut bad=stop.clone();bad["bracket_order"]=json!(false);
+        assert!(discover_stop(&[entry.clone(),bad],42,27,123,1,t,49_000_000_000).is_err());
+        let mut bad=stop.clone();bad["created_at"]=json!(t/1000-1);
+        assert!(discover_stop(&[entry,bad],42,27,123,1,t,49_000_000_000).is_err());
+    }
+    #[test]fn wallet_snapshot_rejects_partial_negative_and_foreign_evidence(){
+        let row=|a:&str|json!({"success":true,"result":[{"user_id":42,"asset_symbol":"USD","balance":"11.76","available_balance":a}]});
+        assert_eq!(wallet_balance(&row("11.76"),42).unwrap(),(1_176_000_000,10_000_000));
+        assert_eq!(wallet_balance(&row("9.123456789"),42).unwrap().1,9_123_456);
+        assert!(wallet_balance(&row("-0.00000001"),42).is_err());
+        assert!(wallet_balance(&row("12"),42).is_err());
+        assert!(wallet_balance(&row("11"),43).is_err());
+        let mut bad=row("11");bad["meta"]=json!({"after":"next"});assert!(wallet_balance(&bad,42).is_err());
+    }
+    #[test]fn wallet_surplus_never_increases_strategy_allocation(){
+        let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_176_000_000,t).unwrap();
+        assert_eq!(s.entry_budget(11_760_000),Some(10_000_000));
+        s.flat_cashflow(1_126_000_000,-50_000_000,t).unwrap();
+        assert_eq!(s.entry_budget(11_260_000),Some(9_500_000));
+        assert_eq!(s.entry_budget(8_000_000),Some(8_000_000));
+        s.posted_net_e8=None;assert_eq!(s.entry_budget(11_760_000),None);
+    }
+    #[test]fn stop_cannot_be_weaker_than_planned(){
+        let o=|v:&str|json!({"stop_price":v});
+        assert!(stop_at_least_as_protective(&o("49000.00000000"),1,Some(49_000_000_000)));
+        assert!(!stop_at_least_as_protective(&o("48999.5"),1,Some(49_000_000_000)));
+        assert!(stop_at_least_as_protective(&o("51000"),-1,Some(51_000_000_000)));
+        assert!(!stop_at_least_as_protective(&o("51000.5"),-1,Some(51_000_000_000)));
+        assert!(!stop_at_least_as_protective(&o("49000"),1,None));
+        assert!(!stop_at_least_as_protective(&o("49000.00000001"),1,Some(49_000_000_000)));
+    }
+    #[test]fn uncommitted_temp_can_be_recovered_without_discarding_pending(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-temp-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=Store::open(&d).unwrap();let mut s=State::new(42,27,1_176_000_000,t).unwrap();store.commit(&mut s).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let pending=s.admit(sig,t,p,10_000_000).unwrap();s.begin(&pending,sig,t).unwrap();store.commit(&mut s).unwrap();
+        fs::write(d.join("00000000000000000003.tmp"),b"partial").unwrap();drop(store);
+        let store=Store::open(&d).unwrap();let mut s=store.load().unwrap().unwrap();assert_eq!(s.seq,2);
+        assert_eq!(s.pending.as_ref().unwrap().intent,pending.intent);assert!(s.admit(sig,t,p,10_000_000).is_none());
+        assert!(!d.join("00000000000000000003.tmp").exists());store.commit(&mut s).unwrap();
+        drop(store);fs::remove_dir_all(d).unwrap();
     }
     #[test]fn posted_cashflow_and_daily_loss_are_fail_closed(){
         let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
