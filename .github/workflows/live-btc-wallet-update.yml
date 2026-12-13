@@ -2,7 +2,13 @@ name: Live BTC read-only minimum wallet update
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/live-btc-wallet-update.yml']
+    # Revalidate safety changes on the VPS using the read-only binary only.
+    paths:
+      - '.github/workflows/live-btc-wallet-update.yml'
+      - 'src/live_btc.rs'
+      - 'src/live_btc_owner.rs'
+      - 'src/bin/live-btc-execution.rs'
+      - 'deploy/vps/live-btc-wallet-update.sh'
   workflow_dispatch:
 permissions:
   contents: read
