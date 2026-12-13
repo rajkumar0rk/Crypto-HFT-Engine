@@ -1,19 +1,20 @@
 //! Production BTC-only owner, compiled only with live-orders. No Demo
 //! credentials, journal, socket or mutable Demo state is used.
-use crate::{live_btc::{self,Reader},demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::Receiver,journal,status};
+use crate::{live_btc::{self,Reader,LiveConfig},demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::Receiver,journal,status};
 use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
-const LOSS_E8:i128=100_000_000; // proposed $1 daily entry halt, not a guaranteed loss cap
 fn day(now:u64)->u64{now.saturating_add(IST_NS)/DAY_NS}
 fn signed(v:&Value)->Option<i128>{
     let s=v.as_str()?;if let Some(s)=s.strip_prefix('-'){Some(-(crate::fixed(s,8)? as i128))}else{Some(crate::fixed(s,8)? as i128)}
 }
 fn u(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
-fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
+#[cfg(test)]
+fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{wallet_balance_config(v,account,LiveConfig::default())}
+fn wallet_balance_config(v:&Value,account:u64,c:LiveConfig)->R<(i128,i64)>{
     if v["success"]!=true||v.get("meta").and_then(|m|m.get("after")).is_some_and(|a|!a.is_null()&&a.as_str()!=Some("")){return Err("wallet response unverified".into())}
     let rows=v["result"].as_array().ok_or("wallet rows missing")?;
     let mut usd=rows.iter().filter(|r|r["asset_symbol"]=="USD");
@@ -27,7 +28,7 @@ fn wallet_balance(v:&Value,account:u64)->R<(i128,i64)>{
     if whole.is_empty()||!whole.bytes().all(|x|x.is_ascii_digit())||!frac.bytes().all(|x|x.is_ascii_digit()){return Err("invalid available margin".into())}
     let avail=crate::fixed(&format!("{whole}.{}",&frac[..frac.len().min(6)]),6).ok_or("invalid available margin")?;
     if avail<0||avail as i128*100>b{return Err("available exceeds total or negative".into())}
-    Ok((b,avail.min(live_btc::CAPITAL_MICRO)))
+    Ok((b,avail.min(c.capital_micro)))
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Pending{intent:Intent,started_ns:u64,body:Value}
@@ -35,6 +36,7 @@ struct Pending{intent:Intent,started_ns:u64,body:Value}
 struct Deferred{intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
+    #[serde(default)] config:LiveConfig,
     seq:u64,account:u64,pid:u64,owned:i32,pending:Option<Pending>,entry:Option<Leg>,
     entries:u64,closed:u64,gross_e8:i128,commission_e8:i128,
     epoch_ns:u64,initial_wallet_e8:i128,flat_wallet_e8:i128,
@@ -48,23 +50,32 @@ struct State{
     #[serde(default)] deferred:Vec<Deferred>,
 }
 impl State{
-    fn new(account:u64,pid:u64,wallet:i128,now:u64)->R<Self>{
-        if account==0||pid==0||wallet<1_000_000_000{return Err("initial wallet below $10".into())}
-        Ok(Self{seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
+    #[cfg(test)]
+    fn new(account:u64,pid:u64,wallet:i128,now:u64)->R<Self>{Self::new_config(account,pid,wallet,now,LiveConfig::default())}
+    fn new_config(account:u64,pid:u64,wallet:i128,now:u64,config:LiveConfig)->R<Self>{
+        if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
+        Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
             posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![]})
     }
     fn valid(&self)->bool{
-        self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=1&&self.closed<=self.entries&&
+        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=1&&self.closed<=self.entries&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=2&&
         self.deferred.iter().all(|d|d.receipt.matches(&d.intent)&&d.receipt.order.filled==1&&d.intent.size==1&&d.intent.product_id==self.pid&&d.confirmed_ns>=d.started_ns)&&
         (self.deferred.is_empty().then_some(self.entry.is_some()==(self.owned!=0)).unwrap_or(true))&&
         self.pending.as_ref().is_none_or(|p|p.intent.product_id==self.pid&&p.intent.size==1&&p.intent.before==self.owned&&p.started_ns>0)
     }
+    fn can_change_config(&self)->bool{self.owned==0&&self.pending.is_none()&&self.deferred.is_empty()&&self.entry.is_none()&&self.posted_net_e8.is_some()&&!self.integrity_halted}
+    fn change_config(&mut self,c:LiveConfig)->R<()>{
+        if !c.valid()||!self.can_change_config(){return Err("configuration change requires a reconciled flat journal".into())}
+        self.config=c;
+        if self.flat_wallet_e8-self.day_start_e8<= -(c.daily_loss_micro as i128*100){self.day_halted=true;}
+        Ok(())
+    }
     fn entry_budget(&self,available:i64)->Option<i64>{
         let net=self.posted_net_e8?;
-        let remaining=(live_btc::CAPITAL_MICRO as i128*100).checked_add(net)?/100;
-        Some(available.min(remaining.clamp(0,live_btc::CAPITAL_MICRO as i128) as i64))
+        let remaining=(self.config.capital_micro as i128*100).checked_add(net)?/100;
+        Some(available.min(remaining.clamp(0,self.config.capital_micro as i128) as i64))
     }
     fn admit(&self,s:Signal,now:u64,p:Product,available:i64)->Option<Prepared>{
         if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns||
@@ -73,13 +84,13 @@ impl State{
         // Profits do not increase the allocation; realized losses reduce it.
         // Excess account collateral is not an additional strategy budget.
         let budget=if self.owned==0{self.entry_budget(available)?}else{available};
-        live_btc::plan(p,s,now,available.min(budget),self.owned,false,&id)
+        live_btc::plan_config(p,s,now,available.min(budget),self.owned,false,&id,self.config)
     }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned.unsigned_abs()!=1||s.observed_ns<=self.last_signal_ns{return None}
         let intent=Intent{id:format!("lb-{:016x}",self.seq.checked_add(1)?),product_id:p.id,size:1,
             side:if self.owned>0{Direction::Sell}else{Direction::Buy},reduce_only:true,before:self.owned};
-        p.prepare_live_btc(&intent,s,now,0)
+        p.prepare_live_btc_config(&intent,s,now,0,self.config.capital_micro,self.config.leverage)
     }
     fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
         if self.pending.is_some()||p.intent.before!=self.owned||p.intent.product_id!=self.pid||p.intent.size!=1||
@@ -180,7 +191,7 @@ impl State{
         self.flat_wallet_e8=wallet;self.posted_net_e8=Some(posted);
         // Carry a previous day's open position loss into the current day
         // conservatively; never reset the baseline during unresolved exposure.
-        if wallet-self.day_start_e8<= -LOSS_E8{self.day_halted=true;}
+        if wallet-self.day_start_e8<= -(self.config.daily_loss_micro as i128*100){self.day_halted=true;}
         if day(now)>self.day{self.day=day(now);self.day_start_e8=wallet;if previous_flat{self.day_halted=false;}}
         Ok(())
     }
@@ -202,7 +213,7 @@ impl Store{
         for (i,path) in paths.iter().enumerate(){
             let s:State=serde_json::from_reader(File::open(path)?)?;
             if !s.valid()||s.seq!=i as u64+1||path.file_name().and_then(|n|n.to_str())!=Some(format!("{:020}.state.json",s.seq).as_str())||
-               prior.as_ref().is_some_and(|p|p.account!=s.account||p.pid!=s.pid||p.epoch_ns!=s.epoch_ns||p.entries>s.entries||p.closed>s.closed){return Err("live journal integrity failure".into())}
+               prior.as_ref().is_some_and(|p|p.account!=s.account||p.pid!=s.pid||p.epoch_ns!=s.epoch_ns||p.entries>s.entries||p.closed>s.closed||(p.config!=s.config&&(!p.can_change_config()||!s.can_change_config()))){return Err("live journal integrity failure".into())}
             prior=Some(s);
         }
         // A leftover next-sequence temp file was never renamed into authority.
@@ -353,7 +364,7 @@ async fn deferred_accounting(r:&Reader,p:Product,s:&mut State,store:&Store)->R<(
 }
 async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
     let w=r.get("/v2/wallet/balances","",false).await?;
-    let (wallet,avail)=wallet_balance(&w,s.account)?;
+    let (wallet,avail)=wallet_balance_config(&w,s.account,s.config)?;
     let end=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=100",s.epoch_ns/1000,end/1000);
     let rows=r.all("/v2/wallet/transactions",&q).await?;
     let posted=posted_cashflows(&rows,s.pid)?;
@@ -364,27 +375,33 @@ async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
 }
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
     json!({"mode":"live_btc_execution","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":state,"updated_ms":now/1_000_000,
-       "capital_micro":live_btc::CAPITAL_MICRO,"lots":1,"leverage":10,"account_preflight_verified":true,"available_micro":available,
+       "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_micro":s.config.entry_gap_micro,"exit_gap_micro":s.config.exit_gap_micro,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.posted_net_e8.is_some()&&day(now)==s.day)),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
-pub async fn run(root:&Path)->R<()>{
+pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Unit ships with NO. This code path requires explicit live feature and
     // operator configuration; never arm using Demo variables.
     if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES"){return Err("live write gate closed".into())}
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
-    let reader=Reader::from_env()?;
+    let reader=Reader::with_config(config)?;
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
     let store=Store::open(&root.join("data/live-btc/orders"))?;
     let out=root.join("public/live-btc.json");
     let p=reader.identity_product(account).await?;
     let mut s=if let Some(s)=store.load()?{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
         let (_,available)=reader.preflight(account).await?;
-        if available<live_btc::CAPITAL_MICRO{return Err("insufficient initial margin".into())}
-        let (wallet,_)=wallet_balance(&reader.get("/v2/wallet/balances","",false).await?,account)?;
-        let mut s=State::new(account,p.id,wallet,journal::utc_ns()?)?;store.commit(&mut s)?;s
+        if available<config.capital_micro{return Err("insufficient initial margin".into())}
+        let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
+        let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit(&mut s)?;s
     };
+    if s.config!=config{
+        if !s.can_change_config(){return Err("configuration change requires flat reconciled state".into())}
+        reader.preflight(account).await?;
+        cashflow(&reader,&mut s,&store).await?;
+        s.change_config(config)?;store.commit(&mut s)?;
+    }
     // No new admission before recovery of any retained pending intent.
     let mut available=None;let mut refreshed=Instant::now()-Duration::from_secs(60);
     let mut last_status=Instant::now()-Duration::from_secs(60);
@@ -457,7 +474,7 @@ pub async fn run(root:&Path)->R<()>{
                     // deadline passed, prove no send by local transition.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
-                    if t>=prepared.valid_until_ns||current.and_then(|v|{let avail=available.unwrap_or(0);let budget=if s.owned==0{s.entry_budget(avail)?}else{avail};live_btc::plan(p,v,t,budget,s.owned,false,&prepared.intent.id)}).is_none_or(|q|q.intent!=prepared.intent||q.limit_micro!=prepared.limit_micro||q.stop_micro!=prepared.stop_micro){
+                    if t>=prepared.valid_until_ns||current.and_then(|v|{let avail=available.unwrap_or(0);let budget=if s.owned==0{s.entry_budget(avail)?}else{avail};live_btc::plan_config(p,v,t,budget,s.owned,false,&prepared.intent.id,s.config)}).is_none_or(|q|q.intent!=prepared.intent||q.limit_micro!=prepared.limit_micro||q.stop_micro!=prepared.stop_micro){
                         let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
@@ -488,6 +505,13 @@ pub async fn run(root:&Path)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn configuration_changes_preserve_history_and_require_flat(){
+        let t=1_775_000_000_000_000_000;let mut s=State::new(42,27,2_000_000_000,t).unwrap();
+        let c=LiveConfig{capital_micro:20_000_000,leverage:5,..LiveConfig::default()};
+        s.change_config(c).unwrap();assert_eq!(s.entry_budget(20_000_000),Some(20_000_000));assert_eq!(s.initial_wallet_e8,2_000_000_000);
+        s.owned=1;assert!(s.change_config(LiveConfig::default()).is_err());
+        s.owned=0;s.posted_net_e8=None;assert!(s.change_config(LiveConfig::default()).is_err());
+    }
     #[test]fn durable_pending_survives_restart_and_zero_fill_requires_matching_receipts(){
         let t=1_775_000_000_000_000_000u64;
         let d=std::env::temp_dir().join(format!("live-owner-{}-{}",std::process::id(),journal::utc_ns().unwrap()));

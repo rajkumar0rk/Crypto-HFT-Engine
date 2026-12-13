@@ -1,6 +1,6 @@
 //! Production BTC readiness. Writes require an explicit separate build feature
 //! and runtime arm. Never shares Demo keys.
-use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal},leadlag_execution::{Direction,Intent},Side};
+use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal},leadlag_execution::{Direction,Intent}};
 use serde_json::{Value,json};
 use std::time::Duration;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
@@ -8,6 +8,54 @@ pub const BASE:&str="https://api.india.delta.exchange";
 pub const CAPITAL_MICRO:i64=10_000_000;
 pub const LOTS:i32=1;
 pub const LEVERAGE:u32=10;
+/// Validated once at startup. Copyable integer values; no hot-path ENV access.
+#[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+pub struct LiveConfig {
+    pub capital_micro:i64,pub leverage:u32,pub lots:i32,
+    pub entry_gap_micro:i64,pub exit_gap_micro:i64,pub daily_loss_micro:i64,
+}
+impl Default for LiveConfig {
+    fn default()->Self{Self{capital_micro:CAPITAL_MICRO,leverage:LEVERAGE,lots:LOTS,
+        entry_gap_micro:100_000_000,exit_gap_micro:25_000_000,daily_loss_micro:1_000_000}}
+}
+impl LiveConfig {
+    pub fn valid(self)->bool{
+        (1_000_000..=1_000_000_000).contains(&self.capital_micro)&&
+        (1..=10).contains(&self.leverage)&&self.lots==1&&
+        (1_000_000..=10_000_000_000).contains(&self.entry_gap_micro)&&
+        self.exit_gap_micro>=0&&self.exit_gap_micro<self.entry_gap_micro&&
+        self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
+    }
+    pub fn from_env()->R<Self>{
+        Self::parse(|k|match std::env::var(k){
+            Ok(v)=>Ok(Some(v)),Err(std::env::VarError::NotPresent)=>Ok(None),
+            Err(_)=>Err("invalid live configuration encoding".into()),
+        })
+    }
+    fn parse(mut get:impl FnMut(&str)->R<Option<String>>)->R<Self>{
+        let mut c=Self::default();
+        fn fixed(v:String)->R<i64>{crate::fixed(&v,6).ok_or_else(||"invalid live decimal configuration".into())}
+        if let Some(v)=get("HFT_LIVE_CAPITAL_USD")?{c.capital_micro=fixed(v)?;}
+        if let Some(v)=get("HFT_LIVE_LEVERAGE")?{c.leverage=v.parse().map_err(|_|"invalid leverage")?;}
+        if let Some(v)=get("HFT_LIVE_LOTS")?{c.lots=v.parse().map_err(|_|"invalid lots")?;}
+        if let Some(v)=get("HFT_LIVE_ENTRY_GAP")?{c.entry_gap_micro=fixed(v)?;}
+        if let Some(v)=get("HFT_LIVE_EXIT_GAP")?{c.exit_gap_micro=fixed(v)?;}
+        if let Some(v)=get("HFT_LIVE_DAILY_LOSS_USD")?{c.daily_loss_micro=fixed(v)?;}
+        if get("HFT_LIVE_MARGIN_MODE")?.is_some_and(|v|v!="isolated"){return Err("isolated margin required".into())}
+        if !c.valid(){return Err("unsupported live configuration".into())}Ok(c)
+    }
+    #[inline]
+    pub fn action(self,s:Signal,owned:i32)->Action{
+        let l=s.binance.bid as i128-s.delta.ask as i128;
+        let sh=s.binance.ask as i128-s.delta.bid as i128;
+        let en=self.entry_gap_micro as i128;let ex=self.exit_gap_micro as i128;
+        match owned{
+            0 if l>=en=>Action::OpenLong,0 if sh<=-en=>Action::OpenShort,
+            1 if sh<=ex=>Action::CloseLong,-1 if l>=-ex=>Action::CloseShort,
+            _=>Action::Hold,
+        }
+    }
+}
 fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
 fn u(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
 fn result(v:&Value)->R<&Value>{if v["success"]!=true{return Err("unsuccessful response".into())}v.get("result").ok_or_else(||"missing result".into())}
@@ -46,30 +94,39 @@ pub fn verify_flat(positions:&Value,orders:&Value,account:u64)->R<()>{
     if !rows(orders)?.is_empty(){return Err("live account has pending or open orders".into())}
     Ok(())
 }
-pub fn verify_wallet(wallet:&Value,account:u64)->R<i64>{
+pub fn verify_wallet(wallet:&Value,account:u64)->R<i64>{verify_wallet_config(wallet,account,LiveConfig::default())}
+fn verify_wallet_config(wallet:&Value,account:u64,c:LiveConfig)->R<i64>{
     let mut usd=rows(wallet)?.iter().filter(|r|r["asset_symbol"]=="USD");
     let r=usd.next().ok_or("USD settlement wallet absent")?;
     if usd.next().is_some()||u(&r["user_id"])!=Some(account){return Err("wallet identity mismatch".into())}
     // Minimum available collateral is a startup requirement, not a wallet maximum.
     // The full available amount is reported; plan() independently caps sizing.
-    let b=number(&r["available_balance"]).filter(|n|*n>=10.0&&*n<(i64::MAX as f64)/1_000_000.0).ok_or("available balance below $10 or invalid")?;
+    let b=number(&r["available_balance"]).filter(|n|*n>=0.0&&*n<(i64::MAX as f64)/1_000_000.0).ok_or("invalid available balance")?;
+    let raw=r["available_balance"].as_str().ok_or("available balance must be decimal string")?;
+    let (w,f)=raw.split_once('.').unwrap_or((raw,""));
+    if !f.bytes().all(|x|x.is_ascii_digit()){return Err("invalid available precision".into())}
+    let available=crate::fixed(&format!("{w}.{}",&f[..f.len().min(6)]),6).ok_or("invalid available balance")?;
+    if available<c.capital_micro{return Err("available balance below configured allocation".into())}
     let _total=number(&r["balance"]).filter(|n|*n>=b).ok_or("wallet total below available balance or invalid")?;
     if rows(wallet)?.iter().any(|r|r["asset_symbol"]!="USD"&&number(&r["balance"])!=Some(0.0)){return Err("unexpected funded settlement wallet".into())}
-    Ok((b*1_000_000.0).floor()as i64)
+    Ok(available)
 }
-pub fn verify_leverage(v:&Value,pid:u64)->R<()>{
+pub fn verify_leverage(v:&Value,pid:u64)->R<()>{verify_leverage_config(v,pid,LiveConfig::default())}
+fn verify_leverage_config(v:&Value,pid:u64,c:LiveConfig)->R<()>{
     let r=result(v)?;
-    if u(&r["product_id"])!=Some(pid)||number(&r["leverage"])!=Some(10.0){return Err("live leverage is not verified at 10x".into())}Ok(())
+    if u(&r["product_id"])!=Some(pid)||number(&r["leverage"])!=Some(c.leverage as f64){return Err("live leverage differs from configured leverage".into())}Ok(())
 }
-pub struct Reader{client:reqwest::Client,key:String,secret:String}
+pub struct Reader{client:reqwest::Client,key:String,secret:String,config:LiveConfig}
 impl Reader{
-    pub fn from_env()->R<Self>{
+    pub fn from_env()->R<Self>{Self::with_config(LiveConfig::from_env()?)}
+    pub fn with_config(config:LiveConfig)->R<Self>{
+        if !config.valid(){return Err("invalid configuration".into())}
         let key=std::env::var("HFT_LIVE_API_KEY")?;
         let secret=std::env::var("HFT_LIVE_API_SECRET")?;
         if key.is_empty()||secret.is_empty(){return Err("missing live credentials".into())}
         if std::env::var("HFT_TESTNET_API_KEY").ok().as_ref()==Some(&key){return Err("Demo key reuse prohibited".into())}
         let client=reqwest::Client::builder().https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).build()?;
-        Ok(Self{client,key,secret})
+        Ok(Self{client,key,secret,config})
     }
     // Errors never expose signed request metadata, API responses or credentials.
     pub(crate) async fn get(&self,path:&str,query:&str,public:bool)->R<Value>{
@@ -90,20 +147,20 @@ impl Reader{
         let positions=self.get("/v2/positions/margined","",false).await?;
         let orders=self.get("/v2/orders","?state=open,pending&page_size=100",false).await?;
         verify_flat(&positions,&orders,account)?;
-        verify_leverage(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id)?;
-        let available=verify_wallet(&self.get("/v2/wallet/balances","",false).await?,account)?;
+        verify_leverage_config(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id,self.config)?;
+        let available=verify_wallet_config(&self.get("/v2/wallet/balances","",false).await?,account,self.config)?;
         Ok((p,available))
     }
     pub(crate) async fn identity_product(&self,account:u64)->R<Product>{
         let p=product(&self.get("/v2/products/BTCUSD","",true).await?)?;
         let (profile,prefs)=tokio::try_join!(self.get("/v2/profile","",false),self.get("/v2/users/trading_preferences","",false))?;
         verify_identity(&profile,&prefs,account)?;
-        verify_leverage(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id)?;
+        verify_leverage_config(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id,self.config)?;
         Ok(p)
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
-        if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES")||!submission_shape(p,crate::journal::utc_ns()?){return Err("live submission gate closed".into())}
+        if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES")||!submission_shape_config(p,crate::journal::utc_ns()?,self.config){return Err("live submission gate closed".into())}
         let body=p.body.to_string();let path="/v2/orders";
         let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
         let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
@@ -136,7 +193,10 @@ impl Reader{
 // Last pure guard immediately before signing. Reject mismatches instead of
 // silently repairing an immutable intent or allowing an unbounded market order.
 #[cfg(feature="live-orders")]
-fn submission_shape(p:&Prepared,now:u64)->bool{
+#[cfg(test)]
+fn submission_shape(p:&Prepared,now:u64)->bool{submission_shape_config(p,now,LiveConfig::default())}
+#[cfg(feature="live-orders")]
+fn submission_shape_config(p:&Prepared,now:u64,c:LiveConfig)->bool{
     let i=&p.intent;let buy=i.side==Direction::Buy;
     if i.product_id==0||i.size!=1||p.body["size"]!=1||p.body["product_id"]!=i.product_id||
         p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["time_in_force"]!="ioc"||
@@ -146,22 +206,22 @@ fn submission_shape(p:&Prepared,now:u64)->bool{
         i.before==if buy{-1}else{1}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
-        i.before==0&&p.reserve_micro>0&&p.reserve_micro<=CAPITAL_MICRO&&
+        i.before==0&&p.reserve_micro>0&&p.reserve_micro<=c.capital_micro&&
         p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
         positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
     }
 }
 // This is a pure, locally verified intent. It cannot submit a real order.
 // Reuse the exact original signal thresholds and Demo bounded IOC builder.
-pub fn plan(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str)->Option<Prepared>{
+pub fn plan(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str)->Option<Prepared>{plan_config(p,s,now,available,owned,pending,id,LiveConfig::default())}
+pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str,c:LiveConfig)->Option<Prepared>{
     if pending||owned.unsigned_abs()>1||s.asset!=Asset::Btc||p.asset!=Asset::Btc{return None}
-    let side=match owned{1=>Some(Side::Long),-1=>Some(Side::Short),0=>None,_=>return None};
-    let (direction,reduce_only)=match s.evaluate().for_position(side){
+    let (direction,reduce_only)=match c.action(s,owned){
         Action::OpenLong=>(Direction::Buy,false),Action::OpenShort=>(Direction::Sell,false),
         Action::CloseLong=>(Direction::Sell,true),Action::CloseShort=>(Direction::Buy,true),Action::Hold=>return None
     };
-    let intent=Intent{id:id.to_owned(),product_id:p.id,side:direction,size:LOTS,reduce_only,before:owned};
-    let mut prepared=p.prepare_live_btc(&intent,s,now,available.min(CAPITAL_MICRO))?;
+    let intent=Intent{id:id.to_owned(),product_id:p.id,side:direction,size:c.lots,reduce_only,before:owned};
+    let mut prepared=p.prepare_live_btc_config(&intent,s,now,available.min(c.capital_micro),c.capital_micro,c.leverage)?;
     if !reduce_only{
         // Keep the proposed $1 planned risk budget independent of the 10x
         // liquidation buffer. This is an estimate, never a guaranteed stop fill.
@@ -184,11 +244,26 @@ pub fn plan(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&
     }
     Some(prepared)
 }
-pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{
-    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":CAPITAL_MICRO,"minimum_available_micro":CAPITAL_MICRO,"lots":LOTS,"leverage":LEVERAGE,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
+pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
+pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
+    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_micro":c.entry_gap_micro,"exit_gap_micro":c.exit_gap_micro,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn config_defaults_and_validation(){
+        let read=|items:&[(&str,&str)]|LiveConfig::parse(|key|Ok(items.iter().find(|(k,_)|*k==key).map(|(_,v)|v.to_string())));
+        assert_eq!(read(&[]).unwrap(),LiveConfig::default());
+        let c=read(&[("HFT_LIVE_CAPITAL_USD","20.50"),("HFT_LIVE_LEVERAGE","5"),("HFT_LIVE_ENTRY_GAP","150"),("HFT_LIVE_EXIT_GAP","30"),("HFT_LIVE_DAILY_LOSS_USD","2")]).unwrap();
+        assert_eq!((c.capital_micro,c.leverage,c.entry_gap_micro,c.exit_gap_micro,c.daily_loss_micro),(20_500_000,5,150_000_000,30_000_000,2_000_000));
+        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","2"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_EXIT_GAP","100"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
+    }
+    #[test]fn configured_action_preserves_default_boundaries(){
+        let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
+        for gap in [-150,-100,-25,0,25,100,150]{
+            let d=50_000_000_000i64;let s=Signal::new(Asset::Btc,q(d+gap*1_000_000,d+gap*1_000_000),q(d,d),1).unwrap();
+            for owned in [-1,0,1]{let side=match owned{-1=>Some(crate::Side::Short),1=>Some(crate::Side::Long),_=>None};assert_eq!(LiveConfig::default().action(s,owned),s.evaluate().for_position(side));}
+        }
+    }
     fn ok(v:Value)->Value{json!({"success":true,"result":v})}
     #[test]fn preflight_refuses_mixed_identity_margin_and_balance(){
         let mut profile=ok(json!({"id":42,"margin_mode":"isolated"}));

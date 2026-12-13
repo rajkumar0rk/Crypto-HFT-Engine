@@ -7,17 +7,18 @@ async fn run(root:&Path)->R<()>{
     let private=data.join("live-btc");std::fs::create_dir_all(&private)?;
     std::fs::set_permissions(&private,std::fs::Permissions::from_mode(0o700))?;
     let out=public.join("live-btc.json");
+    let config=live_btc::LiveConfig::from_env()?;
     // Never accept an arm variable in commissioning mode.
     #[cfg(feature="live-orders")]
     if std::env::var("HFT_LIVE_WRITE").as_deref()==Ok("YES"){
-        return crypto_hft_engine::live_btc_owner::run(root).await
+        return crypto_hft_engine::live_btc_owner::run(root,config).await
     }
     if std::env::var("HFT_LIVE_WRITE").is_ok_and(|v|v!="NO"){
-        status::atomic_write(&out,&live_btc::report(journal::utc_ns()?,false,None,false,None,"write_arm_rejected").to_string())?;
+        status::atomic_write(&out,&live_btc::report_config(journal::utc_ns()?,false,None,false,None,"write_arm_rejected",config).to_string())?;
         return Err("production order submission not validated".into())
     }
     let ipc=Receiver::bind_live_btc(&data)?;let mut events=ipc.latest.clone();
-    let reader=Reader::from_env().ok();
+    let reader=Reader::with_config(config).ok();
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID").ok().and_then(|s|s.parse::<u64>().ok()).filter(|n|*n>0);
     let mut snapshot=None;let mut refreshed=Instant::now()-Duration::from_secs(60);
     let mut published=Instant::now()-Duration::from_secs(60);
@@ -32,18 +33,18 @@ async fn run(root:&Path)->R<()>{
         let now=journal::utc_ns()?;
         let signal=ipc.latest.borrow().signals(now)[0];
         let verified=snapshot.as_ref().filter(|(t,_)|t.elapsed()<Duration::from_secs(35)).map(|(_,v)|*v);
-        let preview=verified.and_then(|(p,b)|live_btc::plan(p,signal?,now,b,0,false,"live-preview"));
+        let preview=verified.and_then(|(p,b)|live_btc::plan_config(p,signal?,now,b,0,false,"live-preview",config));
         let reason=if reader.is_none()||account.is_none(){"awaiting_live_credentials"}else if verified.is_none(){"live_preflight_unverified"}else if signal.is_none(){"waiting_for_shared_btc_signal"}else{"preview_only"};
         // Record only state changes in commissioning, not every tick or fake fill.
         let key=preview.as_ref().map(|p|p.intent.side);
         if key!=last_candidate{
-            let evidence=live_btc::report(now,verified.is_some(),verified.map(|(_,b)|b),signal.is_some(),preview.as_ref(),reason);
+            let evidence=live_btc::report_config(now,verified.is_some(),verified.map(|(_,b)|b),signal.is_some(),preview.as_ref(),reason,config);
             let path=private.join("last-candidate.json");
             status::durable_write(&path,evidence.to_string().as_bytes())?;
             last_candidate=key;
         }
         if published.elapsed()>=Duration::from_secs(1){
-            status::atomic_write(&out,&live_btc::report(now,verified.is_some(),verified.map(|(_,b)|b),signal.is_some(),preview.as_ref(),reason).to_string())?;
+            status::atomic_write(&out,&live_btc::report_config(now,verified.is_some(),verified.map(|(_,b)|b),signal.is_some(),preview.as_ref(),reason,config).to_string())?;
             published=Instant::now();
         }
         tokio::select!{_=events.changed()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}

@@ -24,3 +24,18 @@ This is the same Crypto-HFT-Engine application and collector. The existing Demo 
 - [Read-only cutover](https://github.com/rajkumar0rk/Crypto-HFT-Engine/actions/runs/49099155714): installed candidate checksum, running process environment, account and fresh signals, unchanged Demo/collector PIDs passed.
 - [GET-only account audit](https://github.com/rajkumar0rk/Crypto-HFT-Engine/actions/runs/49099420310): BTC contract, USD settlement asset, account isolation, leverage, flat/no residual orders, wallet precision, minimum available balance, public mark field and fill/order-history/wallet-transaction response envelopes passed. All three history queries returned empty rows in the observed window.
 - These checks do not establish nonempty production order/fill/stop receipt compatibility, live mark/stop protection at submission, liquidation boundary, or actual posted P&L. No production orders were submitted by the audit. Keep runtime authorization disabled; do not claim production execution validation or activation complete from these checks.
+
+## Environment configuration (candidate; requires a tested deployment)
+The Rust candidate parses immutable integer configuration once at startup. No environment parsing or extra network requests are performed for configuration on each signal. Defaults retain the original behavior.
+
+```env
+HFT_LIVE_CAPITAL_USD=10
+HFT_LIVE_LEVERAGE=10
+HFT_LIVE_LOTS=1
+HFT_LIVE_MARGIN_MODE=isolated
+HFT_LIVE_ENTRY_GAP=100
+HFT_LIVE_EXIT_GAP=25
+HFT_LIVE_DAILY_LOSS_USD=1
+```
+
+Supported capital $1–$1,000; leverage 1–10x (must match the exchange; no automatic leverage write); entry gap 1–10,000 points; exit gap nonnegative and less than entry; daily loss greater than zero and no more than capital. One lot and isolated remain required: multi-lot partial-fill ownership and cross margin are not implemented. Per-trade planned risk remains $1, distinct from the daily loss halt. Configuration changes require a reconciled flat journal and verified account at startup; preserve journal, baseline and prior halt. No live service deployment or activation is performed by this change.
