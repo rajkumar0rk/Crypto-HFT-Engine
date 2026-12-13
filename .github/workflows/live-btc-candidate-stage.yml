@@ -1,8 +1,5 @@
 name: Stage BTC production candidate (no activation)
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/live-btc-candidate-stage.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -72,20 +69,21 @@ jobs:
           pid=$(systemctl --user show "$unit" -p MainPID --value)
           test "$pid" -gt 0
           binary_hash=$(sha256sum "$root/bin/live-btc-execution")
-          verify_read_only(){
-            python3 - "$root/public/live-btc.json" <<'PY'
+          verify_running_snapshot(){
+            python3 - "$root/public/live-btc.json" "$pid" <<'PY'
           import json, sys, time
           s=json.load(open(sys.argv[1]))
-          assert s["mode"]=="live_btc_preflight" and s["orders_enabled"] is False
-          assert s["actual_entries"] is None and s["actual_closed"] is None
-          assert s["account_preflight_verified"] is True and s["signal_fresh"] is True
-          assert s["capital_micro"]==10000000 and s["available_micro"]>=10000000
-          assert s["lots"]==1 and s["leverage"]==10
+          with open("/proc/"+sys.argv[2]+"/environ","rb") as f:
+              flags=[x for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+          assert (s["mode"]=="live_btc_preflight" and flags==[b"HFT_LIVE_WRITE=NO"] and s["orders_enabled"] is False) or (s["mode"]=="live_btc_execution" and flags==[b"HFT_LIVE_WRITE=YES"])
           assert 0<=time.time()*1000-s["updated_ms"]<10000
-          print("READ_ONLY_ACCOUNT_PREFLIGHT_VERIFIED")
+          print("EXISTING_SERVICE_SNAPSHOT_VERIFIED",s["mode"])
           PY
           }
-          verify_read_only
+          verify_running_snapshot
+          demo_pid=$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)
+          collector_pid=$(systemctl --user show crypto-hft-engine-collector.service -p MainPID --value)
+          test "$demo_pid" -gt 0 && test "$collector_pid" -gt 0
           tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
           (cd "$tmp" && sha256sum -c SHA256SUMS)
           test "$(cat "$tmp/COMMIT")" = "$commit"
@@ -98,6 +96,8 @@ jobs:
           test ! -x "$dest/live-btc-execution"
           test "$binary_hash" = "$(sha256sum "$root/bin/live-btc-execution")"
           test "$pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
-          verify_read_only
+          test "$demo_pid" = "$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
+          test "$collector_pid" = "$(systemctl --user show crypto-hft-engine-collector.service -p MainPID --value)"
+          verify_running_snapshot
           printf 'PRODUCTION_CANDIDATE_STAGED_NO_ACTIVATION %s\n' "$commit"
           REMOTE

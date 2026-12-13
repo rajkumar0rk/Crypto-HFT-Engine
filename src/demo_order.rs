@@ -68,7 +68,7 @@ impl Product{
     pub fn prepare_live_btc_config(self,i:&Intent,s:Signal,now:u64,available_micro:i64,capital_micro:i64,leverage:u32,lots:i32)->Option<Prepared>{
         if !(1..=crate::leadlag_execution::LOTS).contains(&lots)||self.asset!=Asset::Btc||s.asset!=Asset::Btc||Signal::new(s.asset,s.binance,s.delta,now).is_none(){return None}
         let q=s.delta;
-        let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,true,lots,capital_micro,leverage)?;
+        let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,!i.reduce_only||lots==1,lots,capital_micro,leverage)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(q.exchange_ns).saturating_add(MAX_AGE_NS));
         (p.valid_until_ns>now).then_some(p)
     }
