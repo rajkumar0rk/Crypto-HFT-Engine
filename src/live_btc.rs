@@ -50,9 +50,10 @@ pub fn verify_wallet(wallet:&Value,account:u64)->R<i64>{
     let mut usd=rows(wallet)?.iter().filter(|r|r["asset_symbol"]=="USD");
     let r=usd.next().ok_or("USD settlement wallet absent")?;
     if usd.next().is_some()||u(&r["user_id"])!=Some(account){return Err("wallet identity mismatch".into())}
-    let b=number(&r["available_balance"]).filter(|n|*n>=0.0&&*n<=10.0).ok_or("available balance exceeds $10 or is invalid")?;
-    let total=number(&r["balance"]).filter(|n|*n>=b&&*n<=10.0).ok_or("dedicated wallet exceeds $10 or is invalid")?;
-    let _=total;
+    // Minimum available collateral is a startup requirement, not a wallet maximum.
+    // The full available amount is reported; plan() independently caps sizing.
+    let b=number(&r["available_balance"]).filter(|n|*n>=10.0&&*n<(i64::MAX as f64)/1_000_000.0).ok_or("available balance below $10 or invalid")?;
+    let _total=number(&r["balance"]).filter(|n|*n>=b).ok_or("wallet total below available balance or invalid")?;
     if rows(wallet)?.iter().any(|r|r["asset_symbol"]!="USD"&&number(&r["balance"])!=Some(0.0)){return Err("unexpected funded settlement wallet".into())}
     Ok((b*1_000_000.0).floor()as i64)
 }
@@ -169,7 +170,7 @@ pub fn plan(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&
     Some(prepared)
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{
-    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":CAPITAL_MICRO,"lots":LOTS,"leverage":LEVERAGE,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
+    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":CAPITAL_MICRO,"minimum_available_micro":CAPITAL_MICRO,"lots":LOTS,"leverage":LEVERAGE,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -181,8 +182,12 @@ pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option
         profile["result"]["margin_mode"]=json!("cross");
         assert!(verify_identity(&profile,&prefs,42).is_err());
         let mut w=ok(json!([{"user_id":42,"asset_symbol":"USD","available_balance":"9.5","balance":"10"}]));
-        assert_eq!(verify_wallet(&w,42).unwrap(),9_500_000);
-        w["result"][0]["balance"]=json!("100");assert!(verify_wallet(&w,42).is_err());
+        assert!(verify_wallet(&w,42).is_err());
+        w["result"][0]["available_balance"]=json!("10");assert_eq!(verify_wallet(&w,42).unwrap(),10_000_000);
+        w["result"][0]["available_balance"]=json!("11.76");assert!(verify_wallet(&w,42).is_err());
+        w["result"][0]["balance"]=json!("11.76");assert_eq!(verify_wallet(&w,42).unwrap(),11_760_000);
+        w["result"][0]["balance"]=json!("100");assert_eq!(verify_wallet(&w,42).unwrap(),11_760_000);
+        w["result"][0]["available_balance"]=json!("9.999999");assert!(verify_wallet(&w,42).is_err());
         assert!(verify_flat(&ok(json!([])),&ok(json!([])),42).is_ok());
         assert!(verify_flat(&ok(json!([{"user_id":42,"size":1}])),&ok(json!([])),42).is_err());
         assert!(verify_flat(&ok(json!([])),&ok(json!([{"id":1}])),42).is_err());
