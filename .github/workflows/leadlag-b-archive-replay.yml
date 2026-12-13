@@ -1,0 +1,123 @@
+name: Lead-Lag B read-only archived quote replay
+on:
+  push:
+    branches: [research/leadlag-b-quote-replay-20261213]
+    paths: ['.github/workflows/leadlag-b-archive-replay.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Read bounded archive sample and replay recorded BBO
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh -F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no -T -l "$VPS_USER" "$VPS_HOST" 'nice -n 15 python3 -' <<'PY' | tee replay.jsonl
+          import datetime, gzip, json, math, struct
+          from pathlib import Path
+          root=Path.home()/".local/share/crypto-hft-engine/data/live"
+          runs=sorted(root.glob("live-*"))
+          files=[]
+          for run in runs:
+              found={}
+              for p in run.glob("*"):
+                  if p.suffix not in (".done",".ready"):continue
+                  if not p.stem.isdigit():continue
+                  for f in (p/"raw.ticks.gz",p/"raw.ticks"):
+                      if f.is_file():found[int(p.stem)]=f;break
+              if found:files.append((run,found))
+          print(json.dumps({"archive_runs":len(files),"completed_segments":sum(len(f) for _,f in files)}),flush=True)
+          if not files:raise SystemExit(0)
+          run,found=files[-1]
+          # Latest contiguous completed segments only; bounded disk reads.
+          selected=[];size=0;i=max(found)
+          while i in found and len(selected)<24:
+              f=found[i];n=f.stat().st_size
+              if size+n>128*1024*1024:break
+              selected.append(f);size+=n;i-=1
+          selected.reverse()
+          if not selected:raise SystemExit(0)
+          q=[None,None];pos=None;cash=100.;fee=.00059;qty=.005
+          nets=[];grosses=[];fees=[];entries=0;pairs=0;gaps=0;frames=0;first=None;last=None;last_seq=None;anchor0=None;peak=100.;dd=0.;funding_cross=0
+          def iso(t):return datetime.datetime.fromtimestamp(t/1e9,datetime.timezone.utc).isoformat()
+          for f in selected:
+              with (gzip.open(f,"rb") if f.suffix==".gz" else f.open("rb")) as r:
+                  head=r.read(16)
+                  if len(head)!=16 or head[:8]!=b"HFTRAW01":raise ValueError("bad archive header")
+                  anchor=struct.unpack("<Q",head[8:])[0]
+                  if anchor0 is None:anchor0=anchor
+                  if anchor!=anchor0:raise ValueError("archive anchor mismatch")
+                  while True:
+                      h=r.read(13)
+                      if not h:break
+                      if len(h)!=13:raise ValueError("truncated archive header")
+                      source,at,n=struct.unpack("<BQI",h)
+                      if source>3 or n>512*1024:raise ValueError("invalid frame")
+                      raw=r.read(n)
+                      if len(raw)!=n:raise ValueError("truncated archive frame")
+                      now=anchor+at
+                      if last is not None and now<last:raise ValueError("arrival regression")
+                      if first is None:first=now
+                      last=now;frames+=1
+                      if source>1:continue
+                      if not raw:q[source]=None;gaps+=1;continue
+                      marker=b'"ob_l1"' if source==0 else b'"bookTicker"'
+                      if marker not in raw:continue
+                      try:
+                          x=json.loads(raw)
+                          if source==0:
+                              if x.get("sy")!="BTCUSD":continue
+                              bid,ask,bs,az=map(float,(x["bp"],x["ap"],x["bs"],x["as"]))
+                              stamp=int(x["ts"])*1000
+                          else:
+                              x=x["data"]
+                              if x.get("s")!="BTCUSDT":continue
+                              bid,ask,bs,az=map(float,(x["b"],x["a"],x["B"],x["A"]))
+                              stamp=int(x.get("T",x.get("E")))*1000000
+                              seq=int(x["u"])
+                              if last_seq is not None and seq<last_seq:q[source]=None;continue
+                              last_seq=seq
+                          if not (all(math.isfinite(v) for v in (bid,ask,bs,az)) and 0<bid<=ask and min(bs,az)>0 and 0<=now-stamp<=2000000000):
+                              q[source]=None;continue
+                          if q[source] and stamp<q[source][4]:q[source]=None;continue
+                          q[source]=(bid,ask,bs,az,stamp)
+                      except (ValueError,KeyError,TypeError):q[source]=None;continue
+                      if None in q:continue
+                      d,b=q
+                      if max(now-d[4],now-b[4])>2000000000 or abs(d[4]-b[4])>1000000000:continue
+                      pairs+=1;longgap=b[0]-d[1];shortgap=b[1]-d[0]
+                      if pos is None:
+                          s=1 if longgap>=100 else -1 if shortgap<=-100 else 0
+                          if not s:continue
+                          px=d[1] if s==1 else d[0];depth=d[3] if s==1 else d[2]
+                          if depth<5 or qty*px*(.1+fee)>min(100,cash):continue
+                          pos=(s,px,now);entries+=1
+                      else:
+                          s,ep,opened=pos
+                          if not ((s==1 and shortgap<=25) or (s==-1 and longgap>=-25)):continue
+                          px=d[0] if s==1 else d[1];depth=d[2] if s==1 else d[3]
+                          if depth<5:continue
+                          gross=s*qty*(px-ep);cost=fee*qty*(px+ep);net=gross-cost
+                          # Report unknown funding risk for any UTC hour crossed.
+                          funding_cross+=int(now//3600000000000!=opened//3600000000000)
+                          cash+=net;peak=max(peak,cash);dd=max(dd,peak-cash);nets.append(net);grosses.append(gross);fees.append(cost);pos=None
+          win=sum(v>0 for v in nets);loss=-sum(v for v in nets if v<0)
+          print(json.dumps(dict(mode="quote_only_research",segments=len(selected),compressed_or_raw_bytes=size,first_utc=iso(first) if first else None,last_utc=iso(last) if last else None,frames=frames,valid_pairs=pairs,disconnects=gaps,entries=entries,closed=len(nets),wins=win,win_pct=100*win/len(nets) if nets else None,gross_usd=sum(grosses),fees_gst=sum(fees),net_before_funding_usd=sum(nets),pf=sum(v for v in nets if v>0)/loss if loss else None,max_closed_dd_usd=dd,open_at_end=pos is not None,hour_crossing_trades=funding_cross,limitations="Recorded BBO; zero added order latency; assumed fee and USD/USDT parity; no historical terms, funding or mark risk; no actual fills; bounded sample only")),flush=True)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: leadlag-b-quote-sample
+          path: replay.jsonl
