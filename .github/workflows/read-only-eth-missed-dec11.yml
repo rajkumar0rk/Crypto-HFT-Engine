@@ -30,27 +30,24 @@ jobs:
           set -euo pipefail
           python3 - <<'PY'
           import pathlib,json,time,collections
-          r=pathlib.Path.home()/'.local/share/crypto-hft-engine'
-          def read(path):return json.loads((r/path).read_text())
-          v=read('data/demo-execution-status.json')
-          print('READINESS',json.dumps({k:v.get(k) for k in ['state','updated_ns','updated_ms','diagnostic','orders_enabled','ws_ready','write_armed']}))
-          print('STATUS_KEYS',list(v))
-          def clean(x):
-              if isinstance(x,dict):
-                  return {k:clean(y) for k,y in x.items() if not any(z in k.lower() for z in ['secret','token','api_key','account_id','user_id','email','signature','client_order_id','exchange_order_id'])}
-              if isinstance(x,list):return [clean(y) for y in x[-20:]]
+          r=pathlib.Path.home()/'.local/share/crypto-hft-engine';v=json.loads((r/'data/demo-execution-status.json').read_text())
+          def safe(x):
+              if isinstance(x,dict):return {k:safe(y) for k,y in x.items() if not any(z in k.lower() for z in ['secret','token','api_key','account_id','user_id','email','signature','client_order_id','exchange_order_id'])}
+              if isinstance(x,list):return [safe(y) for y in x[-15:]]
               return x
-          for key in ['assets','lanes','counters','metrics','diagnostics','latency','execution','recovery']:
-              if key in v:print('EXEC',key,json.dumps(clean(v[key]))[:18000])
-          s=read('public/status.json');p=s['native_leadlag']['paper_shadow']
-          print('PAPER_LIFETIME',json.dumps({'updated_ms':s['updated_ms'],'assets':[{k:x.get(k) for k in ['asset','entries','closed','known_net_micro','halted','position']} for x in p['assets']]}))
-          for name in ['demo-settlement.json','demo-reporting-baseline.json']:
-              a=read('data/'+name)
-              print('ACCOUNTING',name,json.dumps(clean(a))[:10000])
-          d=read('public/leadlag.json')
-          for a in d.get('strategies',[]):
-              print('DASHBOARD',json.dumps({**{k:a.get(k) for k in ['asset','entries','closed','closed_net_usd','paper_state','position']},'demo_execution':clean(a.get('demo_execution',{}))}))
-          print('FILES',json.dumps([str(x.relative_to(r)) for x in (r/'data').iterdir() if any(w in x.name for w in ['demo','signal','paper','journal'])]))
+          for k in ['execution_pipeline','latency_paper_shadow','signal_ipc_age_ms','signal_transport','diagnostic_logging','accounting']:
+              print('PIPE',k,json.dumps(safe(v.get(k)))[:24000])
+          reset=json.loads((r/'data/demo-reporting-baseline.json').read_text())['assets']['BTC']['reset_ns']
+          p=r/'data/demo-diagnostics.jsonl'
+          totals=collections.Counter();recent=collections.deque(maxlen=18)
+          for line in p.open():
+              try:d=json.loads(line)
+              except ValueError:continue
+              ts=d.get('utc_ns',d.get('at_ns',d.get('observed_ns',d.get('ts_ns',0))))
+              if not isinstance(ts,int) or ts<reset:continue
+              e=d.get('event',d.get('kind','unknown'));reason=d.get('reason','');asset=d.get('asset','')
+              totals[(str(e),str(asset),str(reason))]+=1
+              if any(w in str(e) for w in ['submit','reconcil','miss','block','reject','ioc']):recent.append(safe(d))
+          print('DIAG_COUNTS',json.dumps(totals.most_common(30)));print('DIAG_RECENT',json.dumps(list(recent))[:15000])
           PY
-          systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p Result -p ExecMainStartTimestamp
           REMOTE
