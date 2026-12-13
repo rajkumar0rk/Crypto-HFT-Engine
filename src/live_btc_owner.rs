@@ -302,7 +302,7 @@ async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
     let id=u(&evidence["result"]["id"]).ok_or("stop id missing")?;
     // Get the full terminal order again, not only the history row.
     let terminal=r.get(&format!("/v2/orders/{id}"),"",false).await?;
-    if terminal["result"]["bracket_order"]!=true||stop_price_micro(&terminal["result"]["stop_price"])!=Some(expected){return Err("stop details changed".into())}
+    if u(&terminal["result"]["id"])!=Some(id)||terminal["result"]["bracket_order"]!=true||stop_price_micro(&terminal["result"]["stop_price"])!=Some(expected)||u(&terminal["result"]["created_at"])!=u(&evidence["result"]["created_at"]){return Err("stop details changed".into())}
     let mut trial=s.clone();trial.recover_discovered_stop(&terminal,journal::utc_ns()?)?;
     // Verify the complete entry and stop fills before changing durable state.
     for d in &trial.deferred{receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;}
