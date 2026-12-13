@@ -314,6 +314,8 @@ pub async fn run(root:&Path)->R<()>{
         let fill=|id:&str,price:i64|demo_reconcile::FillReceipt{id:id.into(),lots:1,price_e8:price,commission_e8:3_000_000,created_at:"2026-04-01T00:00:00Z".into()};
         assert!(s.resolve(&receipt,1,&[],true).is_err());
         s.resolve(&receipt,1,&[fill("a",5_000_000_000_000)],true).unwrap();
+        // The real owner commits each intent and terminal transition, advancing the ID.
+        s.seq+=2;
         assert_eq!(s.entries,1);assert_eq!(s.owned,1);assert!(s.posted_net_e8.is_none());
         let t=t+1_000_000;let q=crate::Quote{exchange_ns:t,received_ns:t,sequence:2,..q};
         let sig=Signal::new(Asset::Btc,q,q,t).unwrap();
