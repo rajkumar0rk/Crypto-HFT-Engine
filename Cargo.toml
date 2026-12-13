@@ -35,6 +35,11 @@ name = "live-btc-execution"
 path = "src/bin/live-btc-execution.rs"
 required-features = ["testnet-execution"]
 
+[[example]]
+name = "live_btc_plan_latency"
+path = "examples/live_btc_plan_latency.rs"
+required-features = ["testnet-execution"]
+
 [dependencies]
 fs2 = "0.4.3"
 tokio = { version = "1.43", features = ["rt", "macros", "net", "time", "sync", "signal"] }
