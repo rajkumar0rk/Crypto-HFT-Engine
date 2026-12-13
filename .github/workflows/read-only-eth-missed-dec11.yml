@@ -54,21 +54,26 @@ jobs:
                   print('PROBE',path,type(e).__name__);return None
               print('PROBE',path,code,'success',v.get('success') is True)
               return v.get('result') if v.get('success') is True else None
-          p=get('/v2/products/BTCUSD',public=True)
-          if isinstance(p,dict):
-              print('PRODUCT',json.dumps({k:p.get(k) for k in ['symbol','state','trading_status','contract_type','contract_value','tick_size','maintenance_margin','initial_margin','taker_commission_rate','is_quanto']}|{'quote':(p.get('quoting_asset') or {}).get('symbol'),'settle':(p.get('settling_asset') or {}).get('symbol')}))
-          a=get('/v2/profile')
-          if isinstance(a,dict):print('PROFILE',json.dumps({'identity_matches':str(a.get('id'))==expected,'isolated':a.get('margin_mode')=='isolated','reported_mode':a.get('margin_mode') if a.get('margin_mode') in ('isolated','cross','portfolio') else 'missing_or_other'}))
-          t=get('/v2/users/trading_preferences')
-          if isinstance(t,dict):print('PREFERENCES',json.dumps({'identity_matches':str(t.get('user_id'))==expected,'auto_topup_disabled':t.get('default_auto_topup') is False,'margin_mode':t.get('margin_mode'),'portfolios_empty':t.get('enabled_portfolios')=={}}))
-          w=get('/v2/wallet/balances')
-          if isinstance(w,list):print('WALLET',json.dumps([{'asset':x.get('asset_symbol'),'identity_matches':str(x.get('user_id'))==expected,'has_user_id':'user_id' in x,'within_10':0<=float(x.get('balance',-1))<=10,'usd_balance':float(x.get('balance',-1)) if x.get('asset_symbol')=='USD' else None,'usd_available':float(x.get('available_balance',-1)) if x.get('asset_symbol')=='USD' else None,'available_positive':float(x.get('available_balance',0))>0,'zero':float(x.get('balance',-1))==0,'margin_mode':x.get('margin_mode')} for x in w]))
-          pos=get('/v2/positions/margined')
-          if isinstance(pos,list):print('POSITIONS',json.dumps({'count':len(pos),'all_flat':all(float(x.get('size',1))==0 for x in pos),'identity_matches':all(str(x.get('user_id'))==expected for x in pos)}))
-          orders=get('/v2/orders','?state=open,pending&page_size=100')
-          if isinstance(orders,list):print('ORDERS',len(orders))
-          if isinstance(p,dict) and isinstance(p.get('id'),int):
-              lev=get('/v2/products/'+str(p['id'])+'/orders/leverage')
-              if isinstance(lev,dict):print('LEVERAGE',json.dumps({'is_10x':str(lev.get('leverage')) in ('10','10.0'),'reported_leverage':float(lev['leverage']) if str(lev.get('leverage','')).replace('.','',1).isdigit() else None,'product_matches':str(lev.get('product_id'))==str(p['id']),'product_id_present':'product_id' in lev,'margin_mode':lev.get('margin_mode')}))
+          root=pathlib.Path.home()/'.local/share/crypto-hft-engine'
+          before=json.loads((root/'public/live-btc.json').read_text())
+          assert before['orders_enabled'] is False and before['account_preflight_verified'] is True
+          assert before['signal_fresh'] is True and before['available_micro']>=10_000_000
+          assert not (root/'data/live-btc/orders').exists()
+          end=int(time.time()*1_000_000);start=end-60_000_000
+          for path,query in [
+              ('/v2/orders/history',f'?product_ids=27&start_time={start}&end_time={end}&page_size=50'),
+              ('/v2/fills',f'?product_ids=27&start_time={start}&end_time={end}&page_size=50'),
+              ('/v2/wallet/transactions',f'?asset_ids=14&start_time={start}&end_time={end}&page_size=50'),
+              ('/v2/positions','?product_id=27'),
+              ('/v2/positions/margined',''),
+              ('/v2/orders','?state=open,pending&page_size=100')]:
+              r=get(path,query)
+              if path=='/v2/positions':
+                  assert isinstance(r,dict) and float(r.get('size',1))==0
+              else:
+                  assert isinstance(r,list)
+                  if path in ('/v2/orders','/v2/positions/margined'):assert len(r)==0
+              print('M6_READ_ONLY_ROUTE_OK',path,'shape',type(r).__name__)
+          print('M6_COMMISSIONING_VERIFIED',json.dumps({k:before.get(k) for k in ['state','account_preflight_verified','orders_enabled','available_micro','capital_micro','signal_fresh','lots','leverage']}))
           PY
           REMOTE
