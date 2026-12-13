@@ -259,6 +259,19 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!((c.capital_micro,c.leverage,c.entry_gap_micro,c.exit_gap_micro,c.daily_loss_micro),(20_500_000,5,150_000_000,30_000_000,2_000_000));
         for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_EXIT_GAP","100"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
     }
+    #[test]fn configurable_lots_budget_and_reduce_only_size(){
+        let t=1_000_000_000;let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let c=LiveConfig{capital_micro:50_000_000,lots:5,..LiveConfig::default()};
+        let s=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let a=plan_config(p,s,t,50_000_000,0,false,"multi",c).unwrap();assert_eq!(a.intent.size,5);
+        assert!(a.reserve_micro>25_000_000);
+        assert!(plan_config(p,s,t,10_000_000,0,false,"multi",c).is_none());
+        let s=Signal::new(Asset::Btc,q,q,t).unwrap();
+        for owned in [-3,2]{let a=plan_config(p,s,t,0,owned,false,"exit",c).unwrap();assert_eq!(a.intent.size,owned.abs());assert!(a.intent.reduce_only);
+            #[cfg(feature="live-orders")]assert!(submission_shape_config(&a,t,c));
+        }
+    }
     #[test]fn configured_action_preserves_default_boundaries(){
         let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
         for gap in [-150,-100,-25,0,25,100,150]{

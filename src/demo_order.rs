@@ -66,7 +66,7 @@ impl Product{
     /// Production BTC only; use the same bounded IOC and bracket math but never inherit the Demo five-lot/100 USD limits.
     pub fn prepare_live_btc(self,i:&Intent,s:Signal,now:u64,available_micro:i64)->Option<Prepared>{self.prepare_live_btc_config(i,s,now,available_micro,10_000_000,10,1)}
     pub fn prepare_live_btc_config(self,i:&Intent,s:Signal,now:u64,available_micro:i64,capital_micro:i64,leverage:u32,lots:i32)->Option<Prepared>{
-        if !(1..=crate::live_btc::MAX_LIVE_LOTS).contains(&lots)||self.asset!=Asset::Btc||s.asset!=Asset::Btc||Signal::new(s.asset,s.binance,s.delta,now).is_none(){return None}
+        if !(1..=crate::leadlag_execution::LOTS).contains(&lots)||self.asset!=Asset::Btc||s.asset!=Asset::Btc||Signal::new(s.asset,s.binance,s.delta,now).is_none(){return None}
         let q=s.delta;
         let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,true,lots,capital_micro,leverage)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(q.exchange_ns).saturating_add(MAX_AGE_NS));
