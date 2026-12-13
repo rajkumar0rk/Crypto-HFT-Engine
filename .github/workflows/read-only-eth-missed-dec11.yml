@@ -29,59 +29,28 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
           set -euo pipefail
           python3 - <<'PY'
-          import json,pathlib,time,urllib.request,urllib.error
-          root=pathlib.Path.home()/'.local/share/crypto-hft-engine'
-          v=json.loads((root/'public/live-btc.json').read_text())
-          keys=['state','asset','capital_micro','lots','leverage','signal_fresh','account_preflight_verified','orders_enabled','actual_entries']
-          assert v['mode']=='live_btc_preflight' and v['asset']=='BTC' and v['orders_enabled'] is False and v['actual_entries'] is None
-          assert v['lots']==1 and v['capital_micro']==10000000 and v['leverage']==10
-          assert v['signal_fresh'] is True and 0<=time.time()*1000-v['updated_ms']<40000
-          print('LIVE_BTC_SERVICE_VERIFIED',json.dumps({k:v[k] for k in keys}))
-          base='http://127.0.0.1:18765/'
-          with urllib.request.urlopen(base+'leadlag.json',timeout=5) as r:s=json.load(r)
-          l=s.get('live_btc')
-          assert l and l['asset']=='BTC' and l['orders_enabled'] is False and l['signal_fresh'] is True
-          with urllib.request.urlopen(base,timeout=5) as r:html=r.read()
-          assert b'id="btc-live"' in html and b'renderBtcLive(s.live_btc)' in html
-          assert len(s['strategies'])==2
-          print('LIVE_BTC_DASHBOARD_VERIFIED',json.dumps({k:l[k] for k in keys}))
-          with urllib.request.urlopen(base+'live-btc.html',timeout=5) as r:assert b'BTC Lead-Lag B' in r.read()
-          with urllib.request.urlopen(base+'live-btc.json',timeout=5) as r:assert json.load(r)['orders_enabled'] is False
-          print('LIVE_BTC_DIRECT_ROUTES_VERIFIED')
+          import pathlib,json,time,collections
+          r=pathlib.Path.home()/'.local/share/crypto-hft-engine'
+          def read(path):return json.loads((r/path).read_text())
+          v=read('data/demo-execution-status.json')
+          print('READINESS',json.dumps({k:v.get(k) for k in ['state','updated_ns','updated_ms','diagnostic','orders_enabled','ws_ready','write_armed']}))
+          print('STATUS_KEYS',list(v))
+          def clean(x):
+              if isinstance(x,dict):
+                  return {k:clean(y) for k,y in x.items() if not any(z in k.lower() for z in ['secret','token','api_key','account_id','user_id','email','signature','client_order_id','exchange_order_id'])}
+              if isinstance(x,list):return [clean(y) for y in x[-20:]]
+              return x
+          for key in ['assets','lanes','counters','metrics','diagnostics','latency','execution','recovery']:
+              if key in v:print('EXEC',key,json.dumps(clean(v[key]))[:18000])
+          s=read('public/status.json');p=s['native_leadlag']['paper_shadow']
+          print('PAPER_LIFETIME',json.dumps({'updated_ms':s['updated_ms'],'assets':[{k:x.get(k) for k in ['asset','entries','closed','known_net_micro','halted','position']} for x in p['assets']]}))
+          for name in ['demo-settlement.json','demo-reporting-baseline.json']:
+              a=read('data/'+name)
+              print('ACCOUNTING',name,json.dumps(clean(a))[:10000])
+          d=read('public/leadlag.json')
+          for a in d.get('strategies',[]):
+              print('DASHBOARD',json.dumps({**{k:a.get(k) for k in ['asset','entries','closed','closed_net_usd','paper_state','position']},'demo_execution':clean(a.get('demo_execution',{}))}))
+          print('FILES',json.dumps([str(x.relative_to(r)) for x in (r/'data').iterdir() if any(w in x.name for w in ['demo','signal','paper','journal'])]))
           PY
-          for unit in collector demo-execution live-btc-execution dashboard; do
-              systemctl --user is-active "crypto-hft-engine-$unit.service"
-          done
-          echo LIVE_BTC_DEPLOYMENT_VERIFIED
+          systemctl --user show crypto-hft-engine-demo-execution.service -p ActiveState -p SubState -p Result -p ExecMainStartTimestamp
           REMOTE
-
-# Read-only follow-up audit at 14:40 IST, December 11.
-
-# Read-only follow-up audit at 17:06 IST, December 11.
-
-# Read-only follow-up audit after bounded retry deployment at 19:13 IST.
-
-# Probe public Demo product routes without credentials or writes.
-
-# Audit restored deployment for authenticated read failures and order validation.
-
-# Inspect installed PR7 binary and independent product readiness after activation timeout.
-
-# Verify current post-outage recovery and runtime permits after PR7 deployment.
-
-
-# Compare documented signed position variants, wallet and active-order requests.
-
-# Read BTC actual fill receipts and closed accounting versus shadow model.
-
-# Verify parallel-exit deployment runtime and post-deployment trade evidence.
-
-# Diagnose failed reporting epoch activation without mutating VPS.
-
-# Inspect legacy baseline schema and dashboard readers without printing account details.
-
-# Inspect exact backup metadata and legacy exporter transformation.
-
-# Inspect actual dashboard accounting and native paper aggregates.
-
-# Audit other paper strategies' net performance; no reset or trading mutation.
