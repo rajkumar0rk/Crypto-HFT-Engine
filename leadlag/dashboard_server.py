@@ -32,6 +32,14 @@ def build_handler(root):
                     for a in result.get("native_leadlag",{}).get("paper_shadow",{}).get("assets",[]):a.pop("native_history",None)
                     if u.path=="/leadlag.json":
                         for a in result.get("strategies",[]):a.pop("history",None)
+                        # Keep the live panel on the already authenticated status route.
+                        # Never expose account identity, credentials, or private journal.
+                        try:
+                            live=json.loads((root/"public/live-btc.json").read_text())
+                            fields=("mode","asset","state","updated_ms","capital_micro","lots","leverage","account_preflight_verified","available_micro","signal_fresh","orders_enabled","actual_entries","actual_closed","actual_net_micro","owned_lots","pending","deferred_accounting","stop_verified","daily_loss_halted","integrity_halted")
+                            result["live_btc"]={k:live.get(k) for k in fields} if live.get("asset")=="BTC" and live.get("mode") in ("live_btc_preflight","live_btc_execution") else None
+                        except (OSError,ValueError,TypeError,AttributeError):
+                            result["live_btc"]=None
                     body=json.dumps(result,allow_nan=False).encode();kind="application/json"
                 else:
                     body=(root/"public"/("live-btc.html" if u.path=="/live-btc.html" else "index.html")).read_bytes();kind="text/html; charset=utf-8"
