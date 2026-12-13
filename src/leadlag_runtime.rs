@@ -24,11 +24,17 @@ impl Runtime{
             demo:[Lane::new(btc)?,Lane::new(eth)?],wallet:SharedWallet::default(),signal:[None;2]})
     }
     pub fn market(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence)->Option<Trade>{
+        self.market_with_rules(a,v,q,now,p,false)
+    }
+    pub(crate) fn market_2222(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence)->Option<Trade>{
+        self.market_with_rules(a,v,q,now,p,true)
+    }
+    fn market_with_rules(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence,percent_2222:bool)->Option<Trade>{
         if !matches!(v,Venue::Delta|Venue::Binance){return None}
         let i=idx(a);
         let decisions=self.shared.update(a,v,q,now,self.paper[i].position.as_ref().map(|p|p.side),self.demo[i].position());
         self.signal[i]=decisions.map(|d|(d.signal,d.rules));
-        let action=decisions.map(|d|d.paper).unwrap_or(Action::Hold);
+        let action=decisions.map(|d|if percent_2222{d.signal.evaluate_2222_paper().for_position(self.paper[i].position.as_ref().map(|p|p.side))}else{d.paper}).unwrap_or(Action::Hold);
         self.paper[i].step_action(a,now,action,self.shared.quote(a,Venue::Delta,now),p.terms,p.funding,p.mark)
     }
     /// Decode the collector's raw BTC/ETH Level-1 frames once, including gaps.
