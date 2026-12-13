@@ -3,6 +3,7 @@ use crate::{Quote,Side,Venue};
 use std::time::Instant;
 pub const MAX_AGE_NS:u64=2_000_000_000;
 pub const MAX_SKEW_NS:u64=1_000_000_000;
+pub const PAPER_GAPS_PPM:[u32;4]=[1667,1250,2000,2222];
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub enum Asset{Btc,Eth}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Action{Hold,OpenLong,OpenShort,CloseLong,CloseShort}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub struct Signal{pub asset:Asset,pub binance:Quote,pub delta:Quote,pub observed_ns:u64}
@@ -28,15 +29,15 @@ impl Signal{
         Rules{flat:if el{Action::OpenLong}else if es{Action::OpenShort}else{Action::Hold},
               long:if xl{Action::CloseLong}else{Action::Hold},short:if xs{Action::CloseShort}else{Action::Hold}}
     }
-    /// Separate paper research variant. 0.2222% = 2222/1e6;
-    /// 0.05555% = 2222/4e6. No rounding or floats at boundaries.
-    pub fn evaluate_2222_paper(self)->Rules{
+    /// Independent percentage-gap paper research. Entry ppm and exact quarter exit.
+    pub(crate) fn evaluate_percent_paper(self,gap_ppm:u32)->Rules{
+        let gap=gap_ppm as i128;
         let l=self.binance.bid as i128-self.delta.ask as i128;
         let s=self.binance.ask as i128-self.delta.bid as i128;
         let ask=self.delta.ask as i128;let bid=self.delta.bid as i128;
-        Rules{flat:if l*1_000_000>=ask*2222{Action::OpenLong}else if s*1_000_000<=-bid*2222{Action::OpenShort}else{Action::Hold},
-              long:if s*4_000_000<=bid*2222{Action::CloseLong}else{Action::Hold},
-              short:if l*4_000_000>=-ask*2222{Action::CloseShort}else{Action::Hold}}
+        Rules{flat:if l*1_000_000>=ask*gap{Action::OpenLong}else if s*1_000_000<=-bid*gap{Action::OpenShort}else{Action::Hold},
+              long:if s*4_000_000<=bid*gap{Action::CloseLong}else{Action::Hold},
+              short:if l*4_000_000>=-ask*gap{Action::CloseShort}else{Action::Hold}}
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Rules{pub flat:Action,pub long:Action,pub short:Action}
@@ -88,16 +89,16 @@ pub fn benchmark(n:u64){
         let x=s.update(Asset::Btc,Venue::Binance,Some(q(49_899_000_000,49_900_000_000,3)),3,None,Some(Side::Long)).unwrap();
         assert_eq!((x.paper,x.demo),(Action::OpenShort,Action::CloseLong));
     }
-    #[test]fn percent_2222_paper_exact_boundaries_both_assets(){
-        for (a,p) in [(Asset::Btc,48_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
-            let d=q(p,p,1);let en=p*2222/1_000_000;let ex=p*2222/4_000_000;
-            let rules=|x:i64|Signal::new(a,q(p+x,p+x,1),d,1).unwrap().evaluate_2222_paper();
-            assert_eq!(rules(en).flat,Action::OpenLong);assert_eq!(rules(en-1).flat,Action::Hold);
-            assert_eq!(rules(-en).flat,Action::OpenShort);assert_eq!(rules(-en+1).flat,Action::Hold);
-            assert_eq!(rules(ex).long,Action::CloseLong);assert_eq!(rules(ex+1).long,Action::Hold);
-            assert_eq!(rules(-ex).short,Action::CloseShort);assert_eq!(rules(-ex-1).short,Action::Hold);
-            let original=Signal::new(a,q(p+en-1,p+en-1,1),d,1).unwrap().evaluate();
-            assert_eq!(original.flat,Action::OpenLong);
+    #[test]fn percentage_paper_exact_boundaries_all_gaps_both_assets(){
+        for gap in PAPER_GAPS_PPM{
+            for (a,p) in [(Asset::Btc,48_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
+                let d=q(p,p,1);let en=p*gap as i64/1_000_000;let ex=p*gap as i64/4_000_000;
+                let rules=|x:i64|Signal::new(a,q(p+x,p+x,1),d,1).unwrap().evaluate_percent_paper(gap);
+                assert_eq!(rules(en).flat,Action::OpenLong);assert_eq!(rules(en-1).flat,Action::Hold);
+                assert_eq!(rules(-en).flat,Action::OpenShort);assert_eq!(rules(-en+1).flat,Action::Hold);
+                assert_eq!(rules(ex).long,Action::CloseLong);assert_eq!(rules(ex+1).long,Action::Hold);
+                assert_eq!(rules(-ex).short,Action::CloseShort);assert_eq!(rules(-ex-1).short,Action::Hold);
+            }
         }
     }
     #[test]fn eth_exact_entry_and_exit(){
@@ -164,27 +165,29 @@ pub(crate) fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue
 }
 #[derive(Default)]pub struct Observer{
     engine:Shared,updates:[u64;2],valid_pairs:[u64;2],last:[Option<Signal>;2],
-    hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,variant_2222:Option<crate::leadlag_native_paper::Shadow>,
+    hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,variants:Vec<crate::leadlag_native_paper::Shadow>,
 }
 impl Observer{
     pub fn open_paper(dir:&std::path::Path)->std::io::Result<Self>{
         let mut s=Self::default();s.shadow=crate::leadlag_native_paper::Shadow::open(dir)?;
-        let variant=dir.with_file_name("native-paper-2222");
-        if variant.join("active").is_file(){
-            match crate::leadlag_native_paper::Shadow::open_2222(&variant){
-                Ok(v)=>s.variant_2222=Some(v),
-                Err(e)=>eprintln!("isolated 2222 research journal unavailable: {e}")
+        for gap in PAPER_GAPS_PPM{
+            let variant=dir.with_file_name(format!("native-paper-{gap}"));
+            if variant.join("active").is_file(){
+                match crate::leadlag_native_paper::Shadow::open_percent(&variant,gap){
+                    Ok(v)=>s.variants.push(v),
+                    Err(e)=>eprintln!("isolated {gap} ppm research journal unavailable: {e}")
+                }
             }
         }
         Ok(s)
     }
-    pub fn refresh_paper_activation(&mut self){self.shadow.refresh_activation();if let Some(v)=&mut self.variant_2222{v.refresh_activation();}}
-    pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);if let Some(p)=&mut self.variant_2222{p.load_terms(v,now);}}
+    pub fn refresh_paper_activation(&mut self){self.shadow.refresh_activation();for v in &mut self.variants{v.refresh_activation();}}
+    pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);for p in &mut self.variants{p.load_terms(v,now);}}
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
         let venue=if source==0{Venue::Delta}else{Venue::Binance};
         if bytes.is_empty(){
-            self.shadow.observe(source,received,bytes,now);if let Some(p)=&mut self.variant_2222{p.observe(source,received,bytes,now);}
+            self.shadow.observe(source,received,bytes,now);for p in &mut self.variants{p.observe(source,received,bytes,now);}
             for asset in [Asset::Btc,Asset::Eth]{
                 self.engine.update(asset,venue,None,now,None,None);
             }
@@ -192,7 +195,7 @@ impl Observer{
         }
         // Avoid JSON decoding depth and trade frames a second time.
         let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
-        if !bytes.windows(marker.len()).any(|w|w==marker){if source==0{self.shadow.observe(source,received,bytes,now);if let Some(p)=&mut self.variant_2222{p.observe(source,received,bytes,now);}}return}
+        if !bytes.windows(marker.len()).any(|w|w==marker){if source==0{self.shadow.observe(source,received,bytes,now);for p in &mut self.variants{p.observe(source,received,bytes,now);}}return}
         let begin=Instant::now();
         if let Some((asset,v,q))=decode_l1(source,bytes,received){
             let i=if asset==Asset::Btc{0}else{1};
@@ -200,8 +203,8 @@ impl Observer{
             let d=self.engine.update(asset,v,Some(q),now,None,None);
             self.last[i]=d.map(|d|d.signal);
             self.valid_pairs[i]+=u64::from(d.is_some());
-            self.shadow.on_quote(asset,v,q,now);if let Some(p)=&mut self.variant_2222{p.on_quote(asset,v,q,now);}
-        }else{self.shadow.observe(source,received,b"",now);if let Some(p)=&mut self.variant_2222{p.observe(source,received,b"",now);}for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}self.last=[None;2];}
+            self.shadow.on_quote(asset,v,q,now);for p in &mut self.variants{p.on_quote(asset,v,q,now);}
+        }else{self.shadow.observe(source,received,b"",now);for p in &mut self.variants{p.observe(source,received,b"",now);}for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}self.last=[None;2];}
         self.hist.add(begin.elapsed().as_nanos().min(u64::MAX as u128)as u64);
     }
     pub fn live_signals(&self,now:u64)->[Option<Signal>;2]{
@@ -218,7 +221,7 @@ impl Observer{
         }).collect::<Vec<_>>();
         serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":self.shadow.authoritative(),
             "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
-            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now),"paper_2222":self.variant_2222.as_ref().map(|v|{let mut r=v.report(now);if let Some(rows)=r["assets"].as_array_mut(){for a in rows{if let Some(o)=a.as_object_mut(){o.remove("native_history");}}}r})})
+            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now),"paper_gap_variants":self.variants.iter().map(|v|{let mut r=v.report(now);if let Some(rows)=r["assets"].as_array_mut(){for a in rows{if let Some(o)=a.as_object_mut(){o.remove("native_history");}}}r}).collect::<Vec<_>>()})
     }
 }
 #[cfg(test)]mod observer_tests{
