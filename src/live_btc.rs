@@ -120,7 +120,7 @@ impl Reader{
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn all(&self,path:&str,query:&str)->R<Vec<Value>>{
-        if !matches!(path,"/v2/fills"|"/v2/wallet/transactions"){return Err("unapproved live pagination route".into())}
+        if !matches!(path,"/v2/fills"|"/v2/wallet/transactions"|"/v2/orders/history"){return Err("unapproved live pagination route".into())}
         let mut out=Vec::new();let mut q=query.to_owned();let mut seen=std::collections::HashSet::new();
         for _ in 0..16{
             let v=self.get(path,&q,false).await?;
