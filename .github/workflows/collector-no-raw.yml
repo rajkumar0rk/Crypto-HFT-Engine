@@ -1,4 +1,6 @@
 name: Collector checkpoint-only cutover
+# Explicit follow-up after the merge triggered competing IPC and Demo workflows.
+# This path-only change queues the checkpoint and read-only BTC installer alone.
 on:
   push:
     branches: [main]
@@ -68,7 +70,8 @@ jobs:
               retire=bool(a.get('review_retired',False)) if before.get('performance_reviewed',False) else a['closed']==0 or a['net']<=0
               assert b['review_retired']==retire,(name,retire)
               assert b['closed']>=a['closed'] and b['entries']>=a['entries']
-              if a['position'] is None and a['order'] is None:
+              # Active baseline may legitimately trade during a collector restart.
+              if retire and a['position'] is None and a['order'] is None:
                   assert b['closed']==a['closed'] and b['entries']==a['entries'] and b['net']==a['net'] and b['fees']==a['fees'],name
               if retire:
                   assert b['order'] is None
