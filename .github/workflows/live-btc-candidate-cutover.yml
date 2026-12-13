@@ -1,4 +1,4 @@
-name: BTC production candidate read-only cutover
+name: Restore verified BTC candidate in read-only mode
 on:
   push:
     branches: [main]
@@ -43,10 +43,11 @@ jobs:
           dropdir="$HOME/.config/systemd/user/$unit.d"
           guard="$dropdir/99-read-only-commissioning.conf"
           marker="$root/LIVE_BTC_CANDIDATE_COMMIT"
-          test ! -e "$marker"
+          test "$(cat "$marker")" = "$commit"
           test ! -e "$root/data/live-btc/orders"
-          test ! -e "$guard"
-          test -z "$(systemctl --user show "$unit" -p DropInPaths --value)"
+          test -f "$guard"
+          test "$(systemctl --user show "$unit" -p DropInPaths --value)" = "$guard"
+          grep -Fxq 'ExecStart=/usr/bin/env HFT_LIVE_WRITE=NO %h/.local/share/crypto-hft-engine/bin/live-btc-execution %h/.local/share/crypto-hft-engine' "$guard"
           systemctl --user is-active --quiet "$unit"
           (cd "$dest" && sha256sum -c SHA256SUMS)
           test "$(cat "$dest/COMMIT")" = "$commit"
@@ -69,6 +70,12 @@ jobs:
           PY
           }
           verify_status 0
+          python3 - "$old_pid" <<'PY'
+          import sys
+          with open("/proc/"+sys.argv[1]+"/environ","rb") as f:
+              flags=[x for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+          assert flags==[b"HFT_LIVE_WRITE=NO"]
+          PY
           backup="$root/backup-before-live-candidate-$run"
           mkdir -m 0700 "$backup"
           cp -a "$binary" "$backup/"
@@ -83,7 +90,6 @@ jobs:
                 mv -f "$binary.rollback" "$binary"
               restore_rc=$?
               if test "$restore_rc" = 0; then
-                rm -f "$guard"
                 systemctl --user daemon-reload &&
                   systemctl --user start "$unit" &&
                   echo READ_ONLY_BINARY_ROLLBACK_COMPLETE
@@ -96,13 +102,7 @@ jobs:
           }
           trap cleanup EXIT
           changed=1
-          mkdir -p -m 0700 "$dropdir"
-          cat > "$guard.tmp" <<'UNIT'
-          [Service]
-          ExecStart=
-          ExecStart=/usr/bin/env HFT_LIVE_WRITE=NO %h/.local/share/crypto-hft-engine/bin/live-btc-execution %h/.local/share/crypto-hft-engine
-          UNIT
-          mv "$guard.tmp" "$guard"
+          # Preserve the verified existing forced-NO guard.
           systemctl --user daemon-reload
           systemctl --user stop "$unit"
           install -m 0755 "$dest/live-btc-execution" "$binary.new"
@@ -131,5 +131,5 @@ jobs:
           printf '%s\n' "$commit" > "$marker.tmp"
           mv "$marker.tmp" "$marker"
           done_ok=1
-          echo CANDIDATE_RUNNING_READ_ONLY_VERIFIED
+          echo CANDIDATE_RESTORED_READ_ONLY_VERIFIED
           REMOTE

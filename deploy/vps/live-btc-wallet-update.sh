@@ -7,6 +7,12 @@ run="$1";commit="$2"
 test "$(hostname -s)" = delta-demo-trading
 root="$HOME/.local/share/crypto-hft-engine"
 unit=crypto-hft-engine-live-btc-execution.service
+# The production-candidate lifecycle owns this binary after cutover.
+if test -e "$root/LIVE_BTC_CANDIDATE_COMMIT" || test -e "$HOME/.config/systemd/user/$unit.d/99-read-only-commissioning.conf"; then
+  rm -f "$HOME/.hft-live-wallet-$run.tar.gz"
+  echo LEGACY_UPDATE_REFUSED_CANDIDATE_OWNS_SERVICE >&2
+  exit 1
+fi
 test ! -d "$root/data/live-btc/orders"
 systemctl --user is-active --quiet "$unit"
 python3 - "$root/public/live-btc.json" <<'PY'
