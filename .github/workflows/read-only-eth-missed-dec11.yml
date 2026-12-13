@@ -29,25 +29,46 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
           set -euo pipefail
           python3 - <<'PY'
-          import pathlib,json,time,collections
-          r=pathlib.Path.home()/'.local/share/crypto-hft-engine';v=json.loads((r/'data/demo-execution-status.json').read_text())
-          def safe(x):
-              if isinstance(x,dict):return {k:safe(y) for k,y in x.items() if not any(z in k.lower() for z in ['secret','token','api_key','account_id','user_id','email','signature','client_order_id','exchange_order_id'])}
-              if isinstance(x,list):return [safe(y) for y in x[-15:]]
-              return x
-          for k in ['execution_pipeline','latency_paper_shadow','signal_ipc_age_ms','signal_transport','diagnostic_logging','accounting']:
-              print('PIPE',k,json.dumps(safe(v.get(k)))[:24000])
-          reset=json.loads((r/'data/demo-reporting-baseline.json').read_text())['assets']['BTC']['reset_ns']
-          p=r/'data/demo-diagnostics.jsonl'
-          totals=collections.Counter();recent=collections.deque(maxlen=18)
-          for line in p.open():
-              try:d=json.loads(line)
-              except ValueError:continue
-              ts=d.get('utc_ns',d.get('at_ns',d.get('observed_ns',d.get('ts_ns',0))))
-              if not isinstance(ts,int) or ts<reset:continue
-              e=d.get('event',d.get('kind','unknown'));reason=d.get('reason','');asset=d.get('asset','')
-              totals[(str(e),str(asset),str(reason))]+=1
-              if any(w in str(e) for w in ['submit','reconcil','miss','block','reject','ioc']):recent.append(safe(d))
-          print('DIAG_COUNTS',json.dumps(totals.most_common(30)));print('DIAG_RECENT',json.dumps(list(recent))[:15000])
+          import json,pathlib,subprocess,time,hmac,hashlib,urllib.request,urllib.error
+          unit='crypto-hft-engine-live-btc-execution.service'
+          pid=int(subprocess.check_output(['systemctl','--user','show',unit,'-p','MainPID','--value']))
+          assert pid>0
+          env=dict(x.split(b'=',1) for x in pathlib.Path('/proc',str(pid),'environ').read_bytes().split(b'\0') if b'=' in x)
+          key=env.get(b'HFT_LIVE_API_KEY',b'');secret=env.get(b'HFT_LIVE_API_SECRET',b'');expected=env.get(b'HFT_LIVE_ACCOUNT_ID',b'').decode()
+          assert env.get(b'HFT_LIVE_WRITE')==b'NO'
+          print('CONFIG',json.dumps({'key_present':bool(key),'secret_present':bool(secret),'account_id_valid':expected.isdigit(),'orders_disabled':True}))
+          assert key and secret and expected.isdigit()
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+          def get(path,query='',public=False):
+              headers={'Accept':'application/json','User-Agent':'crypto-hft-live-preflight'}
+              if not public:
+                  ts=str(int(time.time()));headers.update({'api-key':key.decode(),'timestamp':ts,'signature':hmac.new(secret,('GET'+ts+path+query).encode(),hashlib.sha256).hexdigest()})
+              try:
+                  with opener.open(urllib.request.Request('https://api.india.delta.exchange'+path+query,headers=headers),timeout=6) as r:
+                      v=json.loads(r.read(1048577));code=r.status
+              except urllib.error.HTTPError as e:
+                  print('PROBE',path,e.code);return None
+              except Exception as e:
+                  print('PROBE',path,type(e).__name__);return None
+              print('PROBE',path,code,'success',v.get('success') is True)
+              return v.get('result') if v.get('success') is True else None
+          p=get('/v2/products/BTCUSD',public=True)
+          if isinstance(p,dict):
+              print('PRODUCT',json.dumps({k:p.get(k) for k in ['symbol','state','trading_status','contract_type','contract_value','tick_size','maintenance_margin','initial_margin','taker_commission_rate','is_quanto']}|{'quote':(p.get('quoting_asset') or {}).get('symbol'),'settle':(p.get('settling_asset') or {}).get('symbol')}))
+          a=get('/v2/profile')
+          if isinstance(a,dict):print('PROFILE',json.dumps({'identity_matches':str(a.get('id'))==expected,'isolated':a.get('margin_mode')=='isolated'}))
+          t=get('/v2/users/trading_preferences')
+          if isinstance(t,dict):print('PREFERENCES',json.dumps({'identity_matches':str(t.get('user_id'))==expected,'auto_topup_disabled':t.get('default_auto_topup') is False,'margin_mode':t.get('margin_mode'),'portfolios_empty':t.get('enabled_portfolios')=={}}))
+          w=get('/v2/wallet/balances')
+          if isinstance(w,list):print('WALLET',json.dumps([{'asset':x.get('asset_symbol'),'identity_matches':str(x.get('user_id'))==expected,'has_user_id':'user_id' in x,'within_10':0<=float(x.get('balance',-1))<=10,'available_positive':float(x.get('available_balance',0))>0,'zero':float(x.get('balance',-1))==0,'margin_mode':x.get('margin_mode')} for x in w]))
+          pos=get('/v2/positions/margined')
+          if isinstance(pos,list):print('POSITIONS',json.dumps({'count':len(pos),'all_flat':all(float(x.get('size',1))==0 for x in pos),'identity_matches':all(str(x.get('user_id'))==expected for x in pos)}))
+          orders=get('/v2/orders','?state=open,pending&page_size=100')
+          if isinstance(orders,list):print('ORDERS',len(orders))
+          if isinstance(p,dict) and isinstance(p.get('id'),int):
+              lev=get('/v2/products/'+str(p['id'])+'/orders/leverage')
+              if isinstance(lev,dict):print('LEVERAGE',json.dumps({'is_10x':str(lev.get('leverage')) in ('10','10.0'),'product_matches':str(lev.get('product_id'))==str(p['id']),'product_id_present':'product_id' in lev,'margin_mode':lev.get('margin_mode')}))
           PY
           REMOTE
