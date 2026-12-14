@@ -273,6 +273,19 @@ impl Store{
         serde_json::to_writer(&mut f,s)?;f.flush()?;f.sync_all()?;drop(f);
         fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
     }
+    // Run disk I/O off the current-thread market/account executor. The
+    // exclusive owner lock is retained by the worker, and the caller MUST
+    // await the durable acknowledgement before any order can be submitted.
+    // This is intentionally not the Demo RAM-first mode.
+    async fn commit_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
+        let store=self.clone();let mut snapshot=s.clone();
+        let committed=tokio::task::spawn_blocking(move||{
+            store.commit(&mut snapshot).map_err(|e|e.to_string())?;
+            Ok::<State,String>(snapshot)
+        }).await.map_err(|_|"live journal worker join failed")?
+            .map_err(|e|->Box<dyn std::error::Error>{e.into()})?;
+        *s=committed;Ok(())
+    }
 }
 fn posted_cashflows(rows:&[Value],pid:u64)->R<i128>{
     let mut ids=std::collections::HashSet::new();let mut sum=0i128;
@@ -360,7 +373,7 @@ async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
     protection(r,p,s.account,0,None).await?;
     Ok(terminal)
 }
-async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
+async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
     let receipt=demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?;
@@ -388,9 +401,9 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
         let evidence=r.get(&format!("/v2/orders/{id}"),"",false).await?;
         next.recover_stop_race(&receipt,&evidence,journal::utc_ns()?)?;
     }else{next.confirm(&receipt,a,zero,stop,journal::utc_ns()?)?;}
-    store.commit(&mut next)?;*s=next;Ok(())
+    store.commit_worker(&mut next).await?;*s=next;Ok(())
 }
-async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
+async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
     if actual(r,p).await?!=0{return Err("account not flat".into())}
     protection(r,p,s.account,0,None).await?;
     let mut next=s.clone();
@@ -401,9 +414,9 @@ async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store)->R<(
         let v=discover_native_stop(r,p,s).await?;
         next.recover_discovered_stop(&v,journal::utc_ns()?)?;
     }
-    store.commit(&mut next)?;*s=next;Ok(())
+    store.commit_worker(&mut next).await?;*s=next;Ok(())
 }
-async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store,a:i32)->R<()>{
+async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>,a:i32)->R<()>{
     if a==0||a.signum()!=s.owned.signum()||a.unsigned_abs()>=s.owned.unsigned_abs(){return Err("not a smaller same-side position".into())}
     let id=s.stop_id.ok_or("partial stop identity unknown")?;
     let v=r.get(&format!("/v2/orders/{id}"),"",false).await?;
@@ -412,17 +425,17 @@ async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&Sto
     let d=next.deferred.last().ok_or("missing partial stop receipt")?;
     receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;
     if actual(r,p).await?!=a{return Err("position changed during partial stop recovery".into())}
-    store.commit(&mut next)?;*s=next;Ok(())
+    store.commit_worker(&mut next).await?;*s=next;Ok(())
 }
 // The reader task cannot mutate the execution journal. Apply a completed
 // receipt only to the same FIFO head, regardless of later exit decisions.
-fn apply_deferred_accounting(s:&mut State,store:&Store,d:&Deferred,fills:&[demo_reconcile::FillReceipt])->R<bool>{
+async fn apply_deferred_accounting(s:&mut State,store:&std::sync::Arc<Store>,d:&Deferred,fills:&[demo_reconcile::FillReceipt])->R<bool>{
     let Some(front)=s.deferred.first()else{return Ok(false)};
     if front.intent!=d.intent||front.receipt.exchange_order_id!=d.receipt.exchange_order_id||
         front.started_ns!=d.started_ns||front.confirmed_ns!=d.confirmed_ns{return Ok(false)}
-    let mut next=s.clone();next.account_front(fills)?;store.commit(&mut next)?;*s=next;Ok(true)
+    let mut next=s.clone();next.account_front(fills)?;store.commit_worker(&mut next).await?;*s=next;Ok(true)
 }
-async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
+async fn cashflow(r:&Reader,s:&mut State,store:&std::sync::Arc<Store>)->R<i64>{
     let w=r.get("/v2/wallet/balances","",false).await?;
     let (wallet,avail)=wallet_balance_config(&w,s.account,s.config)?;
     let end=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=100",s.epoch_ns/1000,end/1000);
@@ -430,7 +443,7 @@ async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
     let posted=posted_cashflows(&rows,s.pid)?;
     let mut next=s.clone();next.flat_cashflow(wallet,posted,end)?;
     if next.flat_wallet_e8!=s.flat_wallet_e8||next.posted_net_e8!=s.posted_net_e8||next.day!=s.day||next.day_halted!=s.day_halted{
-        store.commit(&mut next)?;*s=next;
+        store.commit_worker(&mut next).await?;*s=next;
     }Ok(avail)
 }
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
@@ -440,6 +453,20 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
+// Same cooldown/check policy as Demo, using Live's own durable receipt
+// recovery and account evidence. Restricts new entries only; never delays a
+// verified reduce-only exit or clears a pending intent or integrity halt.
+struct RestartRecovery{started:Instant,checks:u8,complete:bool}
+impl RestartRecovery{
+    fn new(now:Instant,existing:bool)->Self{Self{started:now,checks:0,complete:!existing}}
+    fn observe(&mut self,now:Instant,verified:bool){
+        if self.complete{return}
+        if !verified||now.saturating_duration_since(self.started)<Duration::from_secs(30){self.checks=0;return}
+        self.checks=self.checks.saturating_add(1).min(3);
+        self.complete=self.checks==3;
+    }
+    fn permits(&self,owned:i32)->bool{owned!=0||self.complete}
+}
 pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Unit ships with NO. This code path requires explicit live feature and
     // operator configuration; never arm using Demo variables.
@@ -447,20 +474,22 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
     let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
-    let store=Store::open(&root.join("data/live-btc/orders"))?;
+    let store=std::sync::Arc::new(Store::open(&root.join("data/live-btc/orders"))?);
     let out=root.join("public/live-btc.json");
     let p=reader.identity_product(account).await?;
-    let mut s=if let Some(s)=store.load()?{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
+    let loaded=store.load()?;
+    let mut recovery=RestartRecovery::new(Instant::now(),loaded.is_some());
+    let mut s=if let Some(s)=loaded{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
         let (_,available)=reader.preflight(account).await?;
         if available<config.capital_micro{return Err("insufficient initial margin".into())}
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
-        let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit(&mut s)?;s
+        let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit_worker(&mut s).await?;s
     };
     if s.config!=config{
         if !s.can_change_config(){return Err("configuration change requires flat reconciled state".into())}
         reader.preflight(account).await?;
         cashflow(&reader,&mut s,&store).await?;
-        s.change_config(config)?;store.commit(&mut s)?;
+        s.change_config(config)?;store.commit_worker(&mut s).await?;
     }
     // No new admission before recovery of any retained pending intent.
     let mut available=None;let mut refreshed=Instant::now()-Duration::from_secs(60);
@@ -497,9 +526,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     let current=ipc.latest.borrow().signals(t)[0];
                     if let Some(signal)=current{
                         if let Some(prepared)=s.emergency_exit(signal,t,p){
-                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit(&mut next)?;s=next;
+                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
                             if journal::utc_ns()?>=prepared.valid_until_ns{
-                                let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;
+                                let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;
                             }else{let _=reader.post_ioc(&prepared).await;state="emergency_reduce_only_reconcile";}
                         }
                     }
@@ -518,28 +547,32 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }
                     let protected=protection(&reader,p,account,a,s.expected_stop_micro).await?;
                     if a!=0&&protected.is_some()&&s.stop_id!=protected{
-                        let mut next=s.clone();next.stop_id=protected;next.stop_verified=true;store.commit(&mut next)?;s=next;
+                        let mut next=s.clone();next.stop_id=protected;next.stop_verified=true;store.commit_worker(&mut next).await?;s=next;
                     }
                     if a!=0&&protected.is_none(){
-                        let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit(&mut next)?;s=next;
+                        let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit_worker(&mut next).await?;s=next;
                         return Err("live stop unverified".into())
                     }
                     if a==0{Ok(Some(cashflow(&reader,&mut s,&store).await?))}else{Ok(None)}
                 }.await;
-                if let Ok(v)=evidence{available=v;startup_verified=true;}
+                if let Ok(v)=evidence{
+                    available=v;startup_verified=true;
+                    recovery.observe(Instant::now(),s.owned==0&&s.pending.is_none()&&s.deferred.is_empty()&&!s.integrity_halted&&s.posted_net_e8.is_some()&&v.is_some());
+                }else{recovery.observe(Instant::now(),false);}
             }
             if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
+            else if !recovery.permits(s.owned){state="waiting_for_restart_recovery";}
             else if s.owned==0&&s.day_halted{state="daily_loss_halted";}
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
                 if let Some(prepared)=s.admit(signal,t,p,available.unwrap_or(0)){
-                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit(&mut next)?;s=next;
+                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
                     // Re-read the latest signal after journal fsync. If the
                     // deadline passed, prove no send by local transition.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
                     if !s.prepared_still_valid(&prepared,signal,current,t,p,available.unwrap_or(0)){
-                        let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
+                        let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
                         // Even an ambiguous POST result retains the pending id.
@@ -558,7 +591,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if accounting.as_ref().is_some_and(|(_,h)|h.is_finished()){
                 let (d,h)=accounting.take().unwrap();
                 if let Ok(Ok(fills))=h.await{
-                    let _=apply_deferred_accounting(&mut s,&store,&d,&fills)?;
+                    let _=apply_deferred_accounting(&mut s,&store,&d,&fills).await?;
                 }
             }
             if accounting.is_none()&&last_accounting.elapsed()>=Duration::from_secs(2){
@@ -578,7 +611,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["account_preflight_verified"]=json!(startup_verified);
             v["accounting_in_flight"]=json!(accounting.is_some());
             v["accounting_network_blocks_exit"]=json!(false);
-            v["orders_enabled"]=json!(startup_verified&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
+            v["state_journal_disk_worker"]=json!(true);
+            v["pre_order_durable_ack_required"]=json!(true);
+            v["ram_first_enabled"]=json!(false);
+            v["pending_order_recovery_required"]=json!(s.pending.is_some());
+            v["restart_recovery_verified"]=json!(recovery.complete);
+            v["restart_recovery_checks"]=json!(recovery.checks);
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
         }
@@ -587,6 +626,111 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn live_restart_recovery_requires_cooldown_and_three_checks_without_blocking_owned_exit(){
+        let t=Instant::now();let mut r=RestartRecovery::new(t,true);
+        assert!(!r.permits(0));assert!(r.permits(1));assert!(r.permits(-1));
+        r.observe(t+Duration::from_secs(29),true);assert_eq!(r.checks,0);
+        r.observe(t+Duration::from_secs(30),true);assert_eq!(r.checks,1);
+        r.observe(t+Duration::from_secs(35),false);assert_eq!(r.checks,0);
+        r.observe(t+Duration::from_secs(40),true);
+        r.observe(t+Duration::from_secs(45),true);assert!(!r.permits(0));
+        r.observe(t+Duration::from_secs(50),true);assert!(r.permits(0));
+        assert!(RestartRecovery::new(t,false).permits(0));
+    }
+    // Offline Live parity exercise. Uses the real Live state/payload and
+    // journal worker, but the transport is exclusively a mock. There is no
+    // production route, environment flag or credential access in this test.
+    #[tokio::test(flavor="current_thread")]
+    async fn live_ram_first_mock_post_then_disk_worker_then_terminal_verification(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-ram-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();
+        let mut stages=Vec::new();
+        s.begin(&p,sig,t).unwrap();stages.push("ram_duplicate_check");
+        assert!(s.admit(sig,t,product,10_000_000).is_none());
+        // Mock the exchange accepting a request but losing the response.
+        // The live journal must still be at the initial sequence here.
+        let mock_post=|intent:&Intent| {
+            let disk=store.load().unwrap().unwrap();
+            assert!(disk.pending.is_none());assert_eq!(disk.seq,1);
+            assert_eq!(intent.id,p.intent.id);
+            Err::<(),&str>("mock response timeout")
+        };
+        assert!(mock_post(&p.intent).is_err());stages.push("post_returned");
+        // After a response (including timeout), persist the pending identity.
+        store.commit_worker(&mut s).await.unwrap();stages.push("background_journal");
+        drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=store.load().unwrap().unwrap();
+        assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
+        assert!(s.admit(sig,t,product,10_000_000).is_none());
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
+            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
+            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&p.intent,42,Asset::Btc).unwrap();
+        assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
+        s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
+        store.commit_worker(&mut s).await.unwrap();stages.push("post_order_verification");
+        assert_eq!(stages,["ram_duplicate_check","post_returned","background_journal","post_order_verification"]);
+        assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
+        assert_eq!(s.deferred.len(),1);
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    // Demonstrate the exact unresolved crash window rather than treating a
+    // flat-looking journal as evidence that a missing POST never occurred.
+    #[tokio::test(flavor="current_thread")]
+    async fn live_mock_crash_before_post_journal_cannot_recover_intent_from_disk(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-ram-crash-gap-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();
+        s.begin(&p,sig,t).unwrap();
+        let mock_exchange_accepted=p.intent.clone();
+        drop(s);drop(store); // crash before post-return journal
+        let store=Store::open(&d).unwrap();let disk=store.load().unwrap().unwrap();
+        assert!(disk.pending.is_none());assert_eq!(disk.owned,0);
+        assert_eq!(disk.admit(sig,t,product,10_000_000).unwrap().intent.id,mock_exchange_accepted.id);
+        // Reusing the ID without conclusive exchange evidence is not
+        // safe: this test intentionally makes no second mock POST.
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn live_disk_worker_acknowledges_pending_before_reopen_and_rejects_conflicts(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-worker-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();
+        s.begin(&p,sig,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let seq=s.seq;assert_eq!(seq,2);
+        assert_eq!(store.load().unwrap().unwrap().pending.unwrap().intent,p.intent);
+        assert!(Store::open(&d).is_err());
+        // An I/O conflict must not advance the caller's acknowledged state.
+        let path=d.join(format!("{:020}.state.json",seq+1));
+        fs::write(&path,b"conflict").unwrap();
+        assert!(store.commit_worker(&mut s).await.is_err());assert_eq!(s.seq,seq);
+        assert_eq!(fs::read(&path).unwrap(),b"conflict");fs::remove_file(path).unwrap();
+        drop(store);let store=Store::open(&d).unwrap();let reopened=store.load().unwrap().unwrap();
+        assert_eq!(reopened.pending.as_ref().unwrap().intent,p.intent);
+        assert!(reopened.admit(sig,t,product,10_000_000).is_none());
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]fn unchanged_market_reuses_validated_payload_but_changed_or_stale_market_is_checked(){
         let t=1_775_000_000_000_000_000u64;
         let s=State::new(42,27,2_000_000_000,t).unwrap();
