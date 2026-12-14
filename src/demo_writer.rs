@@ -16,7 +16,7 @@ fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=32&&id.bytes().all(|b|b.is_
 fn decimal(p:i64)->String{format!("{}.{:06}",p/1_000_000,p%1_000_000)}
 fn number(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
 fn symbol(asset:Asset)->&'static str{if asset==Asset::Btc{"BTCUSD"}else{"ETHUSD"}}
-fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
+pub(crate) fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
     let i=&p.intent;
     if pid==0||i.product_id!=pid||lane.product_id!=pid||lane.halted||lane.pending.as_ref()!=Some(i)||
        i.before!=lane.owned||i.before.unsigned_abs()>LOTS as u32||!valid_id(&i.id)||
@@ -68,6 +68,11 @@ async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pi
     let mut buf=Vec::new();File::open(path)?.take(4097).read_to_end(&mut buf)?;
     if buf.len()>4096||serde_json::from_slice::<Intent>(&buf)?!=p.intent{return Err("durable intent mismatch".into())}
     #[cfg(unix)]if std::fs::metadata(dir)?.permissions().mode()&0o077!=0{return Err("audit directory must be private".into())}
+    submit_audited(transport,asset,account,p,dir,clock,guard,observe).await
+}
+// Shared write-ahead duplicate marker. The fast path consumes the
+// coordinator's immutable ticket, without rebuilding or rereading its intent.
+async fn submit_audited<T:Transport>(transport:&mut T,asset:Asset,account:u64,p:&Prepared,dir:&Path,clock:impl Fn()->R<u64>,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
     let path=dir.join(format!("{}.submission.jsonl",p.intent.id));
     let mut opts=OpenOptions::new();opts.write(true).create_new(true);
     #[cfg(unix)]opts.mode(0o600);
@@ -159,11 +164,12 @@ impl DemoWriter{
         let mut transport=ExchangeTransport(&self.transport);
         submit_once(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?)).await
     }
-    pub(crate) async fn submit_with_guard(&self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
+    pub(crate) async fn submit_ticket(&self,ticket:crate::leadlag_store::DirectTicket,observe:impl Fn(PostTiming))->R<Submission>{
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES")||std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo write gate closed".into())}
-        let pid=self.products[if asset==Asset::Btc{0}else{1}];
+        let (p,asset,account,dir)=ticket.into_parts();
+        if account!=self.account||p.intent.product_id!=self.products[if asset==Asset::Btc{0}else{1}]{return Err("Demo ticket identity mismatch".into())}
         let mut transport=ExchangeTransport(&self.transport);
-        submit_guarded(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?),guard,observe).await
+        submit_audited(&mut transport,asset,account,&p,&dir,||Ok(crate::journal::utc_ns()?),||true,observe).await
     }
 }
 #[cfg(test)]mod tests{
