@@ -60,6 +60,12 @@ impl Status{
         if !self.fresh_transport(now_ms)||!self.order_snapshots[i]{return None}
         self.terminal_hints[i]
     }
+    // A complete identity-bound notification can wake the REST reconciler
+    // even when the initial snapshot was incomplete. It is not proof.
+    pub(crate) fn terminal_wakeup(&self,i:usize,now_ms:u64)->Option<TerminalHint>{
+        if !self.fresh_transport(now_ms){return None}
+        self.terminal_hints[i]
+    }
     pub fn order_match(&self,rest:[Option<u64>;2])->bool{
         self.ready()&&self.active_order_known==[true;2]&&self.active_order_ids==rest
     }
@@ -206,7 +212,7 @@ impl Tracker{
                     if !rows.is_empty()||!v["success"].is_null(){self.status.diagnostic="orders_snapshot_success_invalid";return false}
                     match self.resolve_order(v){
                         Err(())=>{self.status.diagnostic="orders_product_identity_conflict_or_unknown";return false},
-                        Ok(Some(i))=>{self.orders[i]=None;self.status.order_snapshot_seen[i]=true;self.status.order_snapshots[i]=false;self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;},
+                        Ok(Some(i))=>{self.orders[i]=None;self.status.order_snapshot_seen[i]=true;self.status.order_snapshots[i]=false;self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;self.status.terminal_hints[i]=None;},
                         Ok(None)=>{self.clear_orders();self.status.unattributed_orders=self.status.unattributed_orders.saturating_add(1);}
                     }
                     self.status.incomplete_order_snapshots=self.status.incomplete_order_snapshots.saturating_add(1);
@@ -254,6 +260,7 @@ impl Tracker{
                 let Some(seq)=num(&v["seq_no"])else{self.status.diagnostic="orders_update_sequence_invalid";return false};
                 if !self.status.order_snapshot_seen[i]{
                     self.orders[i]=None;self.status.order_snapshots[i]=false;self.status.active_order_known[i]=false;self.status.active_order_ids[i]=None;
+                    self.status.terminal_hints[i]=TerminalHint::parse(v,account,self.products[i]);
                     self.status.diagnostic="orders_update_before_snapshot_rest_only";
                     self.status.notifications=self.status.notifications.saturating_add(1);return true
                 }
@@ -265,9 +272,9 @@ impl Tracker{
                     self.status.order_snapshots[i]=false;
                 }
                 self.orders[i]=Some(seq);self.track_update(i,v,account);
-                if self.status.order_snapshots[i]{
-                    if let Some(h)=TerminalHint::parse(v,account,self.products[i]){self.status.terminal_hints[i]=Some(h);}
-                }else{self.status.terminal_hints[i]=None;}
+                // Store only exact terminal messages; without a verified
+                // snapshot they may wake REST but cannot replace its lookup.
+                if let Some(h)=TerminalHint::parse(v,account,self.products[i]){self.status.terminal_hints[i]=Some(h);}
             }
         }else if kind=="v2/user_trades"{
             if num(&v["u"])!=Some(account){return false}
@@ -400,6 +407,20 @@ pub fn start(account:u64,products:[u64;2])->watch::Receiver<Status>{
         assert!(TerminalHint::parse(&v,43,13).is_none());
         let mut bad=v.clone();bad["cancellation_reason"]=Value::Null;assert!(TerminalHint::parse(&bad,42,13).is_none());
         let status=Status::default();assert!(status.terminal_hint(1,crate::status::unix_ms()).is_none());
+    }
+    #[test]fn unsequenced_snapshot_terminal_can_wake_but_not_certify(){
+        let mut t=Tracker{products:[12,13],..Default::default()};
+        t.status.authenticated=true;t.status.subscription_mask=127;
+        t.status.heartbeats=1;t.status.heartbeat_at_ms=crate::status::unix_ms();
+        assert!(t.ingest(&json!({"type":"orders","action":"snapshot","result":[]}),42));
+        let v=json!({"type":"orders","action":"update","seq_no":9,"id":55,"user_id":42,"product_id":13,"client_order_id":"hft-test","size":5,"unfilled_size":5,"state":"cancelled","side":"sell","reduce_only":false,"time_in_force":"ioc","cancellation_reason":"no_match_at_price"});
+        assert!(t.ingest(&v,42));
+        let now=crate::status::unix_ms();
+        assert!(t.status.terminal_wakeup(1,now).is_some());
+        assert!(t.status.terminal_hint(1,now).is_none());
+        assert!(!t.status.order_match([None,None]));
+        assert!(t.ingest(&json!({"type":"orders","action":"snapshot","symbol":"ETHUSD","result":[]}),42));
+        assert!(t.status.terminal_wakeup(1,now).is_none());
     }
     #[test]fn subscription_ack_and_transport_are_distinct_from_sequence_readiness(){
         let mut t=Tracker{products:[12,13],..Default::default()};t.status.authenticated=true;
