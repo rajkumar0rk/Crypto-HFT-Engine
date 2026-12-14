@@ -179,6 +179,7 @@ struct Metrics{
     not_sent:[u64;2],reconciled:[u64;2],reconcile_error:[u64;2],cache_admission:[u64;2],
     signal_to_prepare_ms:[u64;2],persist_ms:[u64;2],post_ack_ms:[u64;2],reconcile_ms:[u64;2],
     group_success:[u64;5],group_failure:[u64;5],group_invalidated:[u64;5],group_latency:[Window;5],snapshot_ready_transitions:u64,blocked_recovery:[u64;2],blocked_market:[u64;2],blocked_episode:[bool;2],
+    signal_eval_ns:[Window;2],payload_build_ns:[Window;2],admission_ns:[Window;2],post_task_ns:[Window;2],reconcile_task_ns:[Window;2],
     snapshot_latency:Window,prepare_latency:[Window;2],persist_latency:[Window;2],post_latency:[Window;2],reconcile_latency:[Window;2],budget_rejected:[u64;2],
 }
 pub struct FastOwner{
@@ -240,6 +241,7 @@ impl FastOwner{
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
         report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
+        report["local_latency_ns"]=json!({"clock":"monotonic Instant; measured intervals include instrumentation overhead","demo_ipc_refresh_ns":crate::signal_ipc::DEMO_REFRESH_NS,"assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"signal_evaluation":m.signal_eval_ns[i].report_ns(),"payload_build":m.payload_build_ns[i].report_ns(),"durable_admission":m.admission_ns[i].report_ns(),"submit_task":m.post_task_ns[i].report_ns(),"reconciliation_task":m.reconcile_task_ns[i].report_ns()})})});
         report["execution_matched_paper"]=self.audit.report();
         report
     }
@@ -327,7 +329,9 @@ impl FastOwner{
             let i=index(a);
             if self.posts[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
                 let (start,h)=self.posts[i].take().unwrap();let (result,trace,timing)=h.await?;
-                self.metrics.post_ack_ms[i]=start.elapsed().as_millis() as u64;
+                let elapsed=start.elapsed();
+                self.metrics.post_ack_ms[i]=elapsed.as_millis() as u64;
+                self.metrics.post_task_ns[i].push(elapsed.as_nanos().min(u64::MAX as u128) as u64);
                 if matches!(result,Ok(Submission::Acknowledged{..})){self.metrics.post_latency[i].push(self.metrics.post_ack_ms[i]);}
                 if matches!(result,Ok(Submission::Acknowledged{..})){submitted=true;self.metrics.acknowledged[i]+=1;}
                 if !matches!(result,Ok(Submission::Acknowledged{..})){
@@ -343,7 +347,9 @@ impl FastOwner{
             }
             if self.rec[i].as_ref().is_some_and(|(_,_,h)|h.is_finished()){
                 let (start,start_us,h)=self.rec[i].take().unwrap();let result=h.await?;
-                self.metrics.reconcile_ms[i]=start.elapsed().as_millis() as u64;
+                let elapsed=start.elapsed();
+                self.metrics.reconcile_ms[i]=elapsed.as_millis() as u64;
+                self.metrics.reconcile_task_ns[i].push(elapsed.as_nanos().min(u64::MAX as u128) as u64);
                 match result{
                     Ok(proof)=>{let was_pending=self.state.runtime().demo[i].pending.is_some();let now=crate::journal::utc_ns()?;let outcome=self.state.confirm_execution(a,&proof,start_us,now)?;let e=&proof.receipt;
                         if was_pending&&self.state.runtime().demo[i].pending.is_none()&&matches!(outcome,Outcome::Reconciled|Outcome::PartialHalt){
@@ -480,11 +486,13 @@ impl FastOwner{
         for a in ASSETS{
             let i=index(a);let lane=&self.state.runtime().demo[i];
             if lane.owned==0&&lane.pending.is_none(){self.unprotected_exit[i]=false;}
+            let signal_timer=Instant::now();
             let next=production[i].map(|sig|{
                 if self.unprotected_exit[i]&&lane.owned!=0{
                     if lane.owned>0{Action::CloseLong}else{Action::CloseShort}
                 }else{sig.evaluate().for_position(pos(lane))}
             }).unwrap_or(Action::Hold);
+            if production[i].is_some(){self.metrics.signal_eval_ns[i].push(signal_timer.elapsed().as_nanos().min(u64::MAX as u128) as u64);}
             self.audit.observe(i,now,next,production[i].is_some());
             if next!=self.last_actions[i]{
                 self.metrics.blocked_episode[i]=false;self.candidate_since[i]=now;
@@ -511,6 +519,7 @@ impl FastOwner{
                 self.audit.block(i,now,self.ioc_retry[i].retry_blocker(now,demo[i]).unwrap_or("ioc_retry_budget_or_fresh_price"));
                 continue
             }
+            let payload_timer=Instant::now();
             let Some(id)=self.ioc_retry[i].next_id(now,i)else{continue};
             let Some(intent)=lane.plan_action(next,&id,lane.owned)else{self.audit.block(i,now,"intent_ownership_or_state_gate");continue};
             let Some(product)=self.reader.known_product(a)else{continue};
@@ -518,6 +527,7 @@ impl FastOwner{
                 self.audit.block(i,now,"signal_payload_invalid_or_expired");
                 self.metrics.payload_unavailable[i]+=1;continue
             };
+            self.metrics.payload_build_ns[i].push(payload_timer.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             payloads[i]=Some(payload);
         }
         let mut launched=false;
@@ -533,6 +543,7 @@ impl FastOwner{
             let persist=Instant::now();
             if now>=deadline{self.metrics.budget_rejected[i]+=1;self.audit.block(i,now,"local_deadline_expired");continue}
             let Some(p)=self.state.admit_local(a,preview,SHARED_CAPITAL_MICRO,now,deadline)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
+            self.metrics.admission_ns[i].push(persist.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             let Some(product)=self.reader.known_product(a)else{continue};
             match source{SignalPriceSource::DemoBbo=>self.metrics.demo_payloads[i]+=1,SignalPriceSource::ProductionSignalBbo=>self.metrics.signal_fallback_payloads[i]+=1}
             let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
