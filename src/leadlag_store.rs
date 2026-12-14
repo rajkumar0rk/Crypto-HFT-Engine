@@ -18,7 +18,15 @@ const RAM_SESSION_FENCE:&str="ram-first-session.pending";
 #[derive(Serialize,Deserialize)]
 pub(crate) struct RamSessionFence{pub version:u32,pub started_ns:u64,pub account:u64,pub products:[u64;2]}
 #[cfg(feature="testnet-execution")]
-pub(crate) struct RamInspection{pub fence:RamSessionFence,pub intent_ids:HashSet<String>,_lock:File}
+pub(crate) struct RamInspection{pub fence:RamSessionFence,pub intent_ids:HashSet<String>,lock:File}
+#[cfg(feature="testnet-execution")]
+impl RamInspection{
+    // Recovery holds the same exclusive lock through replay and reopening.
+    // This does not clear the fence or permit any orders.
+    pub(crate) fn replay(self,dir:&Path)->io::Result<DurableRuntime>{
+        DurableRuntime::open_locked(dir,self.fence.account,self.fence.products,self.lock,true)
+    }
+}
 #[cfg(feature="testnet-execution")]
 pub(crate) fn inspect_ram_fence(dir:&Path)->io::Result<RamInspection>{
     // Inspection is mutually exclusive with every execution owner. Never
@@ -39,7 +47,7 @@ pub(crate) fn inspect_ram_fence(dir:&Path)->io::Result<RamInspection>{
             intent_ids.insert(id.to_owned());
         }
     }
-    Ok(RamInspection{fence,intent_ids,_lock:lock})
+    Ok(RamInspection{fence,intent_ids,lock})
 }
 fn err(s:&str)->io::Error{io::Error::other(s)}
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
@@ -80,6 +88,73 @@ fn read<T:serde::de::DeserializeOwned>(p:&Path)->io::Result<T>{
     if b.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
     serde_json::from_slice(&b).map_err(io::Error::other)
 }
+// Each accepted command is immutable and ordered by the sole coordinator.
+#[cfg(feature="testnet-execution")]
+enum JournalJob{Write(Record,Option<Intent>),Barrier(std::sync::mpsc::Sender<()>)}
+#[cfg(feature="testnet-execution")]
+struct JournalWorker{
+    tx:Option<std::sync::mpsc::SyncSender<JournalJob>>,
+    thread:Option<std::thread::JoinHandle<()>>,
+    durable:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    failed:std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+#[cfg(feature="testnet-execution")]
+impl JournalWorker{
+    fn start(dir:PathBuf,seq:u64,notify:Option<std::sync::Arc<tokio::sync::Notify>>)->io::Result<Self>{
+        use std::sync::{Arc,atomic::{AtomicU64,AtomicBool,Ordering}};
+        let (tx,rx)=std::sync::mpsc::sync_channel(128);
+        let durable=Arc::new(AtomicU64::new(seq));let failed=Arc::new(AtomicBool::new(false));
+        let done=durable.clone();let error=failed.clone();
+        let thread=std::thread::Builder::new().name("demo-state-journal".into()).spawn(move||{
+            let mut last=seq;
+            while let Ok(job)=rx.recv(){
+                match job{
+                    JournalJob::Write(record,intent)=>{
+                        let result=(||{
+                            if last.checked_add(1)!=Some(record.seq){return Err(err("journal worker sequence mismatch"))}
+                            if let Some(i)=intent{
+                                let mut f=OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{}.intent.json",i.id)))?;
+                                serde_json::to_writer(&mut f,&i).map_err(io::Error::other)?;f.sync_all()?;
+                            }
+                            write_record(&dir,&record)?;Ok::<(),io::Error>(())
+                        })();
+                        if result.is_err(){error.store(true,Ordering::Release);if let Some(n)=&notify{n.notify_one();}break}
+                        last=record.seq;done.store(last,Ordering::Release);
+                        if let Some(n)=&notify{n.notify_one();}
+                    }
+                    JournalJob::Barrier(reply)=>{let _=reply.send(());}
+                }
+            }
+        })?;
+        Ok(Self{tx:Some(tx),thread:Some(thread),durable,failed})
+    }
+    fn healthy(&self)->bool{!self.failed.load(std::sync::atomic::Ordering::Acquire)&&self.thread.as_ref().is_some_and(|t|!t.is_finished())}
+    fn durable(&self)->u64{self.durable.load(std::sync::atomic::Ordering::Acquire)}
+    fn enqueue(&self,r:Record,intent:Option<Intent>)->io::Result<()>{
+        if !self.healthy(){return Err(err("journal worker failed"))}
+        self.tx.as_ref().ok_or_else(||err("journal worker closed"))?.try_send(JournalJob::Write(r,intent))
+            .map_err(|_|err("journal worker queue unavailable"))
+    }
+    // Only shutdown/tests may wait on the worker; never the signal loop.
+    fn flush(&self)->io::Result<()>{
+        let (tx,rx)=std::sync::mpsc::channel();
+        self.tx.as_ref().ok_or_else(||err("journal worker closed"))?.send(JournalJob::Barrier(tx)).map_err(|_|err("journal worker failed"))?;
+        rx.recv().map_err(|_|err("journal worker failed"))?;
+        if !self.healthy(){return Err(err("journal worker failed"))}Ok(())
+    }
+}
+#[cfg(feature="testnet-execution")]
+impl Drop for JournalWorker{
+    fn drop(&mut self){drop(self.tx.take());if let Some(t)=self.thread.take(){let _=t.join();}}
+}
+fn write_record(dir:&Path,r:&Record)->io::Result<()>{
+    let bytes=serde_json::to_vec(r).map_err(io::Error::other)?;
+    if bytes.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
+    let mut opt=OpenOptions::new();opt.write(true).create_new(true);
+    #[cfg(unix)]opt.mode(0o600);
+    let mut f=opt.open(dir.join(filename(r.seq)))?;
+    f.write_all(&bytes)?;f.sync_all()?;File::open(dir)?.sync_all()?;Ok(())
+}
 fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
 // Only the durable coordinator can construct this immutable, one-use
 // submission capability. A recovered pending intent cannot obtain one.
@@ -100,9 +175,14 @@ pub struct DurableRuntime{
     #[cfg(feature="testnet-execution")] flat_check_pending:[bool;2],
     #[cfg(feature="testnet-execution")] ram_first:bool,
     #[cfg(feature="testnet-execution")] volatile:[Option<(Prepared,u64)>;2],
+    #[cfg(feature="testnet-execution")] journal_worker:Option<JournalWorker>,
+    #[cfg(feature="testnet-execution")] pending_record_seq:[u64;2],
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
+        // Keep exclusive ownership until all queued disk operations finish.
+        #[cfg(feature="testnet-execution")]
+        drop(self.journal_worker.take());
         // Explicit unlock before closing. A concurrent fork can briefly
         // retain the open file description despite close-on-exec. Unlocking
         // the owner's description permits an immediate clean restart without
@@ -131,14 +211,20 @@ impl DurableRuntime{
         let mut opt=OpenOptions::new();opt.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]opt.mode(0o600);
         let owner=opt.open(dir.join("owner.lock"))?;fs2::FileExt::try_lock_exclusive(&owner)?;
+        Self::open_locked(dir,account,products,owner,false)
+    }
+    fn open_locked(dir:&Path,account:u64,products:[u64;2],owner:File,inspect_dirty:bool)->io::Result<Self>{
         let dir_handle=File::open(dir)?;
         #[cfg(feature="testnet-execution")]
-        if dir.join(RAM_SESSION_FENCE).try_exists()?{return Err(err("RAM-first session requires read-only exchange recovery; do not reset journal"))}
+        if !inspect_dirty&&dir.join(RAM_SESSION_FENCE).try_exists()?{return Err(err("RAM-first session requires read-only exchange recovery; do not reset journal"))}
+        #[cfg(not(feature="testnet-execution"))]let _=inspect_dirty;
         let mut seqs=Vec::new();let mut intents=HashSet::new();let mut submissions=HashSet::new();
         for entry in fs::read_dir(dir)?{
             let entry=entry?;let name=entry.file_name().into_string().map_err(|_|err("invalid journal filename"))?;
             if !entry.file_type()?.is_file(){return Err(err("non-file in private journal"))}
             if name=="owner.lock"{continue}
+            #[cfg(feature="testnet-execution")]
+            if inspect_dirty&&name==RAM_SESSION_FENCE{continue}
             if let Some(s)=name.strip_suffix(".state.json"){
                 let n=s.parse::<u64>().map_err(|_|err("invalid sequence"))?;
                 if name!=filename(n){return Err(err("noncanonical sequence"))}seqs.push(n);
@@ -196,7 +282,8 @@ impl DurableRuntime{
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending,#[cfg(feature="testnet-execution")] ram_first:false,#[cfg(feature="testnet-execution")] volatile:[None,None]};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending,#[cfg(feature="testnet-execution")] ram_first:false,#[cfg(feature="testnet-execution")] volatile:[None,None],#[cfg(feature="testnet-execution")] journal_worker:None,#[cfg(feature="testnet-execution")] pending_record_seq:[0;2]};
+        if fresh&&inspect_dirty{return Err(err("missing recovery journal"))}
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
@@ -206,7 +293,7 @@ impl DurableRuntime{
     // Startup fence is durable once per session, never on the order hot path.
     // An unexpected shutdown requires operator-assisted read-only recovery.
     #[cfg(feature="testnet-execution")]
-    pub(crate) fn start_ram_session(&mut self)->io::Result<()>{
+    pub(crate) fn start_ram_session(&mut self,notify:Option<std::sync::Arc<tokio::sync::Notify>>)->io::Result<()>{
         self.healthy()?;
         if self.ram_first||self.runtime.demo.iter().any(|l|l.pending.is_some()||l.owned!=0||l.halted)||
             self.deferred.iter().any(|q|!q.is_empty())||self.flat_check_pending.iter().any(|x|*x){
@@ -217,6 +304,7 @@ impl DurableRuntime{
         let mut f=options.open(self.dir.join(RAM_SESSION_FENCE))?;
         let fence=RamSessionFence{version:1,started_ns:crate::journal::utc_ns()?,account:self.account,products:self.products};
         serde_json::to_writer(&mut f,&fence).map_err(io::Error::other)?;f.sync_all()?;self.dir_handle.sync_all()?;
+        self.journal_worker=Some(JournalWorker::start(self.dir.clone(),self.seq,notify)?);
         self.ram_first=true;Ok(())
     }
     #[cfg(feature="testnet-execution")]
@@ -227,7 +315,72 @@ impl DurableRuntime{
             self.deferred.iter().any(|q|!q.is_empty())||self.flat_check_pending.iter().any(|x|*x)||!self.recovery_ready(){
             return Err(err("RAM-first shutdown requires verified flat state"))
         }
+        if let Some(worker)=&self.journal_worker{worker.flush()?;}
+        drop(self.journal_worker.take());
         fs::remove_file(self.dir.join(RAM_SESSION_FENCE))?;self.dir_handle.sync_all()?;self.ram_first=false;Ok(())
+    }
+    // Only a fully replayed, flat, accounted session can take the bounded
+    // Demo auto-resume path. No missing or partially committed trade is
+    // repaired by guessing at balances, order size or the pre-order state.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn recovery_receipts(&self,started:u64)->io::Result<Vec<(Intent,crate::demo_reconcile::TerminalReceipt,Vec<crate::demo_reconcile::FillReceipt>)>>{
+        self.healthy()?;
+        if self.runtime.demo.iter().any(|l|l.owned!=0||l.pending.is_some()||l.halted)||
+            self.runtime.wallet.reserved()!=0||self.deferred.iter().any(|q|!q.is_empty())||
+            self.flat_check_pending.iter().any(|p|*p){return Err(err("RAM recovery journal not fully reconciled flat"))}
+        use std::collections::BTreeMap;
+        let mut intents=BTreeMap::new();let mut receipts=BTreeMap::new();let mut fills=BTreeMap::new();let mut unsent=HashSet::new();
+        for seq in 0..=self.seq{
+            let r:Record=read(&self.dir.join(filename(seq)))?;let e=&r.event;
+            match e["kind"].as_str(){
+                Some("intent_prepared") if e["admitted_ns"].as_u64().is_some_and(|t|t>=started)=>{
+                    let i=e["asset"].as_u64().filter(|v|*v<2).ok_or_else(||err("invalid recovery asset"))? as usize;
+                    let intent=r.state.demo[i].pending.clone().ok_or_else(||err("missing recovery intent"))?;
+                    if intents.insert(intent.id.clone(),intent).is_some(){return Err(err("duplicate recovery intent"))}
+                }
+                Some("execution_confirmed")=>{
+                    let proof:crate::demo_reconcile::ExecutionProof=serde_json::from_value(e["proof"].clone()).map_err(io::Error::other)?;
+                    let id=proof.receipt.order.id.clone();
+                    if intents.contains_key(&id)&&receipts.insert(id,proof.receipt).is_some(){return Err(err("duplicate recovery receipt"))}
+                }
+                Some("exchange_reconcile") if e["deferred_accounting"]==true=>{
+                    let id=e["evidence"]["order"]["id"].as_str().ok_or_else(||err("missing recovery receipt id"))?;
+                    if intents.contains_key(id){
+                        let rows=serde_json::from_value(e["evidence"]["fills"].clone()).map_err(io::Error::other)?;
+                        if fills.insert(id.to_owned(),rows).is_some(){return Err(err("duplicate recovery fills"))}
+                    }
+                }
+                Some("intent_not_transmitted")=>{
+                    if let Some(id)=e["id"].as_str(){if intents.contains_key(id){unsent.insert(id.to_owned());}}
+                }
+                _=>{}
+            }
+        }
+        let mut expected=Vec::new();
+        for (id,intent) in intents{
+            if unsent.contains(&id){
+                if receipts.contains_key(&id)||fills.contains_key(&id){return Err(err("conflicting unsent receipt"))}
+                continue
+            }
+            let receipt=receipts.remove(&id).ok_or_else(||err("missing recovery terminal receipt"))?;
+            if !receipt.matches(&intent){return Err(err("recovery receipt identity mismatch"))}
+            let rows:Vec<crate::demo_reconcile::FillReceipt>=if receipt.order.filled==0{
+                if fills.contains_key(&id){return Err(err("unexpected zero-fill accounting"))}Vec::new()
+            }else{fills.remove(&id).ok_or_else(||err("missing recovery fill accounting"))?};
+            expected.push((intent,receipt,rows));
+        }
+        Ok(expected)
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn clear_verified_recovery_fence(&mut self,started:u64,checks:u8,now:u64)->io::Result<()>{
+        self.healthy()?;
+        let f:RamSessionFence=read(&self.dir.join(RAM_SESSION_FENCE))?;
+        if self.ram_first||checks!=3||f.started_ns!=started||f.account!=self.account||f.products!=self.products||
+            now<started||now-started<30_000_000_000{return Err(err("RAM recovery confirmation invalid"))}
+        if self.recovery_receipts(started)?.is_empty(){return Err(err("RAM recovery has no positive terminal evidence"))}
+        self.record(json!({"kind":"ram_session_recovered","previous_started_ns":started,"verified_checks":checks,
+            "observed_ns":now,"scope":"testnet_flat_reconciled_history"}))?;
+        fs::remove_file(self.dir.join(RAM_SESSION_FENCE))?;self.dir_handle.sync_all()?;Ok(())
     }
     #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report["post_exit_flat_check_pending"]=json!(self.flat_check_pending);report}
     #[cfg(feature="testnet-execution")] pub(crate) fn last_direct_intents(&self)->[Option<Intent>;2]{self.last_direct_intents.clone()}
@@ -237,7 +390,13 @@ impl DurableRuntime{
         let Some(p)=self.runtime.demo[idx(a)].pending.as_ref()else{return Ok(None)};
         // A pending intent may be old after a restart. Preserve its actual
         // admission time rather than treating the restart as a new order.
-        for seq in (0..=self.seq).rev(){
+        let mut durable_seq=self.seq;
+        #[cfg(feature="testnet-execution")]
+        if let Some(worker)=&self.journal_worker{
+            if !self.pending_record_ready(a){return Err(err("pending intent journal not committed"))}
+            durable_seq=worker.durable();
+        }
+        for seq in (0..=durable_seq).rev(){
             let r:Record=read(&self.dir.join(filename(seq)))?;
             if r.event.get("kind").and_then(Value::as_str)==Some("intent_prepared")&&r.event.get("id").and_then(Value::as_str)==Some(p.id.as_str()){
                 let expiry=r.event.get("valid_until_ns").and_then(Value::as_u64).ok_or_else(||err("missing admission time"))?;
@@ -309,8 +468,21 @@ impl DurableRuntime{
         // Never make a new POST on behalf of a recovered pending intent.
         self.runtime.submit_prepared(a,p,writer,&self.dir).await
     }
-    fn healthy(&self)->io::Result<()>{if self.poisoned{Err(err("journal write failed; stop and recover"))}else{Ok(())}}
-    fn append(&mut self,seq:u64,event:Value)->io::Result<()>{
+    fn healthy(&self)->io::Result<()>{
+        #[cfg(feature="testnet-execution")]
+        if self.journal_worker.as_ref().is_some_and(|w|!w.healthy()){return Err(err("journal worker failed"))}
+        if self.poisoned{Err(err("journal write failed; stop and recover"))}else{Ok(())}
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn poll_journal_health(&self)->io::Result<()>{self.healthy()}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn journal_backlog(&self)->u64{self.journal_worker.as_ref().map_or(0,|w|self.seq.saturating_sub(w.durable()))}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn pending_record_ready(&self,a:Asset)->bool{
+        self.volatile[idx(a)].is_none()&&self.journal_worker.as_ref().map_or(true,|w|w.healthy()&&w.durable()>=self.pending_record_seq[idx(a)])
+    }
+    fn append(&mut self,seq:u64,event:Value)->io::Result<()>{self.append_intent(seq,event,None)}
+    fn append_intent(&mut self,seq:u64,event:Value,intent:Option<Intent>)->io::Result<()>{
         self.healthy()?;
         let result=(||{
             let mut state=State::capture(&self.runtime);
@@ -326,12 +498,10 @@ impl DurableRuntime{
             }
             state.check(self.products)?;
             let r=Record{version:VERSION,seq,account:self.account,products:self.products,state,event};
-            let bytes=serde_json::to_vec(&r).map_err(io::Error::other)?;
-            if bytes.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
-            let mut opt=OpenOptions::new();opt.write(true).create_new(true);
-            #[cfg(unix)]opt.mode(0o600);
-            let mut f=opt.open(self.dir.join(filename(seq)))?;
-            f.write_all(&bytes)?;f.sync_all()?;self.dir_handle.sync_all()?;Ok(())
+            #[cfg(feature="testnet-execution")]
+            if let Some(worker)=&self.journal_worker{return worker.enqueue(r,intent)}
+            if intent.is_some(){return Err(err("RAM journal worker unavailable"))}
+            write_record(&self.dir,&r)
         })();
         match result{Ok(())=>{self.seq=seq;Ok(())},Err(e)=>{self.poisoned=true;self.recovery=[false;2];Err(e)}}
     }
@@ -374,7 +544,7 @@ impl DurableRuntime{
     pub(crate) fn admit_local(&mut self,a:Asset,mut p:Prepared,available:i64,now:u64,deadline:u64)->io::Result<Option<Prepared>>{
         self.healthy()?;let i=idx(a);let intent=&p.intent;let lane=&self.runtime.demo[i];
         p.valid_until_ns=p.valid_until_ns.min(deadline);
-        if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&(!self.deferred[i].is_empty()||self.flat_check_pending[i]))||
+        if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&(!self.deferred[i].is_empty()||self.flat_check_pending[i]||self.journal_backlog()>=16))||
            !valid_id(&intent.id)||self.known_ids.contains(&intent.id)||intent.product_id!=self.products[i]||
            intent.before!=lane.owned||intent.size<=0||intent.size>LOTS||p.valid_until_ns<=now||
            p.valid_until_ns-now>MAX_AGE_NS||p.limit_micro<=0||available<0{return Ok(None)}
@@ -427,13 +597,12 @@ impl DurableRuntime{
         self.healthy()?;let i=idx(a);
         let Some((p,now))=self.volatile[i].take()else{return Ok(())};
         if self.runtime.demo[i].pending.as_ref()!=Some(&p.intent){self.poisoned=true;return Err(err("RAM intent mismatch"))}
-        // persist_intent_file validates ownership and requires no pending.
-        self.runtime.demo[i].pending=None;
-        if let Err(e)=self.runtime.demo[i].persist_intent_file(p.intent.clone(),&self.dir){
-            self.poisoned=true;self.invalidate_recovery();return Err(e)
-        }
+        // Already reserved and identity checked in RAM. Enqueue the intent
+        // file and its exact state snapshot as one ordered worker command.
+        let next=self.seq.checked_add(1).ok_or_else(||err("journal sequence overflow"))?;
         self.last_direct_intents[i]=Some(p.intent.clone());
-        self.record(json!({"kind":"intent_prepared","asset":i,"id":p.intent.id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now,"admission":"ram_first_post_returned"}))
+        self.append_intent(next,json!({"kind":"intent_prepared","asset":i,"id":p.intent.id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now,"admission":"ram_first_post_returned"}),Some(p.intent))?;
+        self.pending_record_seq[i]=next;Ok(())
     }
     // Only a durable, explicit before-POST terminal marker proves that no
     // order was sent. A timeout, missing file or missing exchange order does not.
@@ -621,7 +790,7 @@ impl DurableRuntime{
     #[cfg(feature="testnet-execution")]
     #[test]fn ram_admission_does_not_write_and_other_lane_commit_masks_volatile_state(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
-        s.start_ram_session().unwrap();
+        s.start_ram_session(None).unwrap();
         let before=fs::read_dir(&d).unwrap().count();let seq=s.seq;
         let make=|a:Asset,id:&str|{
             let e=ev(a,T,0);let i=Intent{id:id.into(),product_id:e.product.id,side:Direction::Buy,size:5,reduce_only:false,before:0};
@@ -634,11 +803,15 @@ impl DurableRuntime{
         assert_eq!(fs::read_dir(&d).unwrap().count(),before);assert_eq!(s.seq,seq);
         assert!(s.runtime.demo.iter().all(|l|l.pending.is_some()));
         s.persist_ram_admission(Asset::Eth).unwrap();
+        s.journal_worker.as_ref().unwrap().flush().unwrap();
+        assert!(s.pending_record_ready(Asset::Eth));assert!(!s.pending_record_ready(Asset::Btc));
         let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
         assert!(persisted.state.demo[0].pending.is_none());assert_eq!(persisted.state.wallet.reserved_for(Asset::Btc),0);
         assert!(persisted.state.demo[1].pending.is_some());
         assert!(s.runtime.demo[0].pending.is_some());
         s.persist_ram_admission(Asset::Btc).unwrap();
+        s.journal_worker.as_ref().unwrap().flush().unwrap();
+        assert!(s.pending_record_ready(Asset::Btc));
         let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
         assert!(persisted.state.demo.iter().all(|l|l.pending.is_some()));
         assert!(s.finish_ram_session().is_err());
@@ -649,12 +822,75 @@ impl DurableRuntime{
         fs::remove_dir_all(d).unwrap();
     }
     #[cfg(feature="testnet-execution")]
+    #[test]fn ram_journal_disk_failure_retains_fence_and_stops_admissions(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session(None).unwrap();
+        let a=Asset::Btc;let e=ev(a,T,0);
+        let i=Intent{id:"worker-failure".into(),product_id:e.product.id,side:Direction::Buy,size:5,reduce_only:false,before:0};
+        let p=e.product.prepare(&i,e.quote,T,SHARED_CAPITAL_MICRO).unwrap();
+        assert!(s.admit_local(a,p,SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_some());
+        // Occupy the target sequence with a conflicting file. The worker
+        // must not overwrite it or release the startup recovery fence.
+        fs::write(d.join(filename(s.seq+1)),b"conflict").unwrap();
+        s.persist_ram_admission(a).unwrap();
+        assert!(s.journal_worker.as_ref().unwrap().flush().is_err());
+        assert!(s.poll_journal_health().is_err());assert!(!s.pending_record_ready(a));
+        drop(s);assert!(d.join(RAM_SESSION_FENCE).exists());assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
     #[test]fn ram_fence_releases_only_after_verified_flat_shutdown(){
-        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session().unwrap();
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session(None).unwrap();
         assert!(s.finish_ram_session().is_err());
         for a in [Asset::Btc,Asset::Eth]{assert!(s.observe_recovery(a,0,true,T,T).unwrap());}
         s.finish_ram_session().unwrap();drop(s);
         assert!(DurableRuntime::open(&d,42,[12,13]).is_ok());fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn dirty_ram_session_replays_completed_roundtrip_and_preserves_fence_until_verified(){
+        use crate::demo_reconcile::{ExecutionProof,TerminalReceipt,OrderDiagnostics,FillReceipt};
+        let d=dir();let a=Asset::Btc;
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session(None).unwrap();
+        let fence:RamSessionFence=read(&d.join(RAM_SESSION_FENCE)).unwrap();
+        let t=fence.started_ns+1;
+        for (offset,side,before,reduce_only,oid,price) in [
+            (0,Direction::Buy,0,false,77,5_000_000_000_000i64),
+            (1_000_000,Direction::Sell,5,true,78,5_020_000_000_000i64)]{
+            let now=t+offset;let e=ev(a,now,before);
+            let i=Intent{id:format!("recovery-{}",oid),product_id:12,side,size:5,reduce_only,before};
+            let p=e.product.prepare(&i,e.quote,now,SHARED_CAPITAL_MICRO).unwrap();
+            assert!(s.admit_local(a,p,SHARED_CAPITAL_MICRO,now,now+MAX_AGE_NS).unwrap().is_some());
+            s.persist_ram_admission(a).unwrap();
+            let proof=ExecutionProof{receipt:TerminalReceipt{order:OrderEvidence{id:i.id.clone(),product_id:12,side,size:5,filled:5,reduce_only,terminal:Terminal::Filled},
+                exchange_order_id:oid,diagnostics:OrderDiagnostics::default()},actual_lots:if reduce_only{0}else{5},observed_ns:now+1,zero_fills_verified:false};
+            assert_eq!(s.confirm_execution(a,&proof,now/1000-1000,now+1).unwrap(),Outcome::Reconciled);
+            let deferred=s.deferred_front(a).unwrap();
+            let fill=FillReceipt{id:format!("fill-{}",oid),lots:5,price_e8:price,commission_e8:10_000_000,created_at:"mock".into()};
+            assert!(s.complete_deferred(a,&deferred,&[fill]).unwrap());
+            if reduce_only{assert!(s.post_exit_flat_verified(a,now,now+1).unwrap());}
+        }
+        // Simulated interrupted session: worker drains, but no clean shutdown.
+        drop(s);assert!(d.join(RAM_SESSION_FENCE).exists());
+        let inspected=inspect_ram_fence(&d).unwrap();
+        let mut recovered=inspected.replay(&d).unwrap();
+        assert_eq!(recovered.recovery_receipts(fence.started_ns).unwrap().len(),2);
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+        assert!(recovered.clear_verified_recovery_fence(fence.started_ns,2,fence.started_ns+31*T).is_err());
+        assert!(recovered.clear_verified_recovery_fence(fence.started_ns,3,fence.started_ns+29*T).is_err());
+        assert!(d.join(RAM_SESSION_FENCE).exists());
+        recovered.clear_verified_recovery_fence(fence.started_ns,3,fence.started_ns+31*T).unwrap();
+        assert!(!d.join(RAM_SESSION_FENCE).exists());
+        drop(recovered);let reopened=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert_eq!(reopened.accounting_report()["assets"][0]["closed_receipt_pairs"],1);
+        assert_eq!(reopened.runtime.demo[0].owned,0);drop(reopened);fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn dirty_empty_session_cannot_prove_no_unjournaled_post(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        s.start_ram_session(None).unwrap();let f:RamSessionFence=read(&d.join(RAM_SESSION_FENCE)).unwrap();
+        drop(s);let mut s=inspect_ram_fence(&d).unwrap().replay(&d).unwrap();
+        assert!(s.recovery_receipts(f.started_ns).unwrap().is_empty());
+        assert!(s.clear_verified_recovery_fence(f.started_ns,3,f.started_ns+31*T).is_err());
+        drop(s);assert!(d.join(RAM_SESSION_FENCE).exists());fs::remove_dir_all(d).unwrap();
     }
     #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();

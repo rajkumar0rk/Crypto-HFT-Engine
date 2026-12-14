@@ -26,6 +26,87 @@ fn product(v:&Value,a:Asset)->R<Product>{
     let fee_gst_ppm=u32::try_from((fee*118+99)/100)?;
     Ok(Product{asset:a,id,tick_micro,maintenance_ppm,fee_gst_ppm})
 }
+// Bounded, explicitly enabled Demo-only auto-recovery. The cooldown and
+// repeated complete history observations are a testnet operating policy,
+// not mathematical proof against indefinitely delayed exchange responses.
+// Unknown, unjournaled or partial trades never qualify for this path.
+pub(crate) async fn recover_reconciled_ram_session(dir:&Path)->R<DurableRuntime>{
+    if std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET)||
+        std::env::var("HFT_DEMO_RAM_FIRST").as_deref()!=Ok("YES")||
+        std::env::var("HFT_DEMO_RAM_AUTO_RECOVER").as_deref()!=Ok("YES"){
+        return Err("RAM-first session requires read-only exchange recovery; do not reset journal".into())
+    }
+    let inspection=crate::leadlag_store::inspect_ram_fence(dir)?;
+    let started=inspection.fence.started_ns;let identity=(inspection.fence.account,inspection.fence.products);
+    let mut state=inspection.replay(dir)?;
+    let expected=state.recovery_receipts(started)?;
+    // Do not use an empty result as evidence that an unjournaled POST
+    // never reached the exchange. Require positive terminal evidence.
+    if expected.is_empty(){return Err("RAM recovery has no positive terminal evidence".into())}
+    let reader=Reader::connect().await?;
+    if reader.identity()!=identity{return Err("RAM recovery exchange identity mismatch".into())}
+    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    let begin=started/1000;
+    for _ in 0..3{
+        let end=crate::journal::utc_ns()?/1000;
+        let query=format!("?product_ids={},{}&start_time={}&end_time={}&page_size=50",identity.1[0],identity.1[1],begin,end);
+        let (orders,fills)=tokio::try_join!(
+            demo_reconcile::all(&reader.transport,"/v2/orders/history",&query),
+            demo_reconcile::all(&reader.transport,"/v2/fills",&query)
+        )?;
+        verify_recovery_history(&orders,&fills,identity.0,identity.1,&expected)?;
+        reader.idle_flat_snapshot().await?;
+        reader.config_snapshot().await?;
+        reader.wallet_snapshot().await?;
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    state.clear_verified_recovery_fence(started,3,crate::journal::utc_ns()?)?;
+    crate::demo_diagnostics::emit("ram_session_recovered",json!({"checks":3,"cooldown_seconds":30,"terminal_receipts":expected.len(),"scope":"testnet_flat_reconciled_history"}));
+    Ok(state)
+}
+fn verify_recovery_history(orders:&[Value],fills:&[Value],account:u64,products:[u64;2],
+    expected:&[(crate::leadlag_execution::Intent,demo_reconcile::TerminalReceipt,Vec<demo_reconcile::FillReceipt>)])->R<()>{
+    let local=expected.iter().map(|(i,_,_)|i.id.clone()).collect::<std::collections::HashSet<_>>();
+    let (matched,unmatched,unattributed,unmatched_fills)=inspect_history(orders,fills,account,products,&local)?;
+    if expected.is_empty()||local.len()!=expected.len()||matched!=expected.len()||unmatched!=0||unattributed!=0||unmatched_fills!=0{
+        return Err("RAM recovery history not fully matched".into())
+    }
+    for (i,receipt,local_fills) in expected{
+        let row=orders.iter().find(|o|o["client_order_id"].as_str()==Some(i.id.as_str())).ok_or("RAM recovery terminal order missing")?;
+        let a=if i.product_id==products[0]{Asset::Btc}else if i.product_id==products[1]{Asset::Eth}else{return Err("RAM recovery product mismatch".into())};
+        let actual=demo_reconcile::terminal_receipt(&json!({"success":true,"result":row}),i,account,a)?;
+        if actual.exchange_order_id!=receipt.exchange_order_id||serde_json::to_value(&actual.order)?!=serde_json::to_value(&receipt.order)?{
+            return Err("RAM recovery terminal order mismatch".into())
+        }
+        let mut exchange_fills=demo_reconcile::fills(fills,i,&actual.order,actual.exchange_order_id,a)?;
+        let mut local_fills=local_fills.clone();
+        exchange_fills.sort_by(|a,b|a.id.cmp(&b.id));local_fills.sort_by(|a,b|a.id.cmp(&b.id));
+        if serde_json::to_value(exchange_fills)?!=serde_json::to_value(local_fills)?{
+            return Err("RAM recovery fill history mismatch".into())
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+#[test]
+fn ram_auto_resume_requires_exact_positive_terminal_and_fill_history(){
+    use crate::leadlag_execution::{Intent,Direction};
+    let i=Intent{id:"known".into(),product_id:12,side:Direction::Buy,size:5,reduce_only:false,before:0};
+    let row=json!({"id":77,"user_id":42,"product_id":12,"product_symbol":"BTCUSD","client_order_id":"known",
+        "state":"closed","side":"buy","size":5,"unfilled_size":0,"reduce_only":false});
+    let f=json!({"id":"f77","order_id":77,"product_id":12,"product_symbol":"BTCUSD","side":"buy",
+        "fill_type":"normal","settling_asset_symbol":"USD","size":5,"commission":"0.10","price":"50000.00","created_at":"mock"});
+    let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":row}),&i,42,Asset::Btc).unwrap();
+    let legs=demo_reconcile::fills(&[f.clone()],&i,&receipt.order,77,Asset::Btc).unwrap();
+    let expected=[(i,receipt,legs)];
+    assert!(verify_recovery_history(&[row.clone()],&[f.clone()],42,[12,13],&expected).is_ok());
+    assert!(verify_recovery_history(&[],&[],42,[12,13],&[]).is_err());
+    assert!(verify_recovery_history(&[row.clone()],&[],42,[12,13],&expected).is_err());
+    let mut foreign=row.clone();foreign["client_order_id"]=json!("lost");foreign["id"]=json!(88);
+    assert!(verify_recovery_history(&[row.clone(),foreign],&[f.clone()],42,[12,13],&expected).is_err());
+    let mut changed=f;changed["commission"]=json!("0.20");
+    assert!(verify_recovery_history(&[row],&[changed],42,[12,13],&expected).is_err());
+}
 // Read-only crash diagnostic; a clean-looking snapshot is NOT proof that a
 // timed-out order cannot appear later. This command never clears the fence.
 pub async fn inspect_ram_recovery(dir:&Path)->R<Value>{
@@ -43,7 +124,9 @@ pub async fn inspect_ram_recovery(dir:&Path)->R<Value>{
     )?;
     let after=reader.risk_snapshot(false).await?;
     let (matched,unmatched,unattributed,unmatched_fills)=inspect_history(&orders,&fills,f.account,f.products,&inspection.intent_ids)?;
+    let recovered=reconstruct_missing_receipts(&orders,&fills,f.account,f.products,&inspection.intent_ids,f.started_ns);
     Ok(json!({"mode":"ram_first_recovery_read_only","fence_retained":true,"orders_enabled":false,
+        "reconstructed_missing_terminal_receipts":recovered,
         "history_window_start_us":begin,"history_window_end_us":end,"history_rows":orders.len(),"fill_rows":fills.len(),
         "history_with_local_intent_file":matched,"history_without_local_intent_file":unmatched,
         "history_without_client_id":unattributed,"fills_without_matching_local_intent_history":unmatched_fills,
@@ -51,6 +134,56 @@ pub async fn inspect_ram_recovery(dir:&Path)->R<Value>{
         "active_orders_before":before.2.map(|id|id.is_some()),"active_orders_after":after.2.map(|id|id.is_some()),
         "position_snapshot_stable":before.0==after.0&&before.2==after.2,
         "automatic_rearm":false,"reason":"manual_evidence_reconciliation_required"}))
+}
+// Read-only reconstruction of individual terminal receipts absent from the
+// local intent files. Never infer the position before an exit from a receipt.
+// Native stops, non-IOC orders, partial evidence and unknown namespaces stay
+// unresolved. The reconstructed records do not authorize new orders.
+fn reconstruct_missing_receipts(orders:&[Value],fills:&[Value],account:u64,products:[u64;2],
+    local:&std::collections::HashSet<String>,started:u64)->Vec<Value>{
+    use crate::leadlag_execution::{Intent,Direction};
+    let mut out=Vec::new();
+    for row in orders{
+        let Some(e)=crate::demo_order::terminal_evidence(row)else{continue};
+        if local.contains(&e.id)||row["time_in_force"]!="ioc"||row["order_type"]!="limit_order"{continue}
+        let Some(i)=products.iter().position(|p|*p==e.product_id)else{continue};
+        let a=[Asset::Btc,Asset::Eth][i];
+        let Some(id)=e.id.strip_prefix("hft-")else{continue};
+        let id=id.strip_suffix("-r").unwrap_or(id);
+        let Some((ts,lane))=id.split_once('-')else{continue};
+        if ts.len()!=16||lane!=i.to_string(){continue}
+        let Ok(t)=u64::from_str_radix(ts,16)else{continue};
+        if t<started{continue}
+        // 'before' is intentionally a placeholder here: terminal_receipt
+        // and fills verify identity/quantity only, not owned position.
+        let intent=Intent{id:e.id.clone(),product_id:e.product_id,side:e.side,size:e.size,reduce_only:e.reduce_only,before:0};
+        let Ok(receipt)=demo_reconcile::terminal_receipt(&json!({"success":true,"result":row}),&intent,account,a)else{continue};
+        let Ok(legs)=demo_reconcile::fills(fills,&intent,&receipt.order,receipt.exchange_order_id,a)else{continue};
+        let delta=if intent.side==Direction::Buy{e.filled}else{-e.filled};
+        out.push(json!({"asset":if i==0{"BTC"}else{"ETH"},"client_order_id":intent.id,
+            "exchange_order_id":receipt.exchange_order_id,"reduce_only":intent.reduce_only,
+            "terminal_order":receipt.order,"fills":legs,"signed_filled_lots":delta,
+            "position_before_verified":false,"journal_restored":false}));
+    }
+    out
+}
+#[cfg(test)]
+#[test]
+fn ram_recovery_reconstructs_terminal_missing_receipt_but_not_unproven_fills(){
+    let t=1_795_000_000_000_000_000u64;
+    let id=format!("hft-{:016x}-0",t);
+    let order=json!({"id":77,"user_id":42,"product_id":12,"product_symbol":"BTCUSD",
+        "client_order_id":id,"time_in_force":"ioc","order_type":"limit_order",
+        "state":"closed","side":"buy","size":5,"unfilled_size":0,"reduce_only":false});
+    let fill=json!({"id":"f77","order_id":77,"product_id":12,"product_symbol":"BTCUSD","side":"buy",
+        "fill_type":"normal","settling_asset_symbol":"USD","size":5,"commission":"0.10",
+        "price":"50000.00","created_at":"mock"});
+    let local=std::collections::HashSet::new();
+    let r=reconstruct_missing_receipts(&[order.clone()],&[fill.clone()],42,[12,13],&local,t);
+    assert_eq!(r.len(),1);assert_eq!(r[0]["signed_filled_lots"],5);assert_eq!(r[0]["journal_restored"],false);
+    assert!(reconstruct_missing_receipts(&[order.clone()],&[],42,[12,13],&local,t).is_empty());
+    assert!(reconstruct_missing_receipts(&[order.clone()],&[fill.clone()],43,[12,13],&local,t).is_empty());
+    assert!(reconstruct_missing_receipts(&[order],&[fill],42,[12,13],&local,t+1).is_empty());
 }
 fn inspect_history(orders:&[Value],fills:&[Value],account:u64,products:[u64;2],local:&std::collections::HashSet<String>)->R<(usize,usize,usize,usize)>{
     let num=|v:&Value|v.as_u64().or_else(||v.as_str()?.parse().ok());

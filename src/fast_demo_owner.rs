@@ -199,16 +199,25 @@ impl FastOwner{
         let reader=Reader::connect_fast(dir).await?;
         let (account,products)=reader.identity();
         let writer=DemoWriter::connect_fast((account,products)).await?;
-        let mut state=DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
-            match e.kind(){std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),_=>e.into()}
-        })?;
+        let mut state=if dir.join("ram-first-session.pending").try_exists()?{
+            // Explicit testnet opt-in; recovered state retains its exclusive
+            // owner lock. Normal startup still verifies the new session.
+            let recovered=crate::demo_recovery::recover_reconciled_ram_session(dir).await?;
+            if recovered.account_identity()!=account||recovered.product_ids()!=products{return Err("RAM recovery exchange identity mismatch".into())}
+            recovered
+        }else{
+            DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
+                match e.kind(){std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),_=>e.into()}
+            })?
+        };
         // Opt-in testnet experiment; default runtime is unchanged.
-        if std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES"){state.start_ram_session()?;}
+        let completion=Arc::new(Notify::new());
+        if std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES"){state.start_ram_session(Some(completion.clone()))?;}
         let ram_startup_verified=!state.ram_first();
         let now=Instant::now();
         let ioc_retry=state.last_direct_intents().map(IocRetry::restored);
         Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),ram_startup_verified,
-            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],unprotected_exit:[false;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion,ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],unprotected_exit:[false;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
@@ -253,7 +262,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"immutable_direct_ticket":true,"intent_reread_before_post":false,"batched_intent_state_directory_sync":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"ready_exit_prioritized_over_accounting_commit":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":!self.state.ram_first(),"ram_first_experimental":self.state.ram_first(),"ram_startup_verified":self.ram_startup_verified,"dirty_restart_requires_read_only_recovery":self.state.ram_first()});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"immutable_direct_ticket":true,"intent_reread_before_post":false,"batched_intent_state_directory_sync":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"ready_exit_prioritized_over_accounting_commit":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":!self.state.ram_first(),"ram_first_experimental":self.state.ram_first(),"state_journal_background_worker":self.state.ram_first(),"state_journal_backlog":self.state.journal_backlog(),"ram_startup_verified":self.ram_startup_verified,"dirty_restart_requires_read_only_recovery":self.state.ram_first()});
         report["local_latency_ns"]=json!({"clock":"monotonic Instant; measured intervals include instrumentation overhead","demo_ipc_refresh_ns":crate::signal_ipc::DEMO_REFRESH_NS,"assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"signal_evaluation":m.signal_eval_ns[i].report_ns(),"payload_build":m.payload_build_ns[i].report_ns(),"durable_admission":m.admission_ns[i].report_ns(),"submit_task":m.post_task_ns[i].report_ns(),"reconciliation_task":m.reconcile_task_ns[i].report_ns()})})});
         report["execution_matched_paper"]=self.audit.report();
         report
@@ -312,6 +321,7 @@ impl FastOwner{
     /// One small event-loop turn. Network tasks are local, independently
     /// polled by Tokio, and never mutate the durable coordinator directly.
     pub async fn drive(&mut self,latest:&watch::Receiver<Latest>,private:&watch::Receiver<Status>)->R<Cycle>{
+        self.state.poll_journal_health()?;
         let now=crate::journal::utc_ns()?;let ep=epoch(*private.borrow());
         if self.last_epoch!=Some(ep){
             self.invalidate();self.last_epoch=Some(ep);
@@ -323,7 +333,7 @@ impl FastOwner{
                 // Never inspect an audit being written by a POST task.
                 // Only an idle reconciler with an actual terminal hint needs
                 // to read durable identity evidence; normal ticks do not.
-                if self.posts[i].is_none()&&self.rec[i].is_none()&&self.retry[i]>Instant::now(){
+                if self.posts[i].is_none()&&self.rec[i].is_none()&&self.state.pending_record_ready(ASSETS[i])&&self.retry[i]>Instant::now(){
                     if let (Some(intent),Some(h))=(self.state.runtime().demo[i].pending.as_ref(),ws.terminal_wakeup(i,crate::status::unix_ms())){
                         let a=ASSETS[i];
                         let ack=self.state.pending_ack_id(a)?;
@@ -391,7 +401,7 @@ impl FastOwner{
                 println!("DEMO_STAGE asset={} stage=reconcile elapsed_ms={} pending={}",label(a),self.metrics.reconcile_ms[i],self.state.runtime().demo[i].pending.is_some());
             }
             if self.state.runtime().demo[i].halted{return Ok(Cycle::Halted)}
-            if self.posts[i].is_none()&&self.rec[i].is_none()&&Instant::now()>=self.retry[i]&&self.state.runtime().demo[i].pending.is_some(){
+            if self.posts[i].is_none()&&self.rec[i].is_none()&&self.state.pending_record_ready(a)&&Instant::now()>=self.retry[i]&&self.state.runtime().demo[i].pending.is_some(){
                 if self.state.clear_proven_unsent(a)?{self.audit.unsent(i,crate::journal::utc_ns()?);self.metrics.not_sent[i]+=1;reconciled=true;self.invalidate();continue}
                 if self.reader.known_product(a).is_none(){continue}
                 let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
