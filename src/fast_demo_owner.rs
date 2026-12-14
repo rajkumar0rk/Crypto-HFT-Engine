@@ -183,7 +183,7 @@ struct Metrics{
     snapshot_latency:Window,prepare_latency:[Window;2],persist_latency:[Window;2],post_latency:[Window;2],reconcile_latency:[Window;2],budget_rejected:[u64;2],
 }
 pub struct FastOwner{
-    state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,
+    state:DurableRuntime,reader:Rc<Reader>,writer:Rc<DemoWriter>,ram_startup_verified:bool,
     cache:Option<Snapshot>,local:[Option<Snapshot>;2],parts:[Option<TimedPart>;5],refresh:[Option<JoinHandle<R<TimedPart>>>;5],
     posts:[Option<(Instant,JoinHandle<(R<Submission>,GuardTrace,PostTiming)>)>;2],
     audit:Audit,completion:Arc<Notify>,ioc_retry:[IocRetry;2],
@@ -199,20 +199,33 @@ impl FastOwner{
         let reader=Reader::connect_fast(dir).await?;
         let (account,products)=reader.identity();
         let writer=DemoWriter::connect_fast((account,products)).await?;
-        let state=DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
+        let mut state=DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
             match e.kind(){std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),_=>e.into()}
         })?;
+        // Opt-in testnet experiment; default runtime is unchanged.
+        if std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES"){state.start_ram_session()?;}
+        let ram_startup_verified=!state.ram_first();
         let now=Instant::now();
         let ioc_retry=state.last_direct_intents().map(IocRetry::restored);
-        Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),
+        Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),ram_startup_verified,
             cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],unprotected_exit:[false;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
+    pub async fn finish_ram_session(&mut self)->R<()>{
+        if !self.state.ram_first(){return Ok(())}
+        if self.posts.iter().any(Option::is_some)||self.rec.iter().any(Option::is_some)||self.accounting_tasks.iter().any(Option::is_some){
+            return Err("RAM-first shutdown has outstanding work; recovery fence retained".into())
+        }
+        self.reader.idle_flat_snapshot().await?;
+        let now=crate::journal::utc_ns()?;
+        for a in ASSETS{self.state.observe_recovery(a,0,true,now,now)?;}
+        self.state.finish_ram_session()?;Ok(())
+    }
     pub fn completion_notify(&self)->Arc<Notify>{self.completion.clone()}
     pub fn product(&self,a:Asset)->Option<Product>{self.reader.known_product(a)}
     pub fn product_ready(&self)->[bool;2]{self.reader.startup_ready()}
-    pub fn lane_permits(&self)->[bool;2]{let ready=self.product_ready();[0,1].map(|i|ready[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none()&&(self.state.runtime().demo[i].owned!=0||(self.state.deferred_count(ASSETS[i])==0&&!self.state.flat_check_pending(ASSETS[i]))))}
+    pub fn lane_permits(&self)->[bool;2]{if !self.ram_startup_verified{return [false;2]}let ready=self.product_ready();[0,1].map(|i|ready[i]&&!self.state.runtime().demo[i].halted&&self.state.runtime().demo[i].pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none()&&(self.state.runtime().demo[i].owned!=0||(self.state.deferred_count(ASSETS[i])==0&&!self.state.flat_check_pending(ASSETS[i]))))}
     pub fn paper_settings(&self)->([Option<Product>;2],[Option<u64>;2]){
         let ready=self.product_ready();
         (ASSETS.map(|a|if ready[index(a)]{self.product(a)}else{None}),[0,1].map(|i|self.metrics.post_latency[i].percentile(50)))
@@ -240,7 +253,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"immutable_direct_ticket":true,"intent_reread_before_post":false,"batched_intent_state_directory_sync":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"ready_exit_prioritized_over_accounting_commit":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"immutable_direct_ticket":true,"intent_reread_before_post":false,"batched_intent_state_directory_sync":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"ready_exit_prioritized_over_accounting_commit":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":!self.state.ram_first(),"ram_first_experimental":self.state.ram_first(),"ram_startup_verified":self.ram_startup_verified,"dirty_restart_requires_read_only_recovery":self.state.ram_first()});
         report["local_latency_ns"]=json!({"clock":"monotonic Instant; measured intervals include instrumentation overhead","demo_ipc_refresh_ns":crate::signal_ipc::DEMO_REFRESH_NS,"assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"signal_evaluation":m.signal_eval_ns[i].report_ns(),"payload_build":m.payload_build_ns[i].report_ns(),"durable_admission":m.admission_ns[i].report_ns(),"submit_task":m.post_task_ns[i].report_ns(),"reconciliation_task":m.reconcile_task_ns[i].report_ns()})})});
         report["execution_matched_paper"]=self.audit.report();
         report
@@ -329,6 +342,7 @@ impl FastOwner{
             let i=index(a);
             if self.posts[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
                 let (start,h)=self.posts[i].take().unwrap();let (result,trace,timing)=h.await?;
+                self.state.persist_ram_admission(a)?;
                 let elapsed=start.elapsed();
                 self.metrics.post_ack_ms[i]=elapsed.as_millis() as u64;
                 self.metrics.post_task_ns[i].push(elapsed.as_nanos().min(u64::MAX as u128) as u64);
@@ -484,6 +498,8 @@ impl FastOwner{
             }
             if !safe{self.invalidate();}
         }
+        if !self.ram_startup_verified&&self.cache.is_some()&&self.state.recovery_ready()&&
+            self.reader.startup_ready()==[true;2]{self.ram_startup_verified=true;}
         let tick=Instant::now();let elapsed=tick.duration_since(self.last_ready_sample).as_nanos().min(u64::MAX as u128) as u64;
         self.observed_ns=self.observed_ns.saturating_add(elapsed);if self.previous_ready{self.ready_ns=self.ready_ns.saturating_add(elapsed);}
         self.previous_ready=self.cache.is_some();self.last_ready_sample=tick;
@@ -512,6 +528,7 @@ impl FastOwner{
             self.last_actions[i]=next;
             self.ioc_retry[i].observe(next,production[i].is_some(),lane.pending.is_some());
             if next==Action::Hold{continue}
+            if !self.ram_startup_verified{self.audit.block(i,now,"ram_first_waiting_for_startup_recovery");continue}
             if !self.reader.startup_ready()[i]{self.audit.block(i,now,"product_lane_uninitialized");continue}
             // Only this asset's unresolved order blocks this asset. BTC and
             // ETH continue to submit/verify in independent network tasks.
