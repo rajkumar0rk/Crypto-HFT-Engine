@@ -104,3 +104,5 @@ jobs:
           verify_running_snapshot
           printf 'PRODUCTION_CANDIDATE_STAGED_NO_ACTIVATION %s\n' "$commit"
           REMOTE
+
+# Deployment trigger: stage the tested BTC candidate on VPS without activating order writes.
