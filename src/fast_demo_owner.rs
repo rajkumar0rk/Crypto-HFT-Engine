@@ -199,9 +199,17 @@ impl FastOwner{
         let reader=Reader::connect_fast(dir).await?;
         let (account,products)=reader.identity();
         let writer=DemoWriter::connect_fast((account,products)).await?;
-        let mut state=DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
-            match e.kind(){std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),_=>e.into()}
-        })?;
+        let mut state=if dir.join("ram-first-session.pending").try_exists()?{
+            // Explicit testnet opt-in; recovered state retains its exclusive
+            // owner lock. Normal startup still verifies the new session.
+            let recovered=crate::demo_recovery::recover_reconciled_ram_session(dir).await?;
+            if recovered.account_identity()!=account||recovered.product_ids()!=products{return Err("RAM recovery exchange identity mismatch".into())}
+            recovered
+        }else{
+            DurableRuntime::open(dir,account,products).map_err(|e|->Box<dyn std::error::Error>{
+                match e.kind(){std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),_=>e.into()}
+            })?
+        };
         // Opt-in testnet experiment; default runtime is unchanged.
         let completion=Arc::new(Notify::new());
         if std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES"){state.start_ram_session(Some(completion.clone()))?;}
