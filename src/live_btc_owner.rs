@@ -638,6 +638,72 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         r.observe(t+Duration::from_secs(50),true);assert!(r.permits(0));
         assert!(RestartRecovery::new(t,false).permits(0));
     }
+    // Offline Live parity exercise. Uses the real Live state/payload and
+    // journal worker, but the transport is exclusively a mock. There is no
+    // production route, environment flag or credential access in this test.
+    #[tokio::test(flavor="current_thread")]
+    async fn live_ram_first_mock_post_then_disk_worker_then_terminal_verification(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-ram-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();
+        let mut stages=Vec::new();
+        s.begin(&p,sig,t).unwrap();stages.push("ram_duplicate_check");
+        assert!(s.admit(sig,t,product,10_000_000).is_none());
+        // Mock the exchange accepting a request but losing the response.
+        // The live journal must still be at the initial sequence here.
+        let mock_post=|intent:&Intent| {
+            let disk=store.load().unwrap().unwrap();
+            assert!(disk.pending.is_none());assert_eq!(disk.seq,1);
+            assert_eq!(intent.id,p.intent.id);
+            Err::<(),&str>("mock response timeout")
+        };
+        assert!(mock_post(&p.intent).is_err());stages.push("post_returned");
+        // After a response (including timeout), persist the pending identity.
+        store.commit_worker(&mut s).await.unwrap();stages.push("background_journal");
+        drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=store.load().unwrap().unwrap();
+        assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
+        assert!(s.admit(sig,t,product,10_000_000).is_none());
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
+            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
+            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&p.intent,42,Asset::Btc).unwrap();
+        assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
+        s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
+        store.commit_worker(&mut s).await.unwrap();stages.push("post_order_verification");
+        assert_eq!(stages,["ram_duplicate_check","post_returned","background_journal","post_order_verification"]);
+        assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
+        assert_eq!(s.deferred.len(),1);
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    // Demonstrate the exact unresolved crash window rather than treating a
+    // flat-looking journal as evidence that a missing POST never occurred.
+    #[tokio::test(flavor="current_thread")]
+    async fn live_mock_crash_before_post_journal_cannot_recover_intent_from_disk(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-ram-crash-gap-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();
+        s.begin(&p,sig,t).unwrap();
+        let mock_exchange_accepted=p.intent.clone();
+        drop(s);drop(store); // crash before post-return journal
+        let store=Store::open(&d).unwrap();let disk=store.load().unwrap().unwrap();
+        assert!(disk.pending.is_none());assert_eq!(disk.owned,0);
+        assert_eq!(disk.admit(sig,t,product,10_000_000).unwrap().intent.id,mock_exchange_accepted.id);
+        // Reusing the ID without conclusive exchange evidence is not
+        // safe: this test intentionally makes no second mock POST.
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
     #[tokio::test(flavor="current_thread")]
     async fn live_disk_worker_acknowledges_pending_before_reopen_and_rejects_conflicts(){
         let t=1_775_000_000_000_000_000u64;
