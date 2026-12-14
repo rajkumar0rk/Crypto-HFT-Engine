@@ -59,10 +59,19 @@ impl IocRetry{
     }
     fn confirm_terminal(&mut self,o:&crate::leadlag_execution::OrderEvidence,d:Option<&crate::demo_reconcile::OrderDiagnostics>,zero_verified:bool,now:u64){
         self.eligible_until_ns=0;
-        if self.attempts==1&&self.continuous&&self.root.as_deref()==Some(o.id.as_str())
-            &&o.filled==0&&o.terminal==Terminal::Cancelled&&zero_verified
+        let exact=self.root.as_deref().is_some_and(|root|
+            (self.attempts==1&&root==o.id.as_str())||
+            (self.attempts==2&&o.id.strip_suffix("-r")==Some(root)));
+        if exact&&o.filled==0&&o.terminal==Terminal::Cancelled&&zero_verified
             &&d.and_then(|d|d.cancellation_reason.as_deref())==Some("no_match_at_price"){
-            self.eligible_until_ns=now.saturating_add(MAX_AGE_NS);
+            if !self.continuous{
+                // A genuinely new signal episode was observed while the old
+                // IOC was pending. Re-arm only after proven zero fill.
+                // The next fresh observation plans a new unique intent.
+                *self=Self::default();
+            }else if self.attempts==1{
+                self.eligible_until_ns=now.saturating_add(MAX_AGE_NS);
+            }
         }
     }
     fn retry_blocker(&self,now:u64,d:Option<crate::demo_order::DemoQuote>)->Option<&'static str>{
@@ -579,6 +588,26 @@ impl FastOwner{
         let old=Intent{id,product_id:13,side:Direction::Sell,size:5,reduce_only:false,before:0};
         let mut restored=IocRetry::restored(Some(old));restored.observe(Action::OpenShort,true,false);
         assert!(restored.next_id(t+5,1).is_none());restored.observe(Action::Hold,true,false);assert_eq!(restored.attempts,0);
+    }
+    #[test]fn interrupted_episode_rearms_only_after_exact_confirmed_zero_fill(){
+        let t=10_000_000_000;
+        let mut r=IocRetry::default();
+        r.observe(Action::OpenShort,true,false);
+        let id=r.next_id(t,1).unwrap();r.admitted(&id,t);
+        r.observe(Action::Hold,true,true);
+        r.observe(Action::OpenShort,true,true);
+        let mut o=crate::leadlag_execution::OrderEvidence{id:id.clone(),product_id:13,side:Direction::Sell,size:5,filled:0,reduce_only:false,terminal:Terminal::Cancelled};
+        let d=crate::demo_reconcile::OrderDiagnostics{cancellation_reason:Some("no_match_at_price".into()),..Default::default()};
+        r.confirm_terminal(&o,Some(&d),false,t+2);
+        assert_eq!(r.attempts,1);
+        o.id="foreign".into();
+        r.confirm_terminal(&o,Some(&d),true,t+3);
+        assert_eq!(r.attempts,1);
+        o.id=id.clone();
+        r.confirm_terminal(&o,Some(&d),true,t+4);
+        r.observe(Action::OpenShort,true,false);
+        assert_eq!(r.attempts,0);
+        assert_ne!(r.next_id(t+5,1).unwrap(),id);
     }
     #[test]fn evidence_groups_never_mix_epoch_or_extend_oldest_timestamp(){
         let t=10_000_000_000;let ep=(1,2,0,true,true);let p=|part|Some(TimedPart{part,epoch:ep,generation:5,finished:t+100});
