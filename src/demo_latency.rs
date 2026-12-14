@@ -8,6 +8,7 @@ impl Window{
     pub fn push(&mut self,ms:u64){if self.samples.len()==WINDOW{self.samples.pop_front();}self.samples.push_back(ms);self.count=self.count.saturating_add(1);}
     pub fn percentile(&self,p:usize)->Option<u64>{if self.samples.is_empty(){return None}let mut s=self.samples.iter().copied().collect::<Vec<_>>();s.sort_unstable();Some(s[((s.len()*p+99)/100).saturating_sub(1).min(s.len()-1)])}
     pub fn report(&self)->Value{json!({"samples":self.count,"window_samples":self.samples.len(),"p50_ms":self.percentile(50),"p95_ms":self.percentile(95),"p99_ms":self.percentile(99)})}
+    pub fn report_ns(&self)->Value{json!({"samples":self.count,"window_samples":self.samples.len(),"p50_ns":self.percentile(50),"p95_ns":self.percentile(95),"p99_ns":self.percentile(99)})}
 }
 pub(crate) fn route(method:&reqwest::Method,path:&str)->&'static str{
     match (method.as_str(),path){
@@ -56,6 +57,12 @@ pub(crate) fn admission_budget(persist:&Window,post:&Window)->u64{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn ns_report_does_not_round_submillisecond_samples(){
+        let mut w=Window::default();w.push(17);w.push(341);w.push(912);
+        assert_eq!(w.report_ns()["p50_ns"],341);
+        assert_eq!(w.report_ns()["p99_ns"],912);
+        assert!(w.report_ns().get("p50_ms").is_none());
+    }
     #[test]fn bounded_percentiles_and_budget(){let mut w=Window::default();for i in 0..600{w.push(i);}assert_eq!(w.samples.len(),512);assert_eq!(w.percentile(99),Some(594));assert_eq!(w.count,600);assert_eq!(admission_budget(&w,&w),750_000_000);}
     #[test]fn dropped_request_counted_without_path_ids(){let m=HttpMetrics::default();{let _r=m.begin(&reqwest::Method::GET,"/v2/orders/123456");}let r=m.report();assert_eq!(r["order_lookup"]["cancelled"]["samples"],1);assert!(r.get("123456").is_none());}
 }

@@ -12,6 +12,35 @@ use std::{fs::{self,File,OpenOptions},io::{self,Read,Write},path::{Path,PathBuf}
 #[cfg(unix)]use std::os::unix::fs::{OpenOptionsExt,PermissionsExt};
 const MAX_RECORD:u64=1024*1024;
 const VERSION:u32=1;
+#[cfg(feature="testnet-execution")]
+const RAM_SESSION_FENCE:&str="ram-first-session.pending";
+#[cfg(feature="testnet-execution")]
+#[derive(Serialize,Deserialize)]
+pub(crate) struct RamSessionFence{pub version:u32,pub started_ns:u64,pub account:u64,pub products:[u64;2]}
+#[cfg(feature="testnet-execution")]
+pub(crate) struct RamInspection{pub fence:RamSessionFence,pub intent_ids:HashSet<String>,_lock:File}
+#[cfg(feature="testnet-execution")]
+pub(crate) fn inspect_ram_fence(dir:&Path)->io::Result<RamInspection>{
+    // Inspection is mutually exclusive with every execution owner. Never
+    // remove the fence, edit files, or authorize orders from this function.
+    #[cfg(unix)]if fs::symlink_metadata(dir)?.permissions().mode()&0o077!=0{return Err(err("state directory must be private"))}
+    let lock=OpenOptions::new().read(true).write(true).open(dir.join("owner.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let fence:RamSessionFence=read(&dir.join(RAM_SESSION_FENCE))?;
+    let expected=DurableRuntime::existing_identity(dir)?;
+    if fence.version!=1||fence.started_ns==0||fence.started_ns>crate::journal::utc_ns()?||(fence.account,fence.products)!=expected{return Err(err("RAM recovery fence identity invalid"))}
+    let mut intent_ids=HashSet::new();
+    for e in fs::read_dir(dir)?{
+        let e=e?;let name=e.file_name().into_string().map_err(|_|err("invalid journal filename"))?;
+        if let Some(id)=name.strip_suffix(".intent.json"){
+            if !valid_id(id)||!e.file_type()?.is_file(){return Err(err("invalid intent filename"))}
+            let intent:Intent=read(&e.path())?;
+            if intent.id!=id||!fence.products.contains(&intent.product_id){return Err(err("RAM recovery intent identity invalid"))}
+            intent_ids.insert(id.to_owned());
+        }
+    }
+    Ok(RamInspection{fence,intent_ids,_lock:lock})
+}
 fn err(s:&str)->io::Error{io::Error::other(s)}
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
 fn valid_id(s:&str)->bool{!s.is_empty()&&s.len()<=32&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
@@ -52,6 +81,16 @@ fn read<T:serde::de::DeserializeOwned>(p:&Path)->io::Result<T>{
     serde_json::from_slice(&b).map_err(io::Error::other)
 }
 fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
+// Only the durable coordinator can construct this immutable, one-use
+// submission capability. A recovered pending intent cannot obtain one.
+#[cfg(feature="testnet-execution")]
+pub(crate) struct DirectTicket{prepared:Prepared,asset:Asset,account:u64,dir:PathBuf,ram_first:bool}
+#[cfg(feature="testnet-execution")]
+impl DirectTicket{
+    pub(crate) fn prepared(&self)->&Prepared{&self.prepared}
+    pub(crate) fn ram_first(&self)->bool{self.ram_first}
+    pub(crate) fn into_parts(self)->(Prepared,Asset,u64,PathBuf){(self.prepared,self.asset,self.account,self.dir)}
+}
 pub struct DurableRuntime{
     runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
     _owner:File,dir_handle:File,recovery:[bool;2],pending_risk:[bool;2],poisoned:bool,known_ids:HashSet<String>,
@@ -59,6 +98,8 @@ pub struct DurableRuntime{
     #[cfg(feature="testnet-execution")] last_direct_intents:[Option<Intent>;2],
     #[cfg(feature="testnet-execution")] deferred:[std::collections::VecDeque<crate::demo_reconcile::DeferredReceipt>;2],
     #[cfg(feature="testnet-execution")] flat_check_pending:[bool;2],
+    #[cfg(feature="testnet-execution")] ram_first:bool,
+    #[cfg(feature="testnet-execution")] volatile:[Option<(Prepared,u64)>;2],
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
@@ -91,6 +132,8 @@ impl DurableRuntime{
         #[cfg(unix)]opt.mode(0o600);
         let owner=opt.open(dir.join("owner.lock"))?;fs2::FileExt::try_lock_exclusive(&owner)?;
         let dir_handle=File::open(dir)?;
+        #[cfg(feature="testnet-execution")]
+        if dir.join(RAM_SESSION_FENCE).try_exists()?{return Err(err("RAM-first session requires read-only exchange recovery; do not reset journal"))}
         let mut seqs=Vec::new();let mut intents=HashSet::new();let mut submissions=HashSet::new();
         for entry in fs::read_dir(dir)?{
             let entry=entry?;let name=entry.file_name().into_string().map_err(|_|err("invalid journal filename"))?;
@@ -153,11 +196,39 @@ impl DurableRuntime{
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending,#[cfg(feature="testnet-execution")] ram_first:false,#[cfg(feature="testnet-execution")] volatile:[None,None]};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
     pub fn runtime(&self)->&Runtime{&self.runtime}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn ram_first(&self)->bool{self.ram_first}
+    // Startup fence is durable once per session, never on the order hot path.
+    // An unexpected shutdown requires operator-assisted read-only recovery.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn start_ram_session(&mut self)->io::Result<()>{
+        self.healthy()?;
+        if self.ram_first||self.runtime.demo.iter().any(|l|l.pending.is_some()||l.owned!=0||l.halted)||
+            self.deferred.iter().any(|q|!q.is_empty())||self.flat_check_pending.iter().any(|x|*x){
+            return Err(err("RAM-first requires a reconciled flat journal"))
+        }
+        let mut options=OpenOptions::new();options.write(true).create_new(true);
+        #[cfg(unix)]options.mode(0o600);
+        let mut f=options.open(self.dir.join(RAM_SESSION_FENCE))?;
+        let fence=RamSessionFence{version:1,started_ns:crate::journal::utc_ns()?,account:self.account,products:self.products};
+        serde_json::to_writer(&mut f,&fence).map_err(io::Error::other)?;f.sync_all()?;self.dir_handle.sync_all()?;
+        self.ram_first=true;Ok(())
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn finish_ram_session(&mut self)->io::Result<()>{
+        self.healthy()?;
+        if !self.ram_first{return Ok(())}
+        if self.volatile.iter().any(Option::is_some)||self.runtime.demo.iter().any(|l|l.pending.is_some()||l.owned!=0||l.halted)||
+            self.deferred.iter().any(|q|!q.is_empty())||self.flat_check_pending.iter().any(|x|*x)||!self.recovery_ready(){
+            return Err(err("RAM-first shutdown requires verified flat state"))
+        }
+        fs::remove_file(self.dir.join(RAM_SESSION_FENCE))?;self.dir_handle.sync_all()?;self.ram_first=false;Ok(())
+    }
     #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report["post_exit_flat_check_pending"]=json!(self.flat_check_pending);report}
     #[cfg(feature="testnet-execution")] pub(crate) fn last_direct_intents(&self)->[Option<Intent>;2]{self.last_direct_intents.clone()}
     pub fn account_identity(&self)->u64{self.account}
@@ -242,7 +313,18 @@ impl DurableRuntime{
     fn append(&mut self,seq:u64,event:Value)->io::Result<()>{
         self.healthy()?;
         let result=(||{
-            let state=State::capture(&self.runtime);state.check(self.products)?;
+            let mut state=State::capture(&self.runtime);
+            // Never accidentally persist a second lane's unsubmitted intent
+            // while committing a completed lane or background receipt.
+            #[cfg(feature="testnet-execution")]
+            for a in [Asset::Btc,Asset::Eth]{
+                let i=idx(a);
+                if self.volatile[i].is_some(){
+                    state.demo[i].pending=None;
+                    if state.demo[i].owned==0{state.wallet.release_reconciled_flat(a,0,false);}
+                }
+            }
+            state.check(self.products)?;
             let r=Record{version:VERSION,seq,account:self.account,products:self.products,state,event};
             let bytes=serde_json::to_vec(&r).map_err(io::Error::other)?;
             if bytes.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
@@ -308,7 +390,14 @@ impl DurableRuntime{
         }else{
             if p.stop_micro.is_none()||!self.runtime.wallet.reserve(a,p.reserve_micro,available){return Ok(None)}
         }
-        if let Err(e)=self.runtime.demo[i].persist_intent(intent.clone(),&self.dir){
+        if self.ram_first{
+            self.runtime.demo[i].pending=Some(intent.clone());
+            self.known_ids.insert(intent.id.clone());
+            self.volatile[i]=Some((p.clone(),now));
+            return Ok(Some(p))
+        }
+        // Both files are synced before the directory sync in record().
+        if let Err(e)=self.runtime.demo[i].persist_intent_file(intent.clone(),&self.dir){
             self.poisoned=true;self.invalidate_recovery();return Err(e)
         }
         self.known_ids.insert(intent.id.clone());
@@ -319,12 +408,32 @@ impl DurableRuntime{
     // The coordinator owns the journal and reserves collateral synchronously.
     // Network tasks receive only the immutable, already-persisted lane ticket.
     #[cfg(feature="testnet-execution")]
-    pub(crate) fn submission_ticket(&self,a:Asset,p:&Prepared,writer:&crate::demo_writer::DemoWriter)->io::Result<(Lane,PathBuf)>{
+    pub(crate) fn admit_ticket(&mut self,a:Asset,preview:Prepared,available:i64,now:u64,deadline:u64,writer:&crate::demo_writer::DemoWriter)->io::Result<Option<DirectTicket>>{
         self.healthy()?;
+        if writer.identity()!=(self.account,self.products){return Err(err("Demo writer identity mismatch"))}
+        let Some(p)=self.admit_local(a,preview,available,now,deadline)? else{return Ok(None)};
         let l=&self.runtime.demo[idx(a)];
         if l.halted||writer.identity()!=(self.account,self.products)||l.pending.as_ref()!=Some(&p.intent)||
            (!p.intent.reduce_only&&self.runtime.wallet.reserved_for(a)!=p.reserve_micro){return Err(err("invalid prepared submission ticket"))}
-        Ok((l.clone(),self.dir.clone()))
+        // Validate the fully constructed payload exactly once, in the
+        // coordinator. No reread of the just-synced intent on the writer path.
+        crate::demo_writer::validate(&p,l,self.products[idx(a)],p.valid_until_ns).map_err(|_|err("invalid prepared payload"))?;
+        Ok(Some(DirectTicket{prepared:p,asset:a,account:self.account,dir:self.dir.clone(),ram_first:self.ram_first}))
+    }
+    // Commit RAM admission only once the POST future has returned. The
+    // session fence prevents a restart if any of these writes fail or are lost.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn persist_ram_admission(&mut self,a:Asset)->io::Result<()>{
+        self.healthy()?;let i=idx(a);
+        let Some((p,now))=self.volatile[i].take()else{return Ok(())};
+        if self.runtime.demo[i].pending.as_ref()!=Some(&p.intent){self.poisoned=true;return Err(err("RAM intent mismatch"))}
+        // persist_intent_file validates ownership and requires no pending.
+        self.runtime.demo[i].pending=None;
+        if let Err(e)=self.runtime.demo[i].persist_intent_file(p.intent.clone(),&self.dir){
+            self.poisoned=true;self.invalidate_recovery();return Err(e)
+        }
+        self.last_direct_intents[i]=Some(p.intent.clone());
+        self.record(json!({"kind":"intent_prepared","asset":i,"id":p.intent.id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now,"admission":"ram_first_post_returned"}))
     }
     // Only a durable, explicit before-POST terminal marker proves that no
     // order was sent. A timeout, missing file or missing exchange order does not.
@@ -508,6 +617,44 @@ impl DurableRuntime{
         assert!(s.post_exit_flat_verified(a,t,t+1).unwrap());
         drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert!(!s.flat_check_pending(a));
         drop(s);fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn ram_admission_does_not_write_and_other_lane_commit_masks_volatile_state(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        s.start_ram_session().unwrap();
+        let before=fs::read_dir(&d).unwrap().count();let seq=s.seq;
+        let make=|a:Asset,id:&str|{
+            let e=ev(a,T,0);let i=Intent{id:id.into(),product_id:e.product.id,side:Direction::Buy,size:5,reduce_only:false,before:0};
+            e.product.prepare(&i,e.quote,T,SHARED_CAPITAL_MICRO).unwrap()
+        };
+        let btc=make(Asset::Btc,"ram-btc");let eth=make(Asset::Eth,"ram-eth");
+        assert!(s.admit_local(Asset::Btc,btc.clone(),SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_some());
+        assert!(s.admit_local(Asset::Btc,btc,SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_none());
+        assert!(s.admit_local(Asset::Eth,eth,SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_some());
+        assert_eq!(fs::read_dir(&d).unwrap().count(),before);assert_eq!(s.seq,seq);
+        assert!(s.runtime.demo.iter().all(|l|l.pending.is_some()));
+        s.persist_ram_admission(Asset::Eth).unwrap();
+        let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
+        assert!(persisted.state.demo[0].pending.is_none());assert_eq!(persisted.state.wallet.reserved_for(Asset::Btc),0);
+        assert!(persisted.state.demo[1].pending.is_some());
+        assert!(s.runtime.demo[0].pending.is_some());
+        s.persist_ram_admission(Asset::Btc).unwrap();
+        let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
+        assert!(persisted.state.demo.iter().all(|l|l.pending.is_some()));
+        assert!(s.finish_ram_session().is_err());
+        assert!(inspect_ram_fence(&d).is_err());drop(s);
+        let inspected=inspect_ram_fence(&d).unwrap();
+        assert_eq!(inspected.intent_ids.len(),2);assert_eq!(inspected.fence.products,[12,13]);drop(inspected);
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn ram_fence_releases_only_after_verified_flat_shutdown(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session().unwrap();
+        assert!(s.finish_ram_session().is_err());
+        for a in [Asset::Btc,Asset::Eth]{assert!(s.observe_recovery(a,0,true,T,T).unwrap());}
+        s.finish_ram_session().unwrap();drop(s);
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_ok());fs::remove_dir_all(d).unwrap();
     }
     #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();

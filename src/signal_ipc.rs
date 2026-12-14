@@ -5,24 +5,44 @@ use crate::{leadlag::{Asset,Signal,Rules,MAX_AGE_NS},demo_order::DemoQuote};
 use serde::{Serialize,Deserialize};
 use std::{io,path::{Path,PathBuf},os::unix::{net::UnixDatagram,fs::{PermissionsExt,FileTypeExt}},fs::{self,File,OpenOptions}};
 const MAX_PACKET:usize=4096;
-const REFRESH_NS:u64=20_000_000;
+pub const DEMO_REFRESH_NS:u64=2_000_000;
+const LIVE_REFRESH_NS:u64=20_000_000;
+fn due(last:u64,now:u64,changed:bool,interval:u64)->bool{
+    changed||last==0||now<last||now-last>=interval
+}
 const HEARTBEAT_NS:u64=500_000_000;
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 pub enum Payload{Production([Option<Signal>;2]),Demo([Option<DemoQuote>;2])}
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 struct Packet{sent_ns:u64,payload:Payload}
-pub struct Publisher{socket:UnixDatagram,target:PathBuf,live_target:PathBuf,last_ns:u64,last_rules:[Option<Rules>;2],last_demo:[bool;2]}
+pub struct Publisher{socket:UnixDatagram,target:PathBuf,live_target:PathBuf,last_ns:[u64;2],live_last_ns:u64,last_rules:[Option<Rules>;2],last_demo:[bool;2]}
 impl Publisher{
     pub fn new(data:&Path)->io::Result<Self>{
         let socket=UnixDatagram::unbound()?;socket.set_nonblocking(true)?;
-        Ok(Self{socket,target:data.join("signal-ipc.sock"),live_target:data.join("live-btc-ipc.sock"),last_ns:0,last_rules:[None;2],last_demo:[false;2]})
+        Ok(Self{socket,target:data.join("signal-ipc.sock"),live_target:data.join("live-btc-ipc.sock"),last_ns:[0;2],live_last_ns:0,last_rules:[None;2],last_demo:[false;2]})
     }
     fn publish(&mut self,payload:Payload,now:u64,changed:bool){
-        if !changed&&now.saturating_sub(self.last_ns)<REFRESH_NS{return}
-        self.last_ns=now;
+        let i=match payload{Payload::Production(_)=>0,Payload::Demo(_)=>1};
+        let demo_due=due(self.last_ns[i],now,changed,DEMO_REFRESH_NS);
+        // Preserve the production-live publisher's prior 20ms cadence and
+        // wire format; the faster path is for the Demo receiver only.
+        let live_due=i==0&&due(self.live_last_ns,now,changed,LIVE_REFRESH_NS);
+        if !demo_due&&!live_due{return}
         let Ok(sent_ns)=crate::journal::utc_ns()else{return};
-        if let Ok(v)=serde_json::to_vec(&Packet{sent_ns,payload}){
-            if v.len()<=MAX_PACKET{let _=self.socket.send_to(&v,&self.target);if let Payload::Production(s)=payload{let btc=Payload::Production([s[0],None]);if let Ok(packet)=serde_json::to_vec(&Packet{sent_ns,payload:btc}){if packet.len()<=MAX_PACKET{let _=self.socket.send_to(&packet,&self.live_target);}}}}
+        if demo_due{
+            self.last_ns[i]=now;
+            if let Ok(v)=serde_json::to_vec(&Packet{sent_ns,payload}){
+                if v.len()<=MAX_PACKET{let _=self.socket.send_to(&v,&self.target);}
+            }
+        }
+        if live_due{
+            self.live_last_ns=now;
+            if let Payload::Production(s)=payload{
+                let btc=Payload::Production([s[0],None]);
+                if let Ok(v)=serde_json::to_vec(&Packet{sent_ns,payload:btc}){
+                    if v.len()<=MAX_PACKET{let _=self.socket.send_to(&v,&self.live_target);}
+                }
+            }
         }
     }
     pub fn production(&mut self,p:[Option<Signal>;2],now:u64){
@@ -35,13 +55,13 @@ impl Publisher{
     }
 }
 #[derive(Clone,Copy,Default,Debug)]
-pub struct Latest{production:[Option<Signal>;2],demo:[Option<DemoQuote>;2],prod_ns:u64,demo_ns:u64}
+pub struct Latest{production:[Option<Signal>;2],demo:[Option<DemoQuote>;2],prod_ns:u64,demo_ns:u64,prod_rx_ns:u64,demo_rx_ns:u64}
 impl Latest{
     fn accept(&mut self,p:Packet,now:u64)->bool{
         if p.sent_ns==0||p.sent_ns>now||now-p.sent_ns>HEARTBEAT_NS{return false}
         match p.payload{
-            Payload::Production(s) if p.sent_ns>=self.prod_ns=>{self.production=s;self.prod_ns=p.sent_ns;}
-            Payload::Demo(d) if p.sent_ns>=self.demo_ns=>{self.demo=d;self.demo_ns=p.sent_ns;}
+            Payload::Production(s) if p.sent_ns>=self.prod_ns=>{self.production=s;self.prod_ns=p.sent_ns;self.prod_rx_ns=now;}
+            Payload::Demo(d) if p.sent_ns>=self.demo_ns=>{self.demo=d;self.demo_ns=p.sent_ns;self.demo_rx_ns=now;}
             _=>return false,
         }
         true
@@ -62,8 +82,16 @@ impl Latest{
         if self.demo_ns==0||self.demo_ns>now||now-self.demo_ns>HEARTBEAT_NS{return [None;2]}
         self.demo.map(|d|d.filter(|d|{let q=d.quote;q.bid>0&&q.ask>=q.bid&&q.bid_size>0&&q.ask_size>0&&q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=MAX_AGE_NS&&d.mark_micro>0&&d.mark_at<=now&&now-d.mark_at<=MAX_AGE_NS}))
     }
+    pub fn ages_ns(&self,now:u64)->[Option<u64>;2]{
+        [self.prod_ns,self.demo_ns].map(|t|(t>0&&t<=now).then(||now-t))
+    }
     pub fn ages_ms(&self,now:u64)->[Option<u64>;2]{
-        [self.prod_ns,self.demo_ns].map(|t|(t>0&&t<=now).then(||now.saturating_sub(t)/1_000_000))
+        self.ages_ns(now).map(|x|x.map(|n|n/1_000_000))
+    }
+    // Same-host wall-clock timestamp difference: includes serialization,
+    // datagram scheduling and decode, not exchange/network round-trip time.
+    pub fn handoff_ns(&self)->[Option<u64>;2]{
+        [(self.prod_ns,self.prod_rx_ns),(self.demo_ns,self.demo_rx_ns)].map(|(s,r)|(s>0&&r>=s).then(||r-s))
     }
 }
 pub struct Receiver{_lock:File,path:PathBuf,task:tokio::task::JoinHandle<()>,pub latest:tokio::sync::watch::Receiver<Latest>}
@@ -101,6 +129,18 @@ impl Receiver{
 impl Drop for Receiver{fn drop(&mut self){self.task.abort();let _=fs::remove_file(&self.path);}}
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn demo_cadence_is_independent_and_live_cadence_unchanged(){
+        let t=10_000_000_000;
+        assert!(!due(t,t+DEMO_REFRESH_NS-1,false,DEMO_REFRESH_NS));
+        assert!(due(t,t+DEMO_REFRESH_NS,false,DEMO_REFRESH_NS));
+        assert!(!due(t,t+DEMO_REFRESH_NS,false,LIVE_REFRESH_NS));
+        assert!(due(t,t+1,true,LIVE_REFRESH_NS));
+        assert!(due(t,t-1,false,DEMO_REFRESH_NS));
+        let mut latest=Latest::default();
+        assert!(latest.accept(Packet{sent_ns:t,payload:Payload::Demo([None;2])},t+137));
+        assert_eq!(latest.handoff_ns(),[None,Some(137)]);
+        assert_eq!(latest.ages_ns(t+251),[None,Some(251)]);
+    }
     #[test]fn demo_bbo_without_mark_is_audit_only(){
         let t=10_000_000_000;
         let q=crate::Quote{bid:100,ask:101,bid_size:1,ask_size:1,exchange_ns:t,received_ns:t,sequence:1};

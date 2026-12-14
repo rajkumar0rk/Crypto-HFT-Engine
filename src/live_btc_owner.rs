@@ -88,6 +88,22 @@ impl State{
         let budget=if self.owned==0{self.entry_budget(available)?}else{available};
         live_btc::plan_config(p,s,now,available.min(budget),self.owned,false,&id,self.config)
     }
+    // Reuse an already validated immutable payload when the exact same
+    // fresh market input is still present. Changed inputs retain the original
+    // full price/stop/intent equivalence check; no risk gate is relaxed.
+    fn prepared_still_valid(&self,prepared:&Prepared,original:Signal,current:Option<Signal>,now:u64,p:Product,available:i64)->bool{
+        if now>=prepared.valid_until_ns{return false}
+        let Some(v)=current else{return false};
+        if Signal::new(v.asset,v.binance,v.delta,now).is_none(){return false}
+        let Some(budget)=(if self.owned==0{self.entry_budget(available)}else{Some(available)})else{return false};
+        if v==original{
+            // The local state/budget cannot change across the synchronous
+            // journal commit. Still ensure reservation and deadline hold.
+            return prepared.intent.before==self.owned&&prepared.reserve_micro<=available.min(budget);
+        }
+        live_btc::plan_config(p,v,now,available.min(budget),self.owned,false,&prepared.intent.id,self.config)
+            .is_some_and(|q|q.intent==prepared.intent&&q.limit_micro==prepared.limit_micro&&q.stop_micro==prepared.stop_micro)
+    }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned==0||s.observed_ns<=self.last_signal_ns{return None}
         let intent=Intent{id:format!("lb-{:016x}",self.seq.checked_add(1)?),product_id:p.id,size:self.owned.abs(),
@@ -398,10 +414,13 @@ async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&Sto
     if actual(r,p).await?!=a{return Err("position changed during partial stop recovery".into())}
     store.commit(&mut next)?;*s=next;Ok(())
 }
-async fn deferred_accounting(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
-    let d=s.deferred.first().cloned().ok_or("no deferred receipt")?;
-    let fills=receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;
-    let mut next=s.clone();next.account_front(&fills)?;store.commit(&mut next)?;*s=next;Ok(())
+// The reader task cannot mutate the execution journal. Apply a completed
+// receipt only to the same FIFO head, regardless of later exit decisions.
+fn apply_deferred_accounting(s:&mut State,store:&Store,d:&Deferred,fills:&[demo_reconcile::FillReceipt])->R<bool>{
+    let Some(front)=s.deferred.first()else{return Ok(false)};
+    if front.intent!=d.intent||front.receipt.exchange_order_id!=d.receipt.exchange_order_id||
+        front.started_ns!=d.started_ns||front.confirmed_ns!=d.confirmed_ns{return Ok(false)}
+    let mut next=s.clone();next.account_front(fills)?;store.commit(&mut next)?;*s=next;Ok(true)
 }
 async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
     let w=r.get("/v2/wallet/balances","",false).await?;
@@ -426,7 +445,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // operator configuration; never arm using Demo variables.
     if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES"){return Err("live write gate closed".into())}
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
-    let reader=Reader::with_config(config)?;
+    let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
     let store=Store::open(&root.join("data/live-btc/orders"))?;
     let out=root.join("public/live-btc.json");
@@ -449,6 +468,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     let mut startup_verified=false;
     let mut last_accounting=Instant::now()-Duration::from_secs(60);
+    let accounting_notify=std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut accounting:Option<(Deferred,tokio::task::JoinHandle<R<Vec<demo_reconcile::FillReceipt>>>)>=None;
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
@@ -517,7 +538,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     // deadline passed, prove no send by local transition.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
-                    if t>=prepared.valid_until_ns||current.and_then(|v|{let avail=available.unwrap_or(0);let budget=if s.owned==0{s.entry_budget(avail)?}else{avail};live_btc::plan_config(p,v,t,budget,s.owned,false,&prepared.intent.id,s.config)}).is_none_or(|q|q.intent!=prepared.intent||q.limit_micro!=prepared.limit_micro||q.stop_micro!=prepared.stop_micro){
+                    if !s.prepared_still_valid(&prepared,signal,current,t,p,available.unwrap_or(0)){
                         let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
@@ -528,26 +549,58 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
         }
-        // Prioritize order/position decisions; bounded receipt work cannot
-        // keep the lane hostage to missing accounting history.
-        if s.pending.is_none()&&!s.deferred.is_empty()&&last_accounting.elapsed()>=Duration::from_secs(2){
-            last_accounting=Instant::now();
-            // An open position gets a short deadline; missing fees are not
-            // an execution gate. Flat state can wait for complete accounting.
-            let _=tokio::time::timeout(Duration::from_millis(if s.owned==0{1000}else{150}),deferred_accounting(&reader,p,&mut s,&store)).await;
+        // Read-only fee receipt work runs independently. Drain only a
+        // finished task and never ahead of a ready reduce-only exit. A pending
+        // order retains its normal reconciliation/ownership gate.
+        let exit_ready=s.owned!=0&&s.pending.is_none()&&ipc.latest.borrow().signals(journal::utc_ns()?)[0].is_some_and(|sig|
+            matches!(s.config.action(sig,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
+        if !exit_ready&&s.pending.is_none(){
+            if accounting.as_ref().is_some_and(|(_,h)|h.is_finished()){
+                let (d,h)=accounting.take().unwrap();
+                if let Ok(Ok(fills))=h.await{
+                    let _=apply_deferred_accounting(&mut s,&store,&d,&fills)?;
+                }
+            }
+            if accounting.is_none()&&last_accounting.elapsed()>=Duration::from_secs(2){
+                if let Some(d)=s.deferred.first().cloned(){
+                    last_accounting=Instant::now();
+                    let task=d.clone();let reader=reader.clone();let notify=accounting_notify.clone();
+                    accounting=Some((d,tokio::task::spawn_local(async move{
+                        let result=tokio::time::timeout(Duration::from_secs(2),receipt_fills(&reader,p,&task.intent,&task.receipt,task.started_ns))
+                            .await.map_err(|_|->Box<dyn std::error::Error>{"deferred receipt read timed out".into()}).and_then(|v|v);
+                        notify.notify_one();result
+                    })));
+                }
+            }
         }
         if last_status.elapsed()>=Duration::from_secs(1){
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
             v["account_preflight_verified"]=json!(startup_verified);
+            v["accounting_in_flight"]=json!(accounting.is_some());
+            v["accounting_network_blocks_exit"]=json!(false);
             v["orders_enabled"]=json!(startup_verified&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
         }
-        tokio::select!{_=events.changed()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}
+        tokio::select!{_=events.changed()=>{},_=accounting_notify.notified()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}
     }
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn unchanged_market_reuses_validated_payload_but_changed_or_stale_market_is_checked(){
+        let t=1_775_000_000_000_000_000u64;
+        let s=State::new(42,27,2_000_000_000,t).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t};
+        let signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let prepared=s.admit(signal,t,p,10_000_000).unwrap();
+        assert!(s.prepared_still_valid(&prepared,signal,Some(signal),t+1,p,10_000_000));
+        assert!(!s.prepared_still_valid(&prepared,signal,None,t+1,p,10_000_000));
+        assert!(!s.prepared_still_valid(&prepared,signal,Some(signal),prepared.valid_until_ns,p,10_000_000));
+        assert!(!s.prepared_still_valid(&prepared,signal,Some(signal),t+1,p,0));
+        let hold=Signal::new(Asset::Btc,q,q,t).unwrap();
+        assert!(!s.prepared_still_valid(&prepared,signal,Some(hold),t+1,p,10_000_000));
+    }
     #[test]fn multi_lot_partial_fills_survive_restart_and_count_one_trade(){
         let t=1_775_000_000_000_000_000u64;
         let cfg=LiveConfig{capital_micro:50_000_000,lots:3,..LiveConfig::default()};

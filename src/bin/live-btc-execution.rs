@@ -11,7 +11,7 @@ async fn run(root:&Path)->R<()>{
     // Never accept an arm variable in commissioning mode.
     #[cfg(feature="live-orders")]
     if std::env::var("HFT_LIVE_WRITE").as_deref()==Ok("YES"){
-        return crypto_hft_engine::live_btc_owner::run(root,config).await
+        return tokio::task::LocalSet::new().run_until(crypto_hft_engine::live_btc_owner::run(root,config)).await
     }
     if std::env::var("HFT_LIVE_WRITE").is_ok_and(|v|v!="NO"){
         status::atomic_write(&out,&live_btc::report_config(journal::utc_ns()?,false,None,false,None,"write_arm_rejected",config).to_string())?;

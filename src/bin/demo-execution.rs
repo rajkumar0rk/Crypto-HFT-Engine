@@ -63,6 +63,18 @@ async fn run(root:&Path)->R<()>{
     let mut last_health_key=None;
     let mut last_status=std::time::Instant::now()-Duration::from_secs(60);
     let mut previous_state=None;
+    // An ordinary service stop can release the startup fence only after
+    // verified flat recovery and no outstanding work. Otherwise leave it
+    // durable, preventing an accidental re-arm after a crash or stop.
+    #[cfg(unix)]
+    let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown=async{
+        #[cfg(unix)]
+        tokio::select!{_=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{}}
+        #[cfg(not(unix))]
+        {let _=tokio::signal::ctrl_c().await;}
+    };
+    tokio::pin!(shutdown);
     loop{
         let ws_before=*private.borrow_and_update();
         let started=std::time::Instant::now();
@@ -107,12 +119,19 @@ async fn run(root:&Path)->R<()>{
         }
         let market_state=owner.market_state();
         let lanes=owner.state().runtime().demo.iter().enumerate().map(|(i,l)|json!({"owned_lots":l.owned,"pending":l.pending.is_some(),"halted":l.halted,"product_startup_ready":owner.product_ready()[i],"orders_enabled":lane_permits[i],"exchange_trading_status":market_state[i].0,"exchange_status_observed_ns":market_state[i].1})).collect::<Vec<_>>();
-        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"diagnostic_logging":crypto_hft_engine::demo_diagnostics::report(),"cycle_ms":cycle_ms,"execution_pipeline":owner.report(),"latency_paper_shadow":shadow.borrow().clone(),"signal_transport":"unix_datagram","signal_ipc_age_ms":ipc.latest.borrow().ages_ms(journal::utc_ns()?),"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"rest_order_baseline_verified":rest_orders.is_some(),"hybrid_order_baseline_verified":hybrid_verified,"ws_order_state_matched":ws_order_state_matched,"ws_continuous_healthy_ms":healthy_ms,"ws_one_hour_soak_passed":healthy_ms>=3_600_000,"ws_heartbeat_timeouts":ws.heartbeat_timeouts,"ws_disconnects":ws.disconnects,"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
+        status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":enabled,"write_armed":true,"diagnostic":diagnostic,"diagnostic_logging":crypto_hft_engine::demo_diagnostics::report(),"cycle_ms":cycle_ms,"execution_pipeline":owner.report(),"latency_paper_shadow":shadow.borrow().clone(),"signal_transport":"unix_datagram","signal_ipc_age_ms":ipc.latest.borrow().ages_ms(journal::utc_ns()?),"signal_ipc_age_ns":ipc.latest.borrow().ages_ns(journal::utc_ns()?),"signal_ipc_handoff_ns":ipc.latest.borrow().handoff_ns(),"private_ws_diagnostic":ws.diagnostic,"private_ws_unattributed_orders":ws.unattributed_orders,"private_ws_incomplete_order_snapshots":ws.incomplete_order_snapshots,"private_ws_last_order_shape":ws.last_order_shape,"private_ws_authenticated":ws.authenticated,"private_ws_notification_transport_ready":ws.notification_transport_ready(),"private_ws_subscription_mask":ws.subscription_mask,"private_ws_heartbeats":ws.heartbeats,"private_ws_order_shape_mask":ws.order_shape_mask,"private_ws_ready":ws.ready(),"rest_order_baseline_verified":rest_orders.is_some(),"hybrid_order_baseline_verified":hybrid_verified,"ws_order_state_matched":ws_order_state_matched,"ws_continuous_healthy_ms":healthy_ms,"ws_one_hour_soak_passed":healthy_ms>=3_600_000,"ws_heartbeat_timeouts":ws.heartbeat_timeouts,"ws_disconnects":ws.disconnects,"private_ws_order_snapshot_seen":ws.order_snapshot_seen,"private_ws_order_sequence_verified":ws.order_snapshots,"private_ws_position_snapshot":ws.position_snapshot,"private_ws_notifications":ws.notifications,"private_ws_gaps":ws.gaps,"private_ws_reconnects":ws.reconnects,"accounting":owner.state().accounting_report(),"updated_ns":journal::utc_ns()?,"lanes":lanes}).to_string())?;
         let logged_ns=journal::utc_ns()?;
         println!("DEMO_EXECUTION logged_ns={logged_ns} state={state} orders_enabled={enabled} diagnostic={} cycle_ms={cycle_ms} private_ws_authenticated={} private_ws_ready={} ws_notifications={} ws_diagnostic={} ws_order_shape={} ws_unattributed={} ws_transport_ready={} ws_subscriptions={} ws_heartbeats={} ws_shape_mask={} hybrid_verified={} ws_order_match={} ws_healthy_ms={} ws_disconnects={} btc_market={} eth_market={}",diagnostic.unwrap_or("none"),ws.authenticated,ws.ready(),ws.notifications,ws.diagnostic,ws.last_order_shape,ws.unattributed_orders,ws.notification_transport_ready(),ws.subscription_mask,ws.heartbeats,ws.order_shape_mask,hybrid_verified,ws_order_state_matched,healthy_ms,ws.disconnects,market_state[0].0,market_state[1].0);
         if halted{return Ok(())}
         }
         tokio::select!{
+            biased;
+            _=&mut shutdown=>{
+                if let Err(e)=owner.finish_ram_session().await{
+                    eprintln!("DEMO_RAM_FIRST_STOP_RECOVERY_REQUIRED diagnostic={}",reason(e.as_ref()));
+                }
+                return Ok(())
+            }
             _=market_events.changed()=>{},
             _=private.changed()=>{},
             _=completion.notified()=>{},
@@ -124,9 +143,17 @@ async fn run(root:&Path)->R<()>{
 #[tokio::main(flavor="current_thread")]
 async fn main(){
     let a=std::env::args().collect::<Vec<_>>();
-    if a.len()==2&&a[1]=="--help"{println!("demo-execution ROOT: explicitly armed Delta India Demo only");return}
-    if a.len()!=2{std::process::exit(2)}
+    if a.len()==2&&a[1]=="--help"{println!("demo-execution ROOT: explicitly armed Delta India Demo only; demo-execution --inspect-ram-recovery ROOT: read-only crash inspection");return}
+    let inspect=a.len()==3&&a[1]=="--inspect-ram-recovery";
+    if a.len()!=2&&!inspect{std::process::exit(2)}
     if rustls::crypto::CryptoProvider::get_default().is_none()&&rustls::crypto::ring::default_provider().install_default().is_err(){std::process::exit(1)}
+    if inspect{
+        match crypto_hft_engine::demo_recovery::inspect_ram_recovery(&Path::new(&a[2]).join("data/demo-execution-journal")).await{
+            Ok(report)=>println!("{}",report),
+            Err(e)=>{eprintln!("DEMO_RAM_RECOVERY_INSPECTION_FAILED diagnostic={}",reason(e.as_ref()));std::process::exit(1)}
+        }
+        return
+    }
     if let Err(e)=tokio::task::LocalSet::new().run_until(run(Path::new(&a[1]))).await{eprintln!("DEMO_EXECUTION_FAILED diagnostic={}",reason(e.as_ref()));std::process::exit(1)}
 }
 #[cfg(test)]mod tests{

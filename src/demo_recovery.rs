@@ -26,6 +26,69 @@ fn product(v:&Value,a:Asset)->R<Product>{
     let fee_gst_ppm=u32::try_from((fee*118+99)/100)?;
     Ok(Product{asset:a,id,tick_micro,maintenance_ppm,fee_gst_ppm})
 }
+// Read-only crash diagnostic; a clean-looking snapshot is NOT proof that a
+// timed-out order cannot appear later. This command never clears the fence.
+pub async fn inspect_ram_recovery(dir:&Path)->R<Value>{
+    let inspection=crate::leadlag_store::inspect_ram_fence(dir)?;
+    let f=&inspection.fence;
+    let reader=Reader::connect().await?;
+    if reader.identity()!=(f.account,f.products){return Err("RAM recovery exchange identity mismatch".into())}
+    let begin=f.started_ns.saturating_sub(1_000_000_000)/1000;
+    let end=crate::journal::utc_ns()?/1000;
+    let query=format!("?product_ids={},{}&start_time={}&end_time={}&page_size=50",f.products[0],f.products[1],begin,end);
+    let (before,orders,fills)=tokio::try_join!(
+        reader.risk_snapshot(false),
+        demo_reconcile::all(&reader.transport,"/v2/orders/history",&query),
+        demo_reconcile::all(&reader.transport,"/v2/fills",&query)
+    )?;
+    let after=reader.risk_snapshot(false).await?;
+    let (matched,unmatched,unattributed,unmatched_fills)=inspect_history(&orders,&fills,f.account,f.products,&inspection.intent_ids)?;
+    Ok(json!({"mode":"ram_first_recovery_read_only","fence_retained":true,"orders_enabled":false,
+        "history_window_start_us":begin,"history_window_end_us":end,"history_rows":orders.len(),"fill_rows":fills.len(),
+        "history_with_local_intent_file":matched,"history_without_local_intent_file":unmatched,
+        "history_without_client_id":unattributed,"fills_without_matching_local_intent_history":unmatched_fills,
+        "positions_before":before.0,"positions_after":after.0,
+        "active_orders_before":before.2.map(|id|id.is_some()),"active_orders_after":after.2.map(|id|id.is_some()),
+        "position_snapshot_stable":before.0==after.0&&before.2==after.2,
+        "automatic_rearm":false,"reason":"manual_evidence_reconciliation_required"}))
+}
+fn inspect_history(orders:&[Value],fills:&[Value],account:u64,products:[u64;2],local:&std::collections::HashSet<String>)->R<(usize,usize,usize,usize)>{
+    let num=|v:&Value|v.as_u64().or_else(||v.as_str()?.parse().ok());
+    let mut ids=std::collections::HashSet::new();
+    let mut matched_ids=std::collections::HashSet::new();
+    let (mut matched,mut unmatched,mut unattributed)=(0,0,0);
+    for o in orders{
+        let id=num(&o["id"]).filter(|v|*v>0).ok_or("missing recovery order id")?;
+        let pid=num(&o["product_id"]).ok_or("missing recovery product id")?;
+        if num(&o["user_id"])!=Some(account)||!products.contains(&pid)||!ids.insert(id){return Err("invalid recovery order identity".into())}
+        match o["client_order_id"].as_str().filter(|s|!s.is_empty()){
+            Some(cid) if local.contains(cid)=>{matched+=1;matched_ids.insert(id);},
+            Some(_)=>unmatched+=1,
+            None=>unattributed+=1,
+        }
+    }
+    let mut unmatched_fills=0;
+    let mut fill_ids=std::collections::HashSet::new();
+    for f in fills{
+        let id=f["id"].as_str().filter(|s|!s.is_empty()).ok_or("missing recovery fill id")?;
+        let oid=num(&f["order_id"]).filter(|v|*v>0).ok_or("missing recovery fill order id")?;
+        let pid=num(&f["product_id"]).ok_or("missing recovery fill product id")?;
+        if !products.contains(&pid)||!fill_ids.insert(id)||f.get("user_id").is_some_and(|v|num(v)!=Some(account)){return Err("invalid recovery fill identity".into())}
+        if !matched_ids.contains(&oid){unmatched_fills+=1;}
+    }
+    Ok((matched,unmatched,unattributed,unmatched_fills))
+}
+#[cfg(test)]
+#[test]
+fn ram_recovery_history_never_ignores_unknown_or_unattributed_orders(){
+    let local=std::collections::HashSet::from(["known".to_owned()]);
+    let orders=[json!({"id":1,"user_id":42,"product_id":12,"client_order_id":"known"}),
+        json!({"id":2,"user_id":42,"product_id":12,"client_order_id":"lost"}),
+        json!({"id":3,"user_id":42,"product_id":13})];
+    let fills=[json!({"id":"f1","order_id":1,"product_id":12}),json!({"id":"f2","order_id":2,"product_id":12})];
+    assert_eq!(inspect_history(&orders,&fills,42,[12,13],&local).unwrap(),(1,1,1,1));
+    assert!(inspect_history(&orders,&fills,43,[12,13],&local).is_err());
+}
 pub struct Reader{transport:Testnet,account:u64,products:std::cell::Cell<[Option<Product>;2]>,ids:[u64;2],startup_ready:std::cell::Cell<[bool;2]>,receipt_cache:[std::cell::RefCell<demo_reconcile::ReceiptCache>;2],active_orders:std::cell::Cell<[Option<u64>;2]>,market_state:std::cell::Cell<[(&'static str,u64);2]>}
 impl Reader{
     pub(crate) fn latency_report(&self)->Value{self.transport.latency_report()}

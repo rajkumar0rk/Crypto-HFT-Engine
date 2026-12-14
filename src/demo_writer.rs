@@ -16,7 +16,7 @@ fn valid_id(id:&str)->bool{!id.is_empty()&&id.len()<=32&&id.bytes().all(|b|b.is_
 fn decimal(p:i64)->String{format!("{}.{:06}",p/1_000_000,p%1_000_000)}
 fn number(v:&Value)->Option<u64>{v.as_u64().or_else(||v.as_str()?.parse().ok())}
 fn symbol(asset:Asset)->&'static str{if asset==Asset::Btc{"BTCUSD"}else{"ETHUSD"}}
-fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
+pub(crate) fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
     let i=&p.intent;
     if pid==0||i.product_id!=pid||lane.product_id!=pid||lane.halted||lane.pending.as_ref()!=Some(i)||
        i.before!=lane.owned||i.before.unsigned_abs()>LOTS as u32||!valid_id(&i.id)||
@@ -68,18 +68,43 @@ async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pi
     let mut buf=Vec::new();File::open(path)?.take(4097).read_to_end(&mut buf)?;
     if buf.len()>4096||serde_json::from_slice::<Intent>(&buf)?!=p.intent{return Err("durable intent mismatch".into())}
     #[cfg(unix)]if std::fs::metadata(dir)?.permissions().mode()&0o077!=0{return Err("audit directory must be private".into())}
+    submit_audited(transport,asset,account,p,dir,false,clock,guard,observe).await
+}
+// Shared write-ahead duplicate marker. The fast path consumes the
+// coordinator's immutable ticket, without rebuilding or rereading its intent.
+fn open_submission_audit(dir:&Path,p:&Prepared,asset:Asset,ram_first:bool)->R<File>{
     let path=dir.join(format!("{}.submission.jsonl",p.intent.id));
     let mut opts=OpenOptions::new();opts.write(true).create_new(true);
     #[cfg(unix)]opts.mode(0o600);
     let mut audit=opts.open(path)?;
-    let body=p.body.to_string();
-    writeln!(audit,"{}",json!({"event":"prepared","client_order_id":p.intent.id,"endpoint":"delta-india-testnet","asset":symbol(asset),"body":p.body,"reserve_micro":p.reserve_micro,"valid_until_ns":p.valid_until_ns}))?;
+    writeln!(audit,"{}",json!({"event":"prepared","client_order_id":p.intent.id,"endpoint":"delta-india-testnet","asset":symbol(asset),"body":p.body,"reserve_micro":p.reserve_micro,"valid_until_ns":p.valid_until_ns,"ram_first":ram_first}))?;
     audit.sync_all()?;File::open(dir)?.sync_all()?;
-    // After the durable write, check freshness again. A skipped request is
-    // still never reused: the owner reconciles or creates a new intent.
+    Ok(audit)
+}
+async fn finish_submission_audit(audit:Option<File>,dir:&Path,p:&Prepared,asset:Asset,line:Value)->R<()>{
+    if let Some(mut f)=audit{
+        writeln!(f,"{}",line)?;f.sync_all()?;
+    }else{
+        // Testnet RAM-first: response (including timeout) has already
+        // returned. Offload only the independent disk task.
+        let dir=dir.to_owned();let p=p.clone();
+        tokio::task::spawn_blocking(move||->Result<(),String>{
+            let mut f=open_submission_audit(&dir,&p,asset,true).map_err(|e|e.to_string())?;
+            writeln!(f,"{}",line).map_err(|e|e.to_string())?;
+            f.sync_all().map_err(|e|e.to_string())
+        }).await?.map_err(|e|->Box<dyn std::error::Error>{e.into()})?;
+    }
+    Ok(())
+}
+async fn submit_audited<T:Transport>(transport:&mut T,asset:Asset,account:u64,p:&Prepared,dir:&Path,ram_first:bool,clock:impl Fn()->R<u64>,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
+    // In the opt-in RAM mode the one-use coordinator ticket and durable
+    // startup recovery fence replace per-order write-ahead duplicate I/O.
+    // Never retry the POST; on ambiguity keep the pending ID.
+    let audit=if ram_first{None}else{Some(open_submission_audit(dir,p,asset,false)?)};
+    let body=p.body.to_string();
     let now=clock()?;
     if now>p.valid_until_ns||!guard(){
-        writeln!(audit,"{}",json!({"event":"expired_before_post","at_ns":now}))?;audit.sync_all()?;
+        finish_submission_audit(audit,dir,p,asset,json!({"event":"expired_before_post","at_ns":now})).await?;
         return Err("Demo admission invalidated before POST".into())
     }
     let post_at=clock()?;
@@ -94,11 +119,13 @@ async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pi
     };
     let ack_at=clock()?;
     observe(PostTiming{post_ns:post_at,response_ns:ack_at});
-    match outcome{
-        Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"terminal_receipt":terminal,"post_at_ns":post_at,"ack_at_ns":ack_at}))?,
-        Submission::Unknown=>writeln!(audit,"{}",json!({"event":"unknown_reconcile_before_any_retry","post_at_ns":post_at,"ack_at_ns":ack_at}))?,
-    }
-    audit.sync_all()?;
+    // Sequential: only after the POST future returns do RAM-first orders
+    // create a submission audit, including ambiguous transport outcomes.
+    let line=match outcome{
+        Submission::Acknowledged{exchange_order_id}=>json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"terminal_receipt":terminal,"post_at_ns":post_at,"ack_at_ns":ack_at}),
+        Submission::Unknown=>json!({"event":"unknown_reconcile_before_any_retry","post_at_ns":post_at,"ack_at_ns":ack_at}),
+    };
+    finish_submission_audit(audit,dir,p,asset,line).await?;
     Ok(outcome)
 }
 pub struct DemoWriter{transport:Testnet,account:u64,products:[u64;2]}
@@ -159,11 +186,13 @@ impl DemoWriter{
         let mut transport=ExchangeTransport(&self.transport);
         submit_once(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?)).await
     }
-    pub(crate) async fn submit_with_guard(&self,asset:Asset,p:&Prepared,lane:&Lane,dir:&Path,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
+    pub(crate) async fn submit_ticket(&self,ticket:crate::leadlag_store::DirectTicket,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES")||std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo write gate closed".into())}
-        let pid=self.products[if asset==Asset::Btc{0}else{1}];
+        let ram_first=ticket.ram_first();
+        let (p,asset,account,dir)=ticket.into_parts();
+        if account!=self.account||p.intent.product_id!=self.products[if asset==Asset::Btc{0}else{1}]{return Err("Demo ticket identity mismatch".into())}
         let mut transport=ExchangeTransport(&self.transport);
-        submit_guarded(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?),guard,observe).await
+        submit_audited(&mut transport,asset,account,&p,&dir,ram_first,||Ok(crate::journal::utc_ns()?),guard,observe).await
     }
 }
 #[cfg(test)]mod tests{
@@ -194,6 +223,35 @@ impl DemoWriter{
             assert!(submit_once(&mut m,a,42,l.product_id,&p,&l,&d,||Ok(1)).await.is_err());assert_eq!(m.calls,1);
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+    #[tokio::test]async fn direct_transport_keeps_exclusive_duplicate_marker_and_expiry(){
+        let (p,mut lane)=fixture(Asset::Btc);let d=dir();
+        lane.persist_intent(p.intent.clone(),&d).unwrap();
+        let mut m=Mock{calls:0,response:Some(ack(Asset::Btc,12))};
+        assert!(submit_audited(&mut m,Asset::Btc,42,&p,&d,false,||Ok(1),||true,|_|{}).await.is_ok());
+        assert!(submit_audited(&mut m,Asset::Btc,42,&p,&d,false,||Ok(1),||true,|_|{}).await.is_err());
+        assert_eq!(m.calls,1);
+        std::fs::remove_dir_all(d).unwrap();
+        let (p,mut lane)=fixture(Asset::Btc);let d=dir();lane.persist_intent(p.intent.clone(),&d).unwrap();
+        let mut m=Mock{calls:0,response:None};
+        assert!(submit_audited(&mut m,Asset::Btc,42,&p,&d,false,||Ok(p.valid_until_ns+1),||true,|_|{}).await.is_err());
+        assert_eq!(m.calls,0);std::fs::remove_dir_all(d).unwrap();
+    }
+    #[tokio::test]async fn ram_first_audit_is_created_only_after_transport_returns(){
+        struct NoPrewrite{dir:std::path::PathBuf,calls:u32}
+        impl Transport for NoPrewrite{
+            async fn post(&mut self,_:&str)->R<Value>{
+                assert_eq!(std::fs::read_dir(&self.dir)?.count(),0);
+                self.calls+=1;Err("mock lost response".into())
+            }
+        }
+        let (p,_)=fixture(Asset::Btc);let d=dir();let mut m=NoPrewrite{dir:d.clone(),calls:0};
+        assert_eq!(submit_audited(&mut m,Asset::Btc,42,&p,&d,true,||Ok(1),||true,|_|{}).await.unwrap(),Submission::Unknown);
+        assert_eq!(m.calls,1);
+        let rows=std::fs::read_to_string(d.join("test-1.submission.jsonl")).unwrap();
+        let last:Value=serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"],"unknown_reconcile_before_any_retry");
+        std::fs::remove_dir_all(d).unwrap();
     }
     #[tokio::test]async fn guard_rejection_proves_no_post(){
         let (p,mut l)=fixture(Asset::Btc);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
