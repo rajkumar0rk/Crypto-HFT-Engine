@@ -164,12 +164,12 @@ impl DemoWriter{
         let mut transport=ExchangeTransport(&self.transport);
         submit_once(&mut transport,asset,self.account,pid,p,lane,dir,||Ok(crate::journal::utc_ns()?)).await
     }
-    pub(crate) async fn submit_ticket(&self,ticket:crate::leadlag_store::DirectTicket,observe:impl Fn(PostTiming))->R<Submission>{
+    pub(crate) async fn submit_ticket(&self,ticket:crate::leadlag_store::DirectTicket,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
         if std::env::var("HFT_DEMO_WRITE").as_deref()!=Ok("YES")||std::env::var("DELTA_BASE_URL").as_deref()!=Ok(TESTNET){return Err("Demo write gate closed".into())}
         let (p,asset,account,dir)=ticket.into_parts();
         if account!=self.account||p.intent.product_id!=self.products[if asset==Asset::Btc{0}else{1}]{return Err("Demo ticket identity mismatch".into())}
         let mut transport=ExchangeTransport(&self.transport);
-        submit_audited(&mut transport,asset,account,&p,&dir,||Ok(crate::journal::utc_ns()?),||true,observe).await
+        submit_audited(&mut transport,asset,account,&p,&dir,||Ok(crate::journal::utc_ns()?),guard,observe).await
     }
 }
 #[cfg(test)]mod tests{
@@ -200,6 +200,19 @@ impl DemoWriter{
             assert!(submit_once(&mut m,a,42,l.product_id,&p,&l,&d,||Ok(1)).await.is_err());assert_eq!(m.calls,1);
             std::fs::remove_dir_all(d).unwrap();
         }
+    }
+    #[tokio::test]async fn direct_transport_keeps_exclusive_duplicate_marker_and_expiry(){
+        let (p,mut lane)=fixture(Asset::Btc);let d=dir();
+        lane.persist_intent(p.intent.clone(),&d).unwrap();
+        let mut m=Mock{calls:0,response:Some(ack(Asset::Btc,12))};
+        assert!(submit_audited(&mut m,Asset::Btc,42,&p,&d,||Ok(1),||true,|_|{}).await.is_ok());
+        assert!(submit_audited(&mut m,Asset::Btc,42,&p,&d,||Ok(1),||true,|_|{}).await.is_err());
+        assert_eq!(m.calls,1);
+        std::fs::remove_dir_all(d).unwrap();
+        let (p,mut lane)=fixture(Asset::Btc);let d=dir();lane.persist_intent(p.intent.clone(),&d).unwrap();
+        let mut m=Mock{calls:0,response:None};
+        assert!(submit_audited(&mut m,Asset::Btc,42,&p,&d,||Ok(p.valid_until_ns+1),||true,|_|{}).await.is_err());
+        assert_eq!(m.calls,0);std::fs::remove_dir_all(d).unwrap();
     }
     #[tokio::test]async fn guard_rejection_proves_no_post(){
         let (p,mut l)=fixture(Asset::Btc);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
