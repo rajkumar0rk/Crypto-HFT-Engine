@@ -63,6 +63,18 @@ async fn run(root:&Path)->R<()>{
     let mut last_health_key=None;
     let mut last_status=std::time::Instant::now()-Duration::from_secs(60);
     let mut previous_state=None;
+    // An ordinary service stop can release the startup fence only after
+    // verified flat recovery and no outstanding work. Otherwise leave it
+    // durable, preventing an accidental re-arm after a crash or stop.
+    #[cfg(unix)]
+    let mut terminate=tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown=async{
+        #[cfg(unix)]
+        tokio::select!{_=tokio::signal::ctrl_c()=>{},_=terminate.recv()=>{}}
+        #[cfg(not(unix))]
+        {let _=tokio::signal::ctrl_c().await;}
+    };
+    tokio::pin!(shutdown);
     loop{
         let ws_before=*private.borrow_and_update();
         let started=std::time::Instant::now();
@@ -113,6 +125,13 @@ async fn run(root:&Path)->R<()>{
         if halted{return Ok(())}
         }
         tokio::select!{
+            biased;
+            _=&mut shutdown=>{
+                if let Err(e)=owner.finish_ram_session().await{
+                    eprintln!("DEMO_RAM_FIRST_STOP_RECOVERY_REQUIRED diagnostic={}",reason(e.as_ref()));
+                }
+                return Ok(())
+            }
             _=market_events.changed()=>{},
             _=private.changed()=>{},
             _=completion.notified()=>{},
