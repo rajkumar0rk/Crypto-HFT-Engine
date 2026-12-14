@@ -273,6 +273,19 @@ impl Store{
         serde_json::to_writer(&mut f,s)?;f.flush()?;f.sync_all()?;drop(f);
         fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
     }
+    // Run disk I/O off the current-thread market/account executor. The
+    // exclusive owner lock is retained by the worker, and the caller MUST
+    // await the durable acknowledgement before any order can be submitted.
+    // This is intentionally not the Demo RAM-first mode.
+    async fn commit_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
+        let store=self.clone();let mut snapshot=s.clone();
+        let committed=tokio::task::spawn_blocking(move||{
+            store.commit(&mut snapshot).map_err(|e|e.to_string())?;
+            Ok::<State,String>(snapshot)
+        }).await.map_err(|_|"live journal worker join failed")?
+            .map_err(|e|->Box<dyn std::error::Error>{e.into()})?;
+        *s=committed;Ok(())
+    }
 }
 fn posted_cashflows(rows:&[Value],pid:u64)->R<i128>{
     let mut ids=std::collections::HashSet::new();let mut sum=0i128;
@@ -360,7 +373,7 @@ async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
     protection(r,p,s.account,0,None).await?;
     Ok(terminal)
 }
-async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
+async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
     let receipt=demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?;
@@ -388,9 +401,9 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
         let evidence=r.get(&format!("/v2/orders/{id}"),"",false).await?;
         next.recover_stop_race(&receipt,&evidence,journal::utc_ns()?)?;
     }else{next.confirm(&receipt,a,zero,stop,journal::utc_ns()?)?;}
-    store.commit(&mut next)?;*s=next;Ok(())
+    store.commit_worker(&mut next).await?;*s=next;Ok(())
 }
-async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
+async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
     if actual(r,p).await?!=0{return Err("account not flat".into())}
     protection(r,p,s.account,0,None).await?;
     let mut next=s.clone();
@@ -401,9 +414,9 @@ async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store)->R<(
         let v=discover_native_stop(r,p,s).await?;
         next.recover_discovered_stop(&v,journal::utc_ns()?)?;
     }
-    store.commit(&mut next)?;*s=next;Ok(())
+    store.commit_worker(&mut next).await?;*s=next;Ok(())
 }
-async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&Store,a:i32)->R<()>{
+async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>,a:i32)->R<()>{
     if a==0||a.signum()!=s.owned.signum()||a.unsigned_abs()>=s.owned.unsigned_abs(){return Err("not a smaller same-side position".into())}
     let id=s.stop_id.ok_or("partial stop identity unknown")?;
     let v=r.get(&format!("/v2/orders/{id}"),"",false).await?;
@@ -412,17 +425,17 @@ async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&Sto
     let d=next.deferred.last().ok_or("missing partial stop receipt")?;
     receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;
     if actual(r,p).await?!=a{return Err("position changed during partial stop recovery".into())}
-    store.commit(&mut next)?;*s=next;Ok(())
+    store.commit_worker(&mut next).await?;*s=next;Ok(())
 }
 // The reader task cannot mutate the execution journal. Apply a completed
 // receipt only to the same FIFO head, regardless of later exit decisions.
-fn apply_deferred_accounting(s:&mut State,store:&Store,d:&Deferred,fills:&[demo_reconcile::FillReceipt])->R<bool>{
+async fn apply_deferred_accounting(s:&mut State,store:&std::sync::Arc<Store>,d:&Deferred,fills:&[demo_reconcile::FillReceipt])->R<bool>{
     let Some(front)=s.deferred.first()else{return Ok(false)};
     if front.intent!=d.intent||front.receipt.exchange_order_id!=d.receipt.exchange_order_id||
         front.started_ns!=d.started_ns||front.confirmed_ns!=d.confirmed_ns{return Ok(false)}
-    let mut next=s.clone();next.account_front(fills)?;store.commit(&mut next)?;*s=next;Ok(true)
+    let mut next=s.clone();next.account_front(fills)?;store.commit_worker(&mut next).await?;*s=next;Ok(true)
 }
-async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
+async fn cashflow(r:&Reader,s:&mut State,store:&std::sync::Arc<Store>)->R<i64>{
     let w=r.get("/v2/wallet/balances","",false).await?;
     let (wallet,avail)=wallet_balance_config(&w,s.account,s.config)?;
     let end=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=100",s.epoch_ns/1000,end/1000);
@@ -430,7 +443,7 @@ async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
     let posted=posted_cashflows(&rows,s.pid)?;
     let mut next=s.clone();next.flat_cashflow(wallet,posted,end)?;
     if next.flat_wallet_e8!=s.flat_wallet_e8||next.posted_net_e8!=s.posted_net_e8||next.day!=s.day||next.day_halted!=s.day_halted{
-        store.commit(&mut next)?;*s=next;
+        store.commit_worker(&mut next).await?;*s=next;
     }Ok(avail)
 }
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
@@ -447,20 +460,20 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
     let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
-    let store=Store::open(&root.join("data/live-btc/orders"))?;
+    let store=std::sync::Arc::new(Store::open(&root.join("data/live-btc/orders"))?);
     let out=root.join("public/live-btc.json");
     let p=reader.identity_product(account).await?;
     let mut s=if let Some(s)=store.load()?{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
         let (_,available)=reader.preflight(account).await?;
         if available<config.capital_micro{return Err("insufficient initial margin".into())}
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
-        let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit(&mut s)?;s
+        let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit_worker(&mut s).await?;s
     };
     if s.config!=config{
         if !s.can_change_config(){return Err("configuration change requires flat reconciled state".into())}
         reader.preflight(account).await?;
         cashflow(&reader,&mut s,&store).await?;
-        s.change_config(config)?;store.commit(&mut s)?;
+        s.change_config(config)?;store.commit_worker(&mut s).await?;
     }
     // No new admission before recovery of any retained pending intent.
     let mut available=None;let mut refreshed=Instant::now()-Duration::from_secs(60);
@@ -497,9 +510,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     let current=ipc.latest.borrow().signals(t)[0];
                     if let Some(signal)=current{
                         if let Some(prepared)=s.emergency_exit(signal,t,p){
-                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit(&mut next)?;s=next;
+                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
                             if journal::utc_ns()?>=prepared.valid_until_ns{
-                                let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;
+                                let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;
                             }else{let _=reader.post_ioc(&prepared).await;state="emergency_reduce_only_reconcile";}
                         }
                     }
@@ -518,10 +531,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }
                     let protected=protection(&reader,p,account,a,s.expected_stop_micro).await?;
                     if a!=0&&protected.is_some()&&s.stop_id!=protected{
-                        let mut next=s.clone();next.stop_id=protected;next.stop_verified=true;store.commit(&mut next)?;s=next;
+                        let mut next=s.clone();next.stop_id=protected;next.stop_verified=true;store.commit_worker(&mut next).await?;s=next;
                     }
                     if a!=0&&protected.is_none(){
-                        let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit(&mut next)?;s=next;
+                        let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit_worker(&mut next).await?;s=next;
                         return Err("live stop unverified".into())
                     }
                     if a==0{Ok(Some(cashflow(&reader,&mut s,&store).await?))}else{Ok(None)}
@@ -533,13 +546,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
                 if let Some(prepared)=s.admit(signal,t,p,available.unwrap_or(0)){
-                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit(&mut next)?;s=next;
+                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
                     // Re-read the latest signal after journal fsync. If the
                     // deadline passed, prove no send by local transition.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
                     if !s.prepared_still_valid(&prepared,signal,current,t,p,available.unwrap_or(0)){
-                        let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
+                        let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
                         // Even an ambiguous POST result retains the pending id.
@@ -558,7 +571,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if accounting.as_ref().is_some_and(|(_,h)|h.is_finished()){
                 let (d,h)=accounting.take().unwrap();
                 if let Ok(Ok(fills))=h.await{
-                    let _=apply_deferred_accounting(&mut s,&store,&d,&fills)?;
+                    let _=apply_deferred_accounting(&mut s,&store,&d,&fills).await?;
                 }
             }
             if accounting.is_none()&&last_accounting.elapsed()>=Duration::from_secs(2){
@@ -578,6 +591,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["account_preflight_verified"]=json!(startup_verified);
             v["accounting_in_flight"]=json!(accounting.is_some());
             v["accounting_network_blocks_exit"]=json!(false);
+            v["state_journal_disk_worker"]=json!(true);
+            v["pre_order_durable_ack_required"]=json!(true);
+            v["ram_first_enabled"]=json!(false);
+            v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["orders_enabled"]=json!(startup_verified&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
