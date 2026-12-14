@@ -377,7 +377,7 @@ impl DurableRuntime{
         let f:RamSessionFence=read(&self.dir.join(RAM_SESSION_FENCE))?;
         if self.ram_first||checks!=3||f.started_ns!=started||f.account!=self.account||f.products!=self.products||
             now<started||now-started<30_000_000_000{return Err(err("RAM recovery confirmation invalid"))}
-        self.recovery_receipts(started)?;
+        if self.recovery_receipts(started)?.is_empty(){return Err(err("RAM recovery has no positive terminal evidence"))}
         self.record(json!({"kind":"ram_session_recovered","previous_started_ns":started,"verified_checks":checks,
             "observed_ns":now,"scope":"testnet_flat_reconciled_history"}))?;
         fs::remove_file(self.dir.join(RAM_SESSION_FENCE))?;self.dir_handle.sync_all()?;Ok(())
@@ -844,6 +844,53 @@ impl DurableRuntime{
         for a in [Asset::Btc,Asset::Eth]{assert!(s.observe_recovery(a,0,true,T,T).unwrap());}
         s.finish_ram_session().unwrap();drop(s);
         assert!(DurableRuntime::open(&d,42,[12,13]).is_ok());fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn dirty_ram_session_replays_completed_roundtrip_and_preserves_fence_until_verified(){
+        use crate::demo_reconcile::{ExecutionProof,TerminalReceipt,OrderDiagnostics,FillReceipt};
+        let d=dir();let a=Asset::Btc;
+        let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session(None).unwrap();
+        let fence:RamSessionFence=read(&d.join(RAM_SESSION_FENCE)).unwrap();
+        let t=fence.started_ns+1;
+        for (offset,side,before,reduce_only,oid,price) in [
+            (0,Direction::Buy,0,false,77,5_000_000_000_000i64),
+            (1_000_000,Direction::Sell,5,true,78,5_020_000_000_000i64)]{
+            let now=t+offset;let e=ev(a,now,before);
+            let i=Intent{id:format!("recovery-{}",oid),product_id:12,side,size:5,reduce_only,before};
+            let p=e.product.prepare(&i,e.quote,now,SHARED_CAPITAL_MICRO).unwrap();
+            assert!(s.admit_local(a,p,SHARED_CAPITAL_MICRO,now,now+MAX_AGE_NS).unwrap().is_some());
+            s.persist_ram_admission(a).unwrap();
+            let proof=ExecutionProof{receipt:TerminalReceipt{order:OrderEvidence{id:i.id.clone(),product_id:12,side,size:5,filled:5,reduce_only,terminal:Terminal::Filled},
+                exchange_order_id:oid,diagnostics:OrderDiagnostics::default()},actual_lots:if reduce_only{0}else{5},observed_ns:now+1,zero_fills_verified:false};
+            assert_eq!(s.confirm_execution(a,&proof,now/1000-1000,now+1).unwrap(),Outcome::Reconciled);
+            let deferred=s.deferred_front(a).unwrap();
+            let fill=FillReceipt{id:format!("fill-{}",oid),lots:5,price_e8:price,commission_e8:10_000_000,created_at:"mock".into()};
+            assert!(s.complete_deferred(a,&deferred,&[fill]).unwrap());
+            if reduce_only{assert!(s.post_exit_flat_verified(a,now,now+1).unwrap());}
+        }
+        // Simulated interrupted session: worker drains, but no clean shutdown.
+        drop(s);assert!(d.join(RAM_SESSION_FENCE).exists());
+        let inspected=inspect_ram_fence(&d).unwrap();
+        let mut recovered=inspected.replay(&d).unwrap();
+        assert_eq!(recovered.recovery_receipts(fence.started_ns).unwrap().len(),2);
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+        assert!(recovered.clear_verified_recovery_fence(fence.started_ns,2,fence.started_ns+31*T).is_err());
+        assert!(recovered.clear_verified_recovery_fence(fence.started_ns,3,fence.started_ns+29*T).is_err());
+        assert!(d.join(RAM_SESSION_FENCE).exists());
+        recovered.clear_verified_recovery_fence(fence.started_ns,3,fence.started_ns+31*T).unwrap();
+        assert!(!d.join(RAM_SESSION_FENCE).exists());
+        drop(recovered);let reopened=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        assert_eq!(reopened.accounting_report()["assets"][0]["closed_receipt_pairs"],1);
+        assert_eq!(reopened.runtime.demo[0].owned,0);drop(reopened);fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn dirty_empty_session_cannot_prove_no_unjournaled_post(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        s.start_ram_session(None).unwrap();let f:RamSessionFence=read(&d.join(RAM_SESSION_FENCE)).unwrap();
+        drop(s);let mut s=inspect_ram_fence(&d).unwrap().replay(&d).unwrap();
+        assert!(s.recovery_receipts(f.started_ns).unwrap().is_empty());
+        assert!(s.clear_verified_recovery_fence(f.started_ns,3,f.started_ns+31*T).is_err());
+        drop(s);assert!(d.join(RAM_SESSION_FENCE).exists());fs::remove_dir_all(d).unwrap();
     }
     #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
