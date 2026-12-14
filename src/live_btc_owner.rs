@@ -273,7 +273,8 @@ impl Reservation{
     }
 }
 // Every committed state is an immutable, sequential journal record. Publish
-// through fsync+rename; a crash before rename leaves no submitted authority.
+// through fsync+rename. The compact reservation separately preserves any
+// pending submission whose full snapshot has not yet been published.
 struct Store{dir:PathBuf,_lock:File}
 impl Store{
     fn open(dir:&Path)->R<Self>{
@@ -293,8 +294,8 @@ impl Store{
             prior=Some(s);
         }
         // A leftover next-sequence temp file was never renamed into authority.
-        // POST is only allowed after commit returns. Remove it under the owner
-        // lock, preserving every durable intent and never retrying a POST.
+        // The compact reservation, if present, preserves the pending ID.
+        // Remove only the unpublished snapshot under the owner lock.
         let next=prior.as_ref().map_or(1,|s|s.seq.saturating_add(1));
         let temp=self.dir.join(format!("{next:020}.tmp"));
         if temp.exists(){if !fs::symlink_metadata(&temp)?.file_type().is_file(){return Err("invalid journal temp".into())}fs::remove_file(temp)?;File::open(&self.dir)?.sync_all()?;}
@@ -745,6 +746,75 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         r.observe(t+Duration::from_secs(45),true);assert!(!r.permits(0));
         r.observe(t+Duration::from_secs(50),true);assert!(r.permits(0));
         assert!(RestartRecovery::new(t,false).permits(0));
+    }
+    fn reservation_fixture(t:u64)->(State,Product,Signal){
+        let s=State::new(42,27,1_000_000_000,t).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        (s,p,sig)
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn compact_reservation_recovers_post_timeout_before_full_journal(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-reserved-crash-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let (mut s,product,sig)=reservation_fixture(t);store.commit_worker(&mut s).await.unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();s.begin(&p,sig,t).unwrap();
+        store.reserve_worker(&s).await.unwrap();
+        assert!(d.join(RESERVATION).exists());
+        let disk:State=serde_json::from_reader(File::open(d.join(format!("{:020}.state.json",1))).unwrap()).unwrap();
+        assert!(disk.pending.is_none());assert!(!d.join(format!("{:020}.state.json",2)).exists());
+        let mock_exchange_accepted=p.intent.clone();
+        // Crash after mock acceptance and before response/full journal.
+        drop(s);drop(store);
+        let store=Store::open(&d).unwrap();let mut recovered=store.load().unwrap().unwrap();
+        assert_eq!(recovered.seq,2);assert_eq!(recovered.pending.as_ref().unwrap().intent,mock_exchange_accepted);
+        assert!(!d.join(RESERVATION).exists());
+        assert!(recovered.admit(sig,t,product,10_000_000).is_none());
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
+            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
+            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&p.intent,42,Asset::Btc).unwrap();
+        assert!(recovered.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
+        recovered.confirm(&receipt,1,false,Some(456),t+1).unwrap();store.commit(&mut recovered).unwrap();
+        assert_eq!(store.load().unwrap().unwrap().owned,1);
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn compact_reservation_post_return_commit_and_crash_during_cleanup(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-reserved-cleanup-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let (mut s,product,sig)=reservation_fixture(t);store.commit_worker(&mut s).await.unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();s.begin(&p,sig,t).unwrap();
+        store.reserve_worker(&s).await.unwrap();
+        let marker=fs::read(d.join(RESERVATION)).unwrap();
+        // Mock POST returned. Only now is the full snapshot committed.
+        store.commit_reserved_worker(&mut s).await.unwrap();
+        assert_eq!(s.seq,2);assert!(!d.join(RESERVATION).exists());
+        // Simulate a crash after durable full commit, before marker removal.
+        fs::write(d.join(RESERVATION),marker).unwrap();
+        drop(store);let store=Store::open(&d).unwrap();
+        let recovered=store.load().unwrap().unwrap();assert_eq!(recovered.seq,2);
+        assert_eq!(recovered.pending.as_ref().unwrap().intent,p.intent);
+        assert!(!d.join(RESERVATION).exists());assert!(recovered.admit(sig,t,product,10_000_000).is_none());
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    #[tokio::test(flavor="current_thread")]
+    async fn compact_reservation_corruption_fails_closed_and_preserves_evidence(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-reserved-invalid-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let (mut s,product,sig)=reservation_fixture(t);store.commit_worker(&mut s).await.unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();s.begin(&p,sig,t).unwrap();
+        store.reserve_worker(&s).await.unwrap();
+        assert!(store.reserve_worker(&s).await.is_err());
+        let mut marker:Value=serde_json::from_reader(File::open(d.join(RESERVATION)).unwrap()).unwrap();
+        marker["account"]=json!(43);fs::write(d.join(RESERVATION),marker.to_string()).unwrap();
+        drop(store);let store=Store::open(&d).unwrap();
+        assert!(store.load().is_err());assert!(d.join(RESERVATION).exists());
+        assert!(!d.join(format!("{:020}.state.json",2)).exists());
+        drop(store);fs::remove_dir_all(d).unwrap();
     }
     // Offline Live parity exercise. Uses the real Live state/payload and
     // journal worker, but the transport is exclusively a mock. There is no
