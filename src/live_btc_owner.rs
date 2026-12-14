@@ -414,10 +414,13 @@ async fn recover_partial_native_stop(r:&Reader,p:Product,s:&mut State,store:&Sto
     if actual(r,p).await?!=a{return Err("position changed during partial stop recovery".into())}
     store.commit(&mut next)?;*s=next;Ok(())
 }
-async fn deferred_accounting(r:&Reader,p:Product,s:&mut State,store:&Store)->R<()>{
-    let d=s.deferred.first().cloned().ok_or("no deferred receipt")?;
-    let fills=receipt_fills(r,p,&d.intent,&d.receipt,d.started_ns).await?;
-    let mut next=s.clone();next.account_front(&fills)?;store.commit(&mut next)?;*s=next;Ok(())
+// The reader task cannot mutate the execution journal. Apply a completed
+// receipt only to the same FIFO head, regardless of later exit decisions.
+fn apply_deferred_accounting(s:&mut State,store:&Store,d:&Deferred,fills:&[demo_reconcile::FillReceipt])->R<bool>{
+    let Some(front)=s.deferred.first()else{return Ok(false)};
+    if front.intent!=d.intent||front.receipt.exchange_order_id!=d.receipt.exchange_order_id||
+        front.started_ns!=d.started_ns||front.confirmed_ns!=d.confirmed_ns{return Ok(false)}
+    let mut next=s.clone();next.account_front(fills)?;store.commit(&mut next)?;*s=next;Ok(true)
 }
 async fn cashflow(r:&Reader,s:&mut State,store:&Store)->R<i64>{
     let w=r.get("/v2/wallet/balances","",false).await?;
@@ -442,7 +445,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // operator configuration; never arm using Demo variables.
     if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES"){return Err("live write gate closed".into())}
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
-    let reader=Reader::with_config(config)?;
+    let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
     let store=Store::open(&root.join("data/live-btc/orders"))?;
     let out=root.join("public/live-btc.json");
@@ -465,6 +468,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     let mut startup_verified=false;
     let mut last_accounting=Instant::now()-Duration::from_secs(60);
+    let accounting_notify=std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut accounting:Option<(Deferred,tokio::task::JoinHandle<R<Vec<demo_reconcile::FillReceipt>>>)>=None;
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
@@ -544,35 +549,40 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
         }
-        // Prioritize order/position decisions; bounded receipt work cannot
-        // keep the lane hostage to missing accounting history.
+        // Read-only fee receipt work runs independently. Drain only a
+        // finished task and never ahead of a ready reduce-only exit. A pending
+        // order retains its normal reconciliation/ownership gate.
         let exit_ready=s.owned!=0&&s.pending.is_none()&&ipc.latest.borrow().signals(journal::utc_ns()?)[0].is_some_and(|sig|
             matches!(s.config.action(sig,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
-        if !exit_ready&&s.pending.is_none()&&!s.deferred.is_empty()&&last_accounting.elapsed()>=Duration::from_secs(2){
-            last_accounting=Instant::now();
-            // Cancel only the read-only receipt fetch when a newer market
-            // signal arrives with an open position. No await occurs between
-            // the receipt result and its durable accounting commit, so the
-            // FIFO remains consistent and cancellation cannot lose receipts.
-            // Flat-state accounting remains a capital/daily-loss gate.
-            if s.owned!=0{
-                tokio::select!{
-                    biased;
-                    _=events.changed()=>{continue}
-                    _=tokio::time::timeout(Duration::from_millis(150),deferred_accounting(&reader,p,&mut s,&store))=>{}
+        if !exit_ready&&s.pending.is_none(){
+            if accounting.as_ref().is_some_and(|(_,h)|h.is_finished()){
+                let (d,h)=accounting.take().unwrap();
+                if let Ok(Ok(fills))=h.await{
+                    let _=apply_deferred_accounting(&mut s,&store,&d,&fills)?;
                 }
-            }else{
-                let _=tokio::time::timeout(Duration::from_secs(1),deferred_accounting(&reader,p,&mut s,&store)).await;
+            }
+            if accounting.is_none()&&last_accounting.elapsed()>=Duration::from_secs(2){
+                if let Some(d)=s.deferred.first().cloned(){
+                    last_accounting=Instant::now();
+                    let task=d.clone();let reader=reader.clone();let notify=accounting_notify.clone();
+                    accounting=Some((d,tokio::task::spawn_local(async move{
+                        let result=tokio::time::timeout(Duration::from_secs(2),receipt_fills(&reader,p,&task.intent,&task.receipt,task.started_ns))
+                            .await.map_err(|_|->Box<dyn std::error::Error>{"deferred receipt read timed out".into()}).and_then(|v|v);
+                        notify.notify_one();result
+                    })));
+                }
             }
         }
         if last_status.elapsed()>=Duration::from_secs(1){
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
             v["account_preflight_verified"]=json!(startup_verified);
+            v["accounting_in_flight"]=json!(accounting.is_some());
+            v["accounting_network_blocks_exit"]=json!(false);
             v["orders_enabled"]=json!(startup_verified&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
         }
-        tokio::select!{_=events.changed()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}
+        tokio::select!{_=events.changed()=>{},_=accounting_notify.notified()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}
     }
 }
 #[cfg(test)]mod tests{
