@@ -58,6 +58,7 @@ fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
 pub(crate) struct DirectTicket{prepared:Prepared,asset:Asset,account:u64,dir:PathBuf}
 #[cfg(feature="testnet-execution")]
 impl DirectTicket{
+    pub(crate) fn prepared(&self)->&Prepared{&self.prepared}
     pub(crate) fn into_parts(self)->(Prepared,Asset,u64,PathBuf){(self.prepared,self.asset,self.account,self.dir)}
 }
 pub struct DurableRuntime{
@@ -328,15 +329,17 @@ impl DurableRuntime{
     // The coordinator owns the journal and reserves collateral synchronously.
     // Network tasks receive only the immutable, already-persisted lane ticket.
     #[cfg(feature="testnet-execution")]
-    pub(crate) fn submission_ticket(&self,a:Asset,p:Prepared,writer:&crate::demo_writer::DemoWriter)->io::Result<DirectTicket>{
+    pub(crate) fn admit_ticket(&mut self,a:Asset,preview:Prepared,available:i64,now:u64,deadline:u64,writer:&crate::demo_writer::DemoWriter)->io::Result<Option<DirectTicket>>{
         self.healthy()?;
+        if writer.identity()!=(self.account,self.products){return Err(err("Demo writer identity mismatch"))}
+        let Some(p)=self.admit_local(a,preview,available,now,deadline)? else{return Ok(None)};
         let l=&self.runtime.demo[idx(a)];
         if l.halted||writer.identity()!=(self.account,self.products)||l.pending.as_ref()!=Some(&p.intent)||
            (!p.intent.reduce_only&&self.runtime.wallet.reserved_for(a)!=p.reserve_micro){return Err(err("invalid prepared submission ticket"))}
         // Validate the fully constructed payload exactly once, in the
         // coordinator. No reread of the just-synced intent on the writer path.
         crate::demo_writer::validate(&p,l,self.products[idx(a)],p.valid_until_ns).map_err(|_|err("invalid prepared payload"))?;
-        Ok(DirectTicket{prepared:p,asset:a,account:self.account,dir:self.dir.clone()})
+        Ok(Some(DirectTicket{prepared:p,asset:a,account:self.account,dir:self.dir.clone()}))
     }
     // Only a durable, explicit before-POST terminal marker proves that no
     // order was sent. A timeout, missing file or missing exchange order does not.
