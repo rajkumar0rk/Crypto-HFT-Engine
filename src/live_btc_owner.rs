@@ -453,6 +453,20 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
+// Same cooldown/check policy as Demo, using Live's own durable receipt
+// recovery and account evidence. Restricts new entries only; never delays a
+// verified reduce-only exit or clears a pending intent or integrity halt.
+struct RestartRecovery{started:Instant,checks:u8,complete:bool}
+impl RestartRecovery{
+    fn new(now:Instant,existing:bool)->Self{Self{started:now,checks:0,complete:!existing}}
+    fn observe(&mut self,now:Instant,verified:bool){
+        if self.complete{return}
+        if !verified||now.saturating_duration_since(self.started)<Duration::from_secs(30){self.checks=0;return}
+        self.checks=self.checks.saturating_add(1).min(3);
+        self.complete=self.checks==3;
+    }
+    fn permits(&self,owned:i32)->bool{owned!=0||self.complete}
+}
 pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Unit ships with NO. This code path requires explicit live feature and
     // operator configuration; never arm using Demo variables.
@@ -463,7 +477,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let store=std::sync::Arc::new(Store::open(&root.join("data/live-btc/orders"))?);
     let out=root.join("public/live-btc.json");
     let p=reader.identity_product(account).await?;
-    let mut s=if let Some(s)=store.load()?{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
+    let loaded=store.load()?;
+    let mut recovery=RestartRecovery::new(Instant::now(),loaded.is_some());
+    let mut s=if let Some(s)=loaded{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
         let (_,available)=reader.preflight(account).await?;
         if available<config.capital_micro{return Err("insufficient initial margin".into())}
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
@@ -539,9 +555,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }
                     if a==0{Ok(Some(cashflow(&reader,&mut s,&store).await?))}else{Ok(None)}
                 }.await;
-                if let Ok(v)=evidence{available=v;startup_verified=true;}
+                if let Ok(v)=evidence{
+                    available=v;startup_verified=true;
+                    recovery.observe(Instant::now(),s.owned==0&&s.pending.is_none()&&s.deferred.is_empty()&&!s.integrity_halted&&s.posted_net_e8.is_some()&&v.is_some());
+                }else{recovery.observe(Instant::now(),false);}
             }
             if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
+            else if !recovery.permits(s.owned){state="waiting_for_restart_recovery";}
             else if s.owned==0&&s.day_halted{state="daily_loss_halted";}
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
@@ -595,7 +615,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["pre_order_durable_ack_required"]=json!(true);
             v["ram_first_enabled"]=json!(false);
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
-            v["orders_enabled"]=json!(startup_verified&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
+            v["restart_recovery_verified"]=json!(recovery.complete);
+            v["restart_recovery_checks"]=json!(recovery.checks);
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
         }
@@ -604,6 +626,18 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]
+    fn live_restart_recovery_requires_cooldown_and_three_checks_without_blocking_owned_exit(){
+        let t=Instant::now();let mut r=RestartRecovery::new(t,true);
+        assert!(!r.permits(0));assert!(r.permits(1));assert!(r.permits(-1));
+        r.observe(t+Duration::from_secs(29),true);assert_eq!(r.checks,0);
+        r.observe(t+Duration::from_secs(30),true);assert_eq!(r.checks,1);
+        r.observe(t+Duration::from_secs(35),false);assert_eq!(r.checks,0);
+        r.observe(t+Duration::from_secs(40),true);
+        r.observe(t+Duration::from_secs(45),true);assert!(!r.permits(0));
+        r.observe(t+Duration::from_secs(50),true);assert!(r.permits(0));
+        assert!(RestartRecovery::new(t,false).permits(0));
+    }
     #[tokio::test(flavor="current_thread")]
     async fn live_disk_worker_acknowledges_pending_before_reopen_and_rejects_conflicts(){
         let t=1_775_000_000_000_000_000u64;
