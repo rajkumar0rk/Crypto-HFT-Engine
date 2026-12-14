@@ -240,7 +240,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"immutable_direct_ticket":true,"intent_reread_before_post":false,"batched_intent_state_directory_sync":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"immutable_direct_ticket":true,"intent_reread_before_post":false,"batched_intent_state_directory_sync":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"ready_exit_prioritized_over_accounting_commit":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
         report["local_latency_ns"]=json!({"clock":"monotonic Instant; measured intervals include instrumentation overhead","demo_ipc_refresh_ns":crate::signal_ipc::DEMO_REFRESH_NS,"assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"signal_evaluation":m.signal_eval_ns[i].report_ns(),"payload_build":m.payload_build_ns[i].report_ns(),"durable_admission":m.admission_ns[i].report_ns(),"submit_task":m.post_task_ns[i].report_ns(),"reconciliation_task":m.reconcile_task_ns[i].report_ns()})})});
         report["execution_matched_paper"]=self.audit.report();
         report
@@ -389,9 +389,19 @@ impl FastOwner{
                 self.rec[i]=Some((Instant::now(),start,tokio::task::spawn_local(async move{let result=reader.confirm_execution(a,&intent,start,ack,posted,hint).await;completion.notify_one();result})));
             }
         }
+        // A ready reduce-only exit gets first use of the coordinator.
+        // Even completed fee receipts can require synchronous disk commits;
+        // defer that work for this turn, without discarding the receipt.
+        let exit_signals=latest.borrow().signals(crate::journal::utc_ns()?);
+        let exit_ready=ASSETS.into_iter().any(|a|{
+            let i=index(a);let l=&self.state.runtime().demo[i];
+            l.owned!=0&&!l.halted&&l.pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none()&&
+                self.reader.startup_ready()[i]&&exit_signals[i].is_some_and(|sig|
+                    self.unprotected_exit[i]||matches!(sig.evaluate().for_position(pos(l)),Action::CloseLong|Action::CloseShort))
+        });
         // Accounting is a separate per-asset FIFO. No accounting task is
         // joined on the signal/exit path; only a completed result is drained.
-        for a in ASSETS{
+        if !exit_ready{for a in ASSETS{
             let i=index(a);
             if self.accounting_tasks[i].as_ref().is_some_and(|(_,h)|h.is_finished()){
                 let (d,h)=self.accounting_tasks[i].take().unwrap();
@@ -408,6 +418,7 @@ impl FastOwner{
                     self.accounting_tasks[i]=Some((d,tokio::task::spawn_local(async move{let r=reader.deferred_fills(a,&task).await;completion.notify_one();r})));
                 }
             }
+        }
         }
         let mut updated=false;
         for i in 0..5{
