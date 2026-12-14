@@ -65,6 +65,14 @@ impl Feed{
             _=>{}
         }
     }
+    // Carry fresh BBO even when mark is unavailable; zero mark is explicitly
+    // invalid for order preparation. The paper fill audit needs BBO only.
+    pub fn handoff(&self,a:Asset,now:u64)->Option<DemoQuote>{
+        let q=self.quote[idx(a)]?;
+        if q.exchange_ns>q.received_ns||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||q.bid<=0||q.ask<q.bid||q.bid_size<=0||q.ask_size<=0{return None}
+        let (mark,at)=self.mark[idx(a)].filter(|(p,t)|*p>0&&*t<=now&&now-*t<=MAX_AGE_NS).unwrap_or((0,0));
+        Some(DemoQuote{quote:q,mark_micro:mark,mark_at:at})
+    }
     pub fn quote(&self,a:Asset,now:u64)->Option<DemoQuote>{
         let i=idx(a);let q=self.quote[i]?;let (mark,at)=self.mark[i]?;
         if q.exchange_ns>now||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||at>now||now-at>MAX_AGE_NS{return None}
@@ -96,9 +104,11 @@ impl Feed{
         let mut f=Feed::default();
         f.ingest(br#"{"type":"ob_l1","sy":"BTCUSD","bp":"50000","ap":"50001","bs":"5","as":"5","ts":1775000000000000}"#,t);
         assert!(f.quote(Asset::Btc,t).is_none());
+        assert_eq!(f.handoff(Asset::Btc,t).unwrap().mark_micro,0);
+        assert!(f.handoff(Asset::Btc,t+MAX_AGE_NS+1).is_none());
         f.ingest(br#"{"type":"mark_price","sy":"MARK:BTCUSD","p":"50000.12345678","ts":1775000000000000}"#,t);
         assert_eq!(f.quote(Asset::Btc,t).unwrap().mark_micro,50000123456);
         assert!(f.quote(Asset::Eth,t).is_none());assert!(f.quote(Asset::Btc,t+MAX_AGE_NS+1).is_none());
-        f.gap();assert!(f.quote(Asset::Btc,t).is_none());
+        f.gap();assert!(f.quote(Asset::Btc,t).is_none());assert!(f.handoff(Asset::Btc,t).is_none());
     }
 }
