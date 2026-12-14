@@ -104,6 +104,11 @@ impl Audit{
         // Fixed-size history of diagnostics, not quotes. Existing log retention
         // applies to the full transition stream.
         println!("DEMO_MATCH_EVENT {v}");
+        // Keep the existing bounded asynchronous redacted diagnostics as a
+        // second source when stdout rotates. No synchronous order-path I/O.
+        if matches!(kind,"missed_opportunity"|"prepost_rejected"|"terminal_exchange_evidence"){
+            crate::demo_diagnostics::emit("execution_match_event",v.clone());
+        }
         if self.recent.len()==32{self.recent.pop_front();}
         self.recent.push_back(v);
     }
@@ -141,7 +146,7 @@ impl Audit{
         self.event(i,now,"admitted",json!({"attempt":seq,"opportunity_start_ns":episode_start,"reduce_only":p.intent.reduce_only,"lots":p.intent.size}));
     }
     pub fn sample(&mut self,now:u64,latest:&Latest){
-        let demo=latest.demos(now);
+        let demo=latest.demo_bbo(now);
         for i in 0..2{
             let Some(a)=self.lanes[i].attempt.as_mut()else{continue};
             if a.model.is_some()||!should_sample(a.observations.back(),now,demo[i]){continue}
