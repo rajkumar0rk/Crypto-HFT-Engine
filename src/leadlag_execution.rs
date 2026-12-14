@@ -43,6 +43,13 @@ impl Lane{
     // Atomic create-new journal; even an ambiguous network failure must retain
     // the pending record. Never reuse an existing client ID or overwrite evidence.
     pub fn persist_intent(&mut self,intent:Intent,dir:&Path)->io::Result<()>{
+        self.persist_intent_file(intent,dir)?;
+        File::open(dir)?.sync_all()
+    }
+    // The direct owner commits the intent and its state record in the same
+    // directory, then syncs that directory once before issuing any ticket.
+    // Other callers retain the original fully durable standalone operation.
+    pub(crate) fn persist_intent_file(&mut self,intent:Intent,dir:&Path)->io::Result<()>{
         if self.halted||self.pending.is_some()||intent.product_id!=self.product_id||intent.before!=self.owned||
             intent.id.is_empty()||intent.id.len()>32||!intent.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')||
             intent.size<=0||intent.size>LOTS{return Err(io::Error::other("invalid or unresolved intent"))}
@@ -53,7 +60,7 @@ impl Lane{
         let mut f=OpenOptions::new().write(true).create_new(true).open(path)?;
         self.pending=Some(intent);
         serde_json::to_writer(&mut f,self.pending.as_ref().unwrap()).map_err(io::Error::other)?;
-        f.flush()?;f.sync_all()?;File::open(dir)?.sync_all()?;Ok(())
+        f.flush()?;f.sync_all()?;Ok(())
     }
     // POST acknowledgement alone is not a fill. Only terminal order evidence
     // AND a matching independently observed position can resolve an intent.
