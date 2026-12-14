@@ -53,6 +53,11 @@ impl Latest{
             if s.asset!=a{return None}Signal::new(a,s.binance,s.delta,now)
         })
     }
+    // Independent BBO-only view for the Demo fill audit; not a risk reference.
+    pub(crate) fn demo_bbo(&self,now:u64)->[Option<DemoQuote>;2]{
+        if self.demo_ns==0||self.demo_ns>now||now-self.demo_ns>HEARTBEAT_NS{return [None;2]}
+        self.demo.map(|d|d.filter(|d|{let q=d.quote;q.bid>0&&q.ask>=q.bid&&q.bid_size>0&&q.ask_size>0&&q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=MAX_AGE_NS}))
+    }
     pub fn demos(&self,now:u64)->[Option<DemoQuote>;2]{
         if self.demo_ns==0||self.demo_ns>now||now-self.demo_ns>HEARTBEAT_NS{return [None;2]}
         self.demo.map(|d|d.filter(|d|{let q=d.quote;q.bid>0&&q.ask>=q.bid&&q.bid_size>0&&q.ask_size>0&&q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=MAX_AGE_NS&&d.mark_micro>0&&d.mark_at<=now&&now-d.mark_at<=MAX_AGE_NS}))
@@ -96,6 +101,16 @@ impl Receiver{
 impl Drop for Receiver{fn drop(&mut self){self.task.abort();let _=fs::remove_file(&self.path);}}
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn demo_bbo_without_mark_is_audit_only(){
+        let t=10_000_000_000;
+        let q=crate::Quote{bid:100,ask:101,bid_size:1,ask_size:1,exchange_ns:t,received_ns:t,sequence:1};
+        let d=DemoQuote{quote:q,mark_micro:0,mark_at:0};
+        let mut latest=Latest::default();
+        assert!(latest.accept(Packet{sent_ns:t,payload:Payload::Demo([Some(d),None])},t));
+        assert!(latest.demo_bbo(t)[0].is_some());
+        assert!(latest.demos(t)[0].is_none());
+        assert!(latest.demo_bbo(t+HEARTBEAT_NS+1)[0].is_none());
+    }
     #[tokio::test]async fn live_and_demo_receive_same_btc_signal_on_separate_sockets(){
         let d=std::env::temp_dir().join(format!("hft-live-ipc-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
         fs::create_dir(&d).unwrap();fs::set_permissions(&d,fs::Permissions::from_mode(0o700)).unwrap();
