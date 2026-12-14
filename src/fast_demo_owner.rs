@@ -203,12 +203,13 @@ impl FastOwner{
             match e.kind(){std::io::ErrorKind::WouldBlock=>"startup_journal_locked".into(),std::io::ErrorKind::PermissionDenied=>"startup_journal_permission_denied".into(),_=>e.into()}
         })?;
         // Opt-in testnet experiment; default runtime is unchanged.
-        if std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES"){state.start_ram_session()?;}
+        let completion=Arc::new(Notify::new());
+        if std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES"){state.start_ram_session(Some(completion.clone()))?;}
         let ram_startup_verified=!state.ram_first();
         let now=Instant::now();
         let ioc_retry=state.last_direct_intents().map(IocRetry::restored);
         Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),ram_startup_verified,
-            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion:Arc::new(Notify::new()),ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],unprotected_exit:[false;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
+            cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion,ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],unprotected_exit:[false;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
     pub fn state(&self)->&DurableRuntime{&self.state}
