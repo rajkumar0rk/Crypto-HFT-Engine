@@ -546,7 +546,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         }
         // Prioritize order/position decisions; bounded receipt work cannot
         // keep the lane hostage to missing accounting history.
-        if s.pending.is_none()&&!s.deferred.is_empty()&&last_accounting.elapsed()>=Duration::from_secs(2){
+        let exit_ready=s.owned!=0&&s.pending.is_none()&&ipc.latest.borrow().signals(journal::utc_ns()?)[0].is_some_and(|sig|
+            matches!(s.config.action(sig,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
+        if !exit_ready&&s.pending.is_none()&&!s.deferred.is_empty()&&last_accounting.elapsed()>=Duration::from_secs(2){
             last_accounting=Instant::now();
             // Cancel only the read-only receipt fetch when a newer market
             // signal arrives with an open position. No await occurs between
