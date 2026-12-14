@@ -62,3 +62,17 @@ jobs:
         run: |
           cargo test --features live-orders
           cargo build --release --features live-orders --bin live-btc-execution
+
+      - name: Package tested offline BTC candidate
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 btc-candidate
+          install -m 0600 target/release/live-btc-execution btc-candidate/live-btc-execution
+          printf '%s\n' "$GITHUB_SHA" > btc-candidate/COMMIT
+          (cd btc-candidate && sha256sum live-btc-execution COMMIT > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: live-btc-offline-candidate
+          path: btc-candidate/
+          if-no-files-found: error
+          retention-days: 7
