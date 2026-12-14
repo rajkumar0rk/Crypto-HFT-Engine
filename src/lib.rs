@@ -16,6 +16,8 @@ pub mod crossimpact;
 pub mod toxicity;
 pub mod leadlag;
 pub mod leadlag_execution;
+#[cfg(test)]
+mod ram_execution_model;
 pub mod leadlag_paper;
 pub mod demo_order;
 pub mod demo_market;
