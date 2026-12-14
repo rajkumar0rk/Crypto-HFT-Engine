@@ -276,16 +276,19 @@ pub(crate) async fn confirm_execution(t:&Testnet,account:u64,product:Product,i:&
     if !receipt.matches(i)||ack.is_some_and(|id|id!=receipt.exchange_order_id){return Err("reconcile_ack_id_mismatch".into())}
     cache.borrow_mut().terminal=Some((receipt.order.clone(),receipt.exchange_order_id,receipt.diagnostics.clone()));
     let zero=receipt.order.filled==0;
-    if zero{
-        // Retain the strict zero-fill retry rule. A cancelled status alone
-        // does not establish a complete absence of fill receipts.
+    let q=format!("?product_id={}",product.id);
+    // Both independent reads start only after the exact terminal IOC is known.
+    // Zero fill still requires exhaustive fill evidence AND the matching position.
+    let actual=if zero{
         let end_us=crate::journal::utc_ns()?/1000;
         let fq=format!("?product_ids={}&start_time={}&end_time={}&page_size=50",product.id,start_us,end_us);
-        let rows=all(t,"/v2/fills",&fq).await?;
+        let (rows,pos)=tokio::try_join!(
+            all(t,"/v2/fills",&fq),
+            async{Ok::<Value,Box<dyn std::error::Error>>(t.request(Method::GET,"/v2/positions",&q,"").await?)}
+        )?;
         fills(&rows,i,&receipt.order,receipt.exchange_order_id,product.asset)?;
-    }
-    let q=format!("?product_id={}",product.id);
-    let actual=position(&t.request(Method::GET,"/v2/positions",&q,"").await?)?;
+        position(&pos)?
+    }else{position(&t.request(Method::GET,"/v2/positions",&q,"").await?)?};
     let expected=i.before+if i.side==Direction::Buy{receipt.order.filled}else{-receipt.order.filled};
     if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
     Ok(ExecutionProof{receipt,actual_lots:actual,observed_ns:crate::journal::utc_ns()?,zero_fills_verified:zero})

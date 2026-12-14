@@ -59,14 +59,31 @@ impl IocRetry{
     }
     fn confirm_terminal(&mut self,o:&crate::leadlag_execution::OrderEvidence,d:Option<&crate::demo_reconcile::OrderDiagnostics>,zero_verified:bool,now:u64){
         self.eligible_until_ns=0;
-        if self.attempts==1&&self.continuous&&self.root.as_deref()==Some(o.id.as_str())
-            &&o.filled==0&&o.terminal==Terminal::Cancelled&&zero_verified
+        let exact=self.root.as_deref().is_some_and(|root|
+            (self.attempts==1&&root==o.id.as_str())||
+            (self.attempts==2&&o.id.strip_suffix("-r")==Some(root)));
+        if exact&&o.filled==0&&o.terminal==Terminal::Cancelled&&zero_verified
             &&d.and_then(|d|d.cancellation_reason.as_deref())==Some("no_match_at_price"){
-            self.eligible_until_ns=now.saturating_add(MAX_AGE_NS);
+            if !self.continuous{
+                // A genuinely new signal episode was observed while the old
+                // IOC was pending. Re-arm only after proven zero fill.
+                // The next fresh observation plans a new unique intent.
+                *self=Self::default();
+            }else if self.attempts==1{
+                self.eligible_until_ns=now.saturating_add(MAX_AGE_NS);
+            }
         }
     }
+    fn retry_blocker(&self,now:u64,d:Option<crate::demo_order::DemoQuote>)->Option<&'static str>{
+        if self.attempts!=1{return Some("ioc_retry_budget_exhausted")}
+        if !self.continuous{return Some("ioc_retry_signal_interrupted")}
+        if self.eligible_until_ns==0{return Some("ioc_retry_zero_fill_not_eligible")}
+        if self.eligible_until_ns<=now{return Some("ioc_retry_window_expired")}
+        if !d.is_some_and(|d|d.quote.received_ns>self.price_after_ns){return Some("ioc_retry_fresh_demo_price_missing")}
+        None
+    }
     fn can_retry(&self,now:u64,d:Option<crate::demo_order::DemoQuote>)->bool{
-        self.attempts==1&&self.continuous&&self.eligible_until_ns>now&&d.is_some_and(|d|d.quote.received_ns>self.price_after_ns)
+        self.retry_blocker(now,d).is_none()
     }
     fn next_id(&self,now:u64,i:usize)->Option<String>{
         if self.attempts==0{Some(format!("hft-{:016x}-{}",now,i))}
@@ -155,7 +172,7 @@ impl Snapshot{
 }
 #[derive(Default)]
 struct Metrics{
-    snapshot_success:u64,snapshot_failure:u64,snapshot_invalidated:u64,last_snapshot_ms:u64,
+    snapshot_success:u64,snapshot_failure:u64,snapshot_invalidated:u64,last_snapshot_ms:u64,background_reads_preempted:u64,
     candidates:[u64;2],price_rejected:[u64;2],prepared:[u64;2],acknowledged:[u64;2],
     demo_payloads:[u64;2],signal_fallback_payloads:[u64;2],payload_unavailable:[u64;2],same_asset_pending:[u64;2],
     ioc_retry_submitted:[u64;2],ioc_retry_eligible:[u64;2],ioc_retry_filled:[u64;2],ioc_retry_zero:[u64;2],ws_terminal_hints:[u64;2],
@@ -212,7 +229,7 @@ impl FastOwner{
         let mut report=json!({"architecture":"independent_network_lanes_single_durable_coordinator",
             "background_snapshot":true,"independent_evidence_groups":true,"evidence_groups":groups,"snapshot_ready_transitions":m.snapshot_ready_transitions,"evidence_ready_fraction":if self.observed_ns>0{Some(self.ready_ns as f64/self.observed_ns as f64)}else{None},"snapshot_counter_semantics":"successful evidence compositions versus failed individual groups; use per-group rates for failure comparisons","latency_window":512,"snapshot_latency":m.snapshot_latency.report(),"http_reader_latency":self.reader.latency_report(),"http_writer_latency":self.writer.latency_report(),"snapshot_max_age_ms":MAX_AGE_NS/1_000_000,
             "snapshot_refresh_min_ms":FAST_REFRESH.as_millis(),"configuration_refresh_ms":REFRESH.as_millis(),"snapshot_success":m.snapshot_success,"snapshot_failure":m.snapshot_failure,
-            "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,
+            "snapshot_invalidated":m.snapshot_invalidated,"last_snapshot_ms":m.last_snapshot_ms,"background_reads_preempted":m.background_reads_preempted,
             "snapshot_age_ms":self.cache.and_then(|s|crate::journal::utc_ns().ok().map(|n|n.saturating_sub(s.lanes[0].3)/1_000_000)),
             "submission_in_flight":self.posts.each_ref().map(|p|p.is_some()) ,"reconcile_in_flight":self.rec.each_ref().map(|p|p.is_some()),"accounting_in_flight":self.accounting_tasks.each_ref().map(|p|p.is_some()),"accounting_pending":ASSETS.map(|a|self.state.deferred_count(a)),"post_exit_flat_check_pending":ASSETS.map(|a|self.state.flat_check_pending(a)),"accounting_failures":self.accounting_failures,"verified_unprotected_exit_required":self.unprotected_exit});
         report["assets"]=json!(ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"candidates":m.candidates[i],"executable_price_rejections":m.price_rejected[i],
@@ -232,9 +249,21 @@ impl FastOwner{
         // A stale read-only request can complete safely. Its generation is
         // rejected; no POST or reconciliation task is cancelled.
     }
+    // Only read-only background tasks can be preempted. Never cancel POST,
+    // reconciliation, accounting or a lane's initial product discovery.
+    fn preempt_background_reads(&mut self){
+        let ready=self.reader.startup_ready();
+        for i in 0..5{
+            if (i==2||i==3)&&!ready[i-2]{continue}
+            if let Some(h)=self.refresh[i].take(){
+                h.abort();
+                self.metrics.background_reads_preempted+=1;
+            }
+        }
+    }
     fn launch_snapshot(&mut self,private:&watch::Receiver<Status>){
         // Prioritize actual order receipts over redundant diagnostic reads.
-        // Existing in-flight reads finish; new background requests resume
+        // On admission redundant in-flight reads are preempted; new reads resume
         // after both local order lanes are resolved.
         let pending=self.state.runtime().demo.iter().any(|l|l.pending.is_some());
         let ready=self.reader.startup_ready();
@@ -276,7 +305,19 @@ impl FastOwner{
             for i in 0..2{self.retry[i]=self.retry[i].min(Instant::now()+Duration::from_millis(100));}
             let ws=*private.borrow();
             for i in 0..2{
-                if ws.terminal_hint(i,crate::status::unix_ms()).is_some(){self.retry[i]=Instant::now();}
+                // Never inspect an audit being written by a POST task.
+                // Only an idle reconciler with an actual terminal hint needs
+                // to read durable identity evidence; normal ticks do not.
+                if self.posts[i].is_none()&&self.rec[i].is_none()&&self.retry[i]>Instant::now(){
+                    if let (Some(intent),Some(h))=(self.state.runtime().demo[i].pending.as_ref(),ws.terminal_wakeup(i,crate::status::unix_ms())){
+                        let a=ASSETS[i];
+                        let ack=self.state.pending_ack_id(a)?;
+                        let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
+                        // Incomplete WS snapshots can accelerate REST,
+                        // never replace its lookup.
+                        if h.evidence(intent,ack,start,now).is_some(){self.retry[i]=Instant::now();}
+                    }
+                }
             }
         }
         if self.cache.is_some_and(|s|!s.valid(now,ep,self.generation)){self.cache=None;}
@@ -316,7 +357,11 @@ impl FastOwner{
                             }
                         }
                         match outcome{
-                        Outcome::Reconciled=>{if self.reconcile_errors[i].take().is_some(){crate::demo_diagnostics::emit("reconciliation_recovered",json!({"asset":label(a),"client_order_id":e.order.id,"exchange_order_id":e.exchange_order_id,"attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i]}));}self.reconcile_attempts[i]=0;self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();}
+                        Outcome::Reconciled=>{if self.reconcile_errors[i].take().is_some(){crate::demo_diagnostics::emit("reconciliation_recovered",json!({"asset":label(a),"client_order_id":e.order.id,"exchange_order_id":e.exchange_order_id,"attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i]}));}self.reconcile_attempts[i]=0;self.metrics.reconcile_latency[i].push(self.metrics.reconcile_ms[i]);self.metrics.reconciled[i]+=1;reconciled=true;self.invalidate();
+                            // A completed exit needs a fresh flat/protection bracket;
+                            // do not wait for the periodic background timer.
+                            if self.state.flat_check_pending(a){self.next_refresh[4]=Instant::now();}
+                        }
                         Outcome::Wait=>{self.reconcile_errors[i]=Some("terminal_receipt_or_position_not_verified");crate::demo_diagnostics::emit("reconciliation_wait",json!({"asset":label(a),"client_order_id":e.order.id,"exchange_order_id":e.exchange_order_id,"reason":"terminal_receipt_or_position_not_verified","attempt":self.reconcile_attempts[i],"elapsed_ms":self.metrics.reconcile_ms[i]}));self.audit.block(i,now,"terminal_receipt_or_position_not_verified");},
                         _=>{self.invalidate();return Ok(Cycle::Halted)}
                     }},
@@ -463,7 +508,7 @@ impl FastOwner{
             // cancellation retry is eligible. No automatic price chasing.
             let retrying=self.ioc_retry[i].attempts>0;
             if retrying&&!self.ioc_retry[i].can_retry(now,demo[i]){
-                self.audit.block(i,now,"ioc_retry_budget_or_fresh_price");
+                self.audit.block(i,now,self.ioc_retry[i].retry_blocker(now,demo[i]).unwrap_or("ioc_retry_budget_or_fresh_price"));
                 continue
             }
             let Some(id)=self.ioc_retry[i].next_id(now,i)else{continue};
@@ -514,7 +559,7 @@ impl FastOwner{
             println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={} price_source={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],source.label());
             launched=true;
         }
-        if launched{self.invalidate();}
+        if launched{self.preempt_background_reads();self.invalidate();}
         self.launch_snapshot(private);
         Ok(if submitted{Cycle::SubmittedNotFill}else if reconciled{Cycle::Reconciled}else if launched||self.state.runtime().demo.iter().any(|l|l.pending.is_some()){Cycle::UnknownRetained}else if !self.reader.startup_ready().iter().any(|r|*r){Cycle::WaitingForExchange}else if market_fresh{Cycle::NoIntent}else{Cycle::WaitingForMarket})
     }
@@ -533,6 +578,8 @@ impl FastOwner{
         let mut e=Evidence{order:OrderEvidence{id:id.clone(),product_id:13,side:Direction::Sell,size:5,filled:0,reduce_only:false,terminal:Terminal::Cancelled},exchange_order_id:12,fills:vec![],actual_lots:0,protection_verified:false,isolated_verified:true,available_e8:10000000000,observed_ns:t+1,order_diagnostics:Some(OrderDiagnostics{cancellation_reason:Some("no_match_at_price".into()),..Default::default()})};
         assert!(!r.can_retry(t+1,Some(d)));
         r.confirmed(&e,t+1);assert!(!r.can_retry(t+2,Some(d)));
+        assert_eq!(r.retry_blocker(t+2,Some(d)),Some("ioc_retry_fresh_demo_price_missing"));
+        assert_eq!(r.retry_blocker(t+1+MAX_AGE_NS,Some(d)),Some("ioc_retry_window_expired"));
         d.quote.received_ns=t+2;
         assert!(r.can_retry(t+2,Some(d)));assert!(!r.can_retry(t+2,None));
         assert!(!r.can_retry(t+1+MAX_AGE_NS,Some(d)));
@@ -544,6 +591,26 @@ impl FastOwner{
         let old=Intent{id,product_id:13,side:Direction::Sell,size:5,reduce_only:false,before:0};
         let mut restored=IocRetry::restored(Some(old));restored.observe(Action::OpenShort,true,false);
         assert!(restored.next_id(t+5,1).is_none());restored.observe(Action::Hold,true,false);assert_eq!(restored.attempts,0);
+    }
+    #[test]fn interrupted_episode_rearms_only_after_exact_confirmed_zero_fill(){
+        let t=10_000_000_000;
+        let mut r=IocRetry::default();
+        r.observe(Action::OpenShort,true,false);
+        let id=r.next_id(t,1).unwrap();r.admitted(&id,t);
+        r.observe(Action::Hold,true,true);
+        r.observe(Action::OpenShort,true,true);
+        let mut o=crate::leadlag_execution::OrderEvidence{id:id.clone(),product_id:13,side:Direction::Sell,size:5,filled:0,reduce_only:false,terminal:Terminal::Cancelled};
+        let d=crate::demo_reconcile::OrderDiagnostics{cancellation_reason:Some("no_match_at_price".into()),..Default::default()};
+        r.confirm_terminal(&o,Some(&d),false,t+2);
+        assert_eq!(r.attempts,1);
+        o.id="foreign".into();
+        r.confirm_terminal(&o,Some(&d),true,t+3);
+        assert_eq!(r.attempts,1);
+        o.id=id.clone();
+        r.confirm_terminal(&o,Some(&d),true,t+4);
+        r.observe(Action::OpenShort,true,false);
+        assert_eq!(r.attempts,0);
+        assert_ne!(r.next_id(t+5,1).unwrap(),id);
     }
     #[test]fn evidence_groups_never_mix_epoch_or_extend_oldest_timestamp(){
         let t=10_000_000_000;let ep=(1,2,0,true,true);let p=|part|Some(TimedPart{part,epoch:ep,generation:5,finished:t+100});

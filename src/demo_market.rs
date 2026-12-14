@@ -32,19 +32,20 @@ impl Feed{
             }
             Some("ticker")=>{
                 // Independent exchange timestamp, never replace an earlier
-                // timestamp with local receipt time. Backup snapshots only.
+                // timestamp with local receipt time. Backup snapshots refresh before
+                // the primary sample expires, avoiding artificial freshness gaps.
                 let Some(at)=v["ts"].as_u64().or_else(||v["ts"].as_str()?.parse().ok()).and_then(|t|t.checked_mul(1000))else{return};
                 if at>now||now-at>MAX_AGE_NS{return}
                 let Some(rows)=v["d"].as_array()else{return};
                 for row in rows{
                     let i=match row["s"].as_str(){Some("BTCUSD")=>0,Some("ETHUSD")=>1,_=>continue};
                     if let Some(p)=row["m"].as_str().and_then(mark_micro).filter(|p|*p>0){
-                        if self.mark[i].is_none_or(|(_,old)|at>=old&&now.saturating_sub(old)>MAX_AGE_NS){self.mark[i]=Some((p,at));self.marks[i]+=1;}
+                        if self.mark[i].is_none_or(|(_,old)|at>old&&now.saturating_sub(old)>=MAX_AGE_NS/2){self.mark[i]=Some((p,at));self.marks[i]+=1;}
                     }
                     let fields=(row["q"][0].as_str(),row["q"][1].as_str(),row["q"][2].as_str(),row["q"][3].as_str());
                     if let (Some(ap),Some(asz),Some(bp),Some(bs))=fields{
                         if let (Some(ask),Some(ask_size),Some(bid),Some(bid_size))=(crate::fixed(ap,6),crate::fixed(asz,8),crate::fixed(bp,6),crate::fixed(bs,8)){
-                            if bid>0&&ask>=bid&&ask_size>0&&bid_size>0&&self.quote[i].is_none_or(|q|at>=q.exchange_ns&&now.saturating_sub(q.exchange_ns)>MAX_AGE_NS){
+                            if bid>0&&ask>=bid&&ask_size>0&&bid_size>0&&self.quote[i].is_none_or(|q|at>q.exchange_ns&&now.saturating_sub(q.exchange_ns)>=MAX_AGE_NS/2){
                                 self.quote[i]=Some(Quote{bid,ask,bid_size,ask_size,exchange_ns:at,received_ns:now,sequence:at});self.updates[i]+=1;
                             }
                         }
@@ -64,6 +65,14 @@ impl Feed{
             }
             _=>{}
         }
+    }
+    // Carry fresh BBO even when mark is unavailable; zero mark is explicitly
+    // invalid for order preparation. The paper fill audit needs BBO only.
+    pub fn handoff(&self,a:Asset,now:u64)->Option<DemoQuote>{
+        let q=self.quote[idx(a)]?;
+        if q.exchange_ns>q.received_ns||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||q.bid<=0||q.ask<q.bid||q.bid_size<=0||q.ask_size<=0{return None}
+        let (mark,at)=self.mark[idx(a)].filter(|(p,t)|*p>0&&*t<=now&&now-*t<=MAX_AGE_NS).unwrap_or((0,0));
+        Some(DemoQuote{quote:q,mark_micro:mark,mark_at:at})
     }
     pub fn quote(&self,a:Asset,now:u64)->Option<DemoQuote>{
         let i=idx(a);let q=self.quote[i]?;let (mark,at)=self.mark[i]?;
@@ -91,14 +100,29 @@ impl Feed{
         assert_eq!(mark_micro("1.123456789123"),Some(1123456));
         assert!(mark_micro("1.123456x").is_none());
     }
+    #[test]fn ticker_backup_refreshes_before_primary_expires(){
+        let t=1775000000000000000;
+        let mut f=Feed::default();
+        f.ingest(br#"{"type":"ticker","ts":1775000000000000,"d":[{"s":"BTCUSD","m":"50000","q":["50001","5","50000","5"]}]}"#,t);
+        let now=t+1_500_000_000;
+        f.ingest(br#"{"type":"ticker","ts":1775000001500000,"d":[{"s":"BTCUSD","m":"50002","q":["50003","5","50002","5"]}]}"#,now);
+        let q=f.quote(Asset::Btc,t+MAX_AGE_NS+1).unwrap();
+        assert_eq!(q.quote.exchange_ns,now);
+        assert_eq!(q.mark_at,now);
+        // Delayed ticker must not overwrite newer evidence.
+        f.ingest(br#"{"type":"ticker","ts":1775000000000000,"d":[{"s":"BTCUSD","m":"40000","q":["40001","5","40000","5"]}]}"#,now);
+        assert_eq!(f.quote(Asset::Btc,now).unwrap().mark_micro,50_002_000_000);
+    }
     #[test]fn fresh_both_inputs_and_gap(){
         let t=1775000000000000000;
         let mut f=Feed::default();
         f.ingest(br#"{"type":"ob_l1","sy":"BTCUSD","bp":"50000","ap":"50001","bs":"5","as":"5","ts":1775000000000000}"#,t);
         assert!(f.quote(Asset::Btc,t).is_none());
+        assert_eq!(f.handoff(Asset::Btc,t).unwrap().mark_micro,0);
+        assert!(f.handoff(Asset::Btc,t+MAX_AGE_NS+1).is_none());
         f.ingest(br#"{"type":"mark_price","sy":"MARK:BTCUSD","p":"50000.12345678","ts":1775000000000000}"#,t);
         assert_eq!(f.quote(Asset::Btc,t).unwrap().mark_micro,50000123456);
         assert!(f.quote(Asset::Eth,t).is_none());assert!(f.quote(Asset::Btc,t+MAX_AGE_NS+1).is_none());
-        f.gap();assert!(f.quote(Asset::Btc,t).is_none());
+        f.gap();assert!(f.quote(Asset::Btc,t).is_none());assert!(f.handoff(Asset::Btc,t).is_none());
     }
 }
