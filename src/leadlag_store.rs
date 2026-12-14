@@ -14,6 +14,33 @@ const MAX_RECORD:u64=1024*1024;
 const VERSION:u32=1;
 #[cfg(feature="testnet-execution")]
 const RAM_SESSION_FENCE:&str="ram-first-session.pending";
+#[cfg(feature="testnet-execution")]
+#[derive(Serialize,Deserialize)]
+pub(crate) struct RamSessionFence{pub version:u32,pub started_ns:u64,pub account:u64,pub products:[u64;2]}
+#[cfg(feature="testnet-execution")]
+pub(crate) struct RamInspection{pub fence:RamSessionFence,pub intent_ids:HashSet<String>,_lock:File}
+#[cfg(feature="testnet-execution")]
+pub(crate) fn inspect_ram_fence(dir:&Path)->io::Result<RamInspection>{
+    // Inspection is mutually exclusive with every execution owner. Never
+    // remove the fence, edit files, or authorize orders from this function.
+    #[cfg(unix)]if fs::symlink_metadata(dir)?.permissions().mode()&0o077!=0{return Err(err("state directory must be private"))}
+    let lock=OpenOptions::new().read(true).write(true).open(dir.join("owner.lock"))?;
+    fs2::FileExt::try_lock_exclusive(&lock)?;
+    let fence:RamSessionFence=read(&dir.join(RAM_SESSION_FENCE))?;
+    let expected=DurableRuntime::existing_identity(dir)?;
+    if fence.version!=1||fence.started_ns==0||fence.started_ns>crate::journal::utc_ns()?||(fence.account,fence.products)!=expected{return Err(err("RAM recovery fence identity invalid"))}
+    let mut intent_ids=HashSet::new();
+    for e in fs::read_dir(dir)?{
+        let e=e?;let name=e.file_name().into_string().map_err(|_|err("invalid journal filename"))?;
+        if let Some(id)=name.strip_suffix(".intent.json"){
+            if !valid_id(id)||!e.file_type()?.is_file(){return Err(err("invalid intent filename"))}
+            let intent:Intent=read(&e.path())?;
+            if intent.id!=id||!fence.products.contains(&intent.product_id){return Err(err("RAM recovery intent identity invalid"))}
+            intent_ids.insert(id.to_owned());
+        }
+    }
+    Ok(RamInspection{fence,intent_ids,_lock:lock})
+}
 fn err(s:&str)->io::Error{io::Error::other(s)}
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
 fn valid_id(s:&str)->bool{!s.is_empty()&&s.len()<=32&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')}
@@ -188,7 +215,8 @@ impl DurableRuntime{
         let mut options=OpenOptions::new();options.write(true).create_new(true);
         #[cfg(unix)]options.mode(0o600);
         let mut f=options.open(self.dir.join(RAM_SESSION_FENCE))?;
-        f.write_all(b"RAM-first recovery required after unclean shutdown\n")?;f.sync_all()?;self.dir_handle.sync_all()?;
+        let fence=RamSessionFence{version:1,started_ns:crate::journal::utc_ns()?,account:self.account,products:self.products};
+        serde_json::to_writer(&mut f,&fence).map_err(io::Error::other)?;f.sync_all()?;self.dir_handle.sync_all()?;
         self.ram_first=true;Ok(())
     }
     #[cfg(feature="testnet-execution")]
@@ -613,7 +641,10 @@ impl DurableRuntime{
         s.persist_ram_admission(Asset::Btc).unwrap();
         let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
         assert!(persisted.state.demo.iter().all(|l|l.pending.is_some()));
-        assert!(s.finish_ram_session().is_err());drop(s);
+        assert!(s.finish_ram_session().is_err());
+        assert!(inspect_ram_fence(&d).is_err());drop(s);
+        let inspected=inspect_ram_fence(&d).unwrap();
+        assert_eq!(inspected.intent_ids.len(),2);assert_eq!(inspected.fence.products,[12,13]);drop(inspected);
         assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
         fs::remove_dir_all(d).unwrap();
     }
