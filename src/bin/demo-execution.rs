@@ -37,7 +37,9 @@ async fn run(root:&Path)->R<()>{
     // Never remove the fence or assume that missing history proves no order.
     // The exclusive owner lock is also held by the inspection routine.
     let dir=root.join("data/demo-execution-journal");
-    if dir.join("ram-first-session.pending").try_exists()?{
+    let recovery_requested=std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES")&&
+        std::env::var("HFT_DEMO_RAM_AUTO_RECOVER").as_deref()==Ok("YES");
+    if dir.join("ram-first-session.pending").try_exists()?&&!recovery_requested{
         let inspection=tokio::time::timeout(Duration::from_secs(30),
             crypto_hft_engine::demo_recovery::inspect_ram_recovery(&dir)).await;
         let report=match inspection{
@@ -53,7 +55,10 @@ async fn run(root:&Path)->R<()>{
     // Journal, identity and leverage failures remain fail-closed.
     let mut startup_backoff=2;
     let mut owner=loop{
-        match FastOwner::connect(&root.join("data/demo-execution-journal")).await{
+        if recovery_requested&&dir.join("ram-first-session.pending").try_exists()?{
+            status::atomic_write(&out,&json!({"mode":"demo_execution","state":"startup_recovery_verifying","orders_enabled":false,"updated_ns":journal::utc_ns()?}).to_string())?;
+        }
+        match FastOwner::connect(&dir).await{
             Ok(owner)=>break owner,
             Err(e)=>{
                 let diagnostic=reason(e.as_ref());
@@ -61,7 +66,14 @@ async fn run(root:&Path)->R<()>{
                 let state=if retry{"startup_retry"}else{"startup_failed"};
                 eprintln!("DEMO_EXECUTION_STARTUP state={state} diagnostic={diagnostic}");
                 status::atomic_write(&out,&json!({"mode":"demo_execution","state":state,"orders_enabled":false,"diagnostic":diagnostic,"diagnostic_logging":crypto_hft_engine::demo_diagnostics::report(),"updated_ns":journal::utc_ns()?}).to_string())?;
-                if !retry{return Err(e)}
+                if !retry{
+                    if dir.join("ram-first-session.pending").try_exists()?{
+                        let inspection=tokio::time::timeout(Duration::from_secs(30),crypto_hft_engine::demo_recovery::inspect_ram_recovery(&dir)).await;
+                        let report=match inspection{Ok(Ok(v))=>v,_=>json!({"fence_retained":true,"orders_enabled":false})};
+                        status::atomic_write(&out,&json!({"mode":"demo_execution","state":"startup_recovery_required","orders_enabled":false,"diagnostic":diagnostic,"recovery":report,"updated_ns":journal::utc_ns()?}).to_string())?;
+                    }
+                    return Err(e)
+                }
                 tokio::time::sleep(Duration::from_secs(startup_backoff)).await;
                 startup_backoff=(startup_backoff*2).min(10);
             }
