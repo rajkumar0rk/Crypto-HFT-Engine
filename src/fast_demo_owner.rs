@@ -240,7 +240,7 @@ impl FastOwner{
                 "reconcile_errors":m.reconcile_error[i],"last_reconcile_error":self.reconcile_errors[i],"reconcile_attempts":self.reconcile_attempts[i],"cache_admissions":m.cache_admission[i],
                 "freshness_budget_rejections":m.budget_rejected[i],"entry_freshness_budget_ms":0,"candidate_to_prepare":m.prepare_latency[i].report(),"persist_latency":m.persist_latency[i].report(),"submit_task_latency":m.post_latency[i].report(),"reconcile_latency":m.reconcile_latency[i].report(),"last_signal_to_prepare_ms":m.signal_to_prepare_ms[i],"last_persist_ms":m.persist_ms[i],
                 "last_submit_task_ms":m.post_ack_ms[i],"last_reconcile_ms":m.reconcile_ms[i]})}));
-        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
+        report["local_order_path"]=json!({"mode":"signal_local_admission_order_post_verify","blocking_pre_order_gets":0,"single_payload_build":true,"immutable_direct_ticket":true,"intent_reread_before_post":false,"batched_intent_state_directory_sync":true,"predicted_ack_budget_ms":0,"background_verification":true,"background_verification_blocks_order":false,"extra_price_fee_guard":false,"demo_quote_required":false,"payload_prepared_at_signal":true,"parallel_asset_reconciliation":true,"same_asset_exit_independent_of_accounting":true,"terminal_order_and_position_required":true,"new_entry_waits_for_deferred_accounting":true,"max_ioc_retries":MAX_IOC_RETRIES,"retry_requires_confirmed_zero_fill":true,"retry_requires_fresh_signal_and_demo_price":true,"retry_budget_recovered":true,"ioc_price_tolerance_bps":5,"ws_terminal_confirmation_with_rest_fallback":true,"background_reads_deferred_during_orders":true,"local_permit_ready":self.lane_permits(),"immutable_receipt_recovery_cache":true,"reconciliation_backoff_max_ms":4000,"per_asset_product_permit":false,"independent_product_startup":true,"product_startup_ready":self.reader.startup_ready(),"durable_intent":true});
         report["local_latency_ns"]=json!({"clock":"monotonic Instant; measured intervals include instrumentation overhead","demo_ipc_refresh_ns":crate::signal_ipc::DEMO_REFRESH_NS,"assets":ASSETS.map(|a|{let i=index(a);json!({"asset":label(a),"signal_evaluation":m.signal_eval_ns[i].report_ns(),"payload_build":m.payload_build_ns[i].report_ns(),"durable_admission":m.admission_ns[i].report_ns(),"submit_task":m.post_task_ns[i].report_ns(),"reconciliation_task":m.reconcile_task_ns[i].report_ns()})})});
         report["execution_matched_paper"]=self.audit.report();
         report
@@ -542,14 +542,14 @@ impl FastOwner{
             let deadline=preview.valid_until_ns;
             let persist=Instant::now();
             if now>=deadline{self.metrics.budget_rejected[i]+=1;self.audit.block(i,now,"local_deadline_expired");continue}
-            let Some(p)=self.state.admit_local(a,preview,SHARED_CAPITAL_MICRO,now,deadline)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
+            let Some(ticket)=self.state.admit_ticket(a,preview,SHARED_CAPITAL_MICRO,now,deadline,&self.writer)?else{self.audit.block(i,now,"durable_admission_or_shared_reservation_gate");continue};
             self.metrics.admission_ns[i].push(persist.elapsed().as_nanos().min(u64::MAX as u128) as u64);
             let Some(product)=self.reader.known_product(a)else{continue};
             match source{SignalPriceSource::DemoBbo=>self.metrics.demo_payloads[i]+=1,SignalPriceSource::ProductionSignalBbo=>self.metrics.signal_fallback_payloads[i]+=1}
-            let (lane,dir)=self.state.submission_ticket(a,&p,&self.writer)?;
+            let p=ticket.prepared();
             if self.ioc_retry[i].attempts==1{self.metrics.ioc_retry_submitted[i]+=1;}
             self.ioc_retry[i].admitted(&p.intent.id,now);
-            self.audit.prepared(i,now,&p,product);
+            self.audit.prepared(i,now,p,product);
             self.metrics.prepared[i]+=1;self.metrics.cache_admission[i]+=1;
             self.metrics.signal_to_prepare_ms[i]=now.saturating_sub(self.candidate_since[i])/1_000_000;
             self.metrics.persist_ms[i]=persist.elapsed().as_millis() as u64;
@@ -564,7 +564,7 @@ impl FastOwner{
                     trace.set(GuardTrace{at:now,reason:"passed"});true
                 };
                 let timing=std::cell::Cell::new(PostTiming::default());
-                let result=writer.submit_with_guard(a,&p,&lane,&dir,guard,|t|timing.set(t)).await;
+                let result=writer.submit_ticket(ticket,guard,|t|timing.set(t)).await;
                 completion.notify_one();(result,trace.get(),timing.get())
             })));
             println!("DEMO_STAGE asset={} stage=prepared candidate_to_prepare_ms={} persist_ms={} price_source={}",label(a),self.metrics.signal_to_prepare_ms[i],self.metrics.persist_ms[i],source.label());
