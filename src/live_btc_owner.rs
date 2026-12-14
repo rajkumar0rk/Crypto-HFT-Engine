@@ -30,7 +30,7 @@ fn wallet_balance_config(v:&Value,account:u64,c:LiveConfig)->R<(i128,i64)>{
     if avail<0||avail as i128*100>b{return Err("available exceeds total or negative".into())}
     Ok((b,avail.min(c.capital_micro)))
 }
-#[derive(Clone,Debug,Serialize,Deserialize)]
+#[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 struct Pending{intent:Intent,started_ns:u64,body:Value}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Deferred{intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64}
@@ -235,6 +235,43 @@ impl State{
         Ok(())
     }
 }
+// A compact reservation is the only per-order durable write before POST.
+// The full execution snapshot is published AFTER POST returns. Keeping the
+// exact pending identity and payload makes a crash or timeout recoverable
+// through the existing read-only reconciliation path, never a blind retry.
+const RESERVATION:&str="pending-reservation.json";
+const RESERVATION_TMP:&str="pending-reservation.tmp";
+#[derive(Serialize,Deserialize)]
+struct Reservation{
+    base_seq:u64,account:u64,pid:u64,epoch_ns:u64,
+    pending:Pending,last_signal_ns:u64,
+}
+impl Reservation{
+    fn from_state(s:&State)->R<Self>{
+        if !s.valid()||s.seq==0{return Err("invalid live reservation state".into())}
+        let pending=s.pending.clone().ok_or("live reservation missing pending intent")?;
+        if pending.intent.id!=format!("lb-{:016x}",s.seq.checked_add(1).ok_or("sequence overflow")?)||
+            s.last_signal_ns==0||s.last_signal_ns>pending.started_ns{
+            return Err("live reservation identity invalid".into())
+        }
+        Ok(Self{base_seq:s.seq,account:s.account,pid:s.pid,epoch_ns:s.epoch_ns,pending,last_signal_ns:s.last_signal_ns})
+    }
+    fn identity_matches(&self,s:&State)->bool{
+        self.account==s.account&&self.pid==s.pid&&self.epoch_ns==s.epoch_ns
+    }
+    fn pending_matches(&self,s:&State)->bool{
+        self.identity_matches(s)&&s.pending.as_ref()==Some(&self.pending)&&s.last_signal_ns==self.last_signal_ns
+    }
+    fn restore(&self,s:&mut State)->R<()>{
+        if !self.identity_matches(s)||self.base_seq!=s.seq||s.pending.is_some()||
+            self.last_signal_ns<=s.last_signal_ns||self.last_signal_ns>self.pending.started_ns||
+            self.pending.intent.id!=format!("lb-{:016x}",s.seq.checked_add(1).ok_or("sequence overflow")?){
+            return Err("live reservation replay mismatch".into())
+        }
+        s.pending=Some(self.pending.clone());s.last_signal_ns=self.last_signal_ns;
+        if !s.valid(){return Err("invalid recovered live reservation".into())}Ok(())
+    }
+}
 // Every committed state is an immutable, sequential journal record. Publish
 // through fsync+rename; a crash before rename leaves no submitted authority.
 struct Store{dir:PathBuf,_lock:File}
@@ -261,7 +298,68 @@ impl Store{
         let next=prior.as_ref().map_or(1,|s|s.seq.saturating_add(1));
         let temp=self.dir.join(format!("{next:020}.tmp"));
         if temp.exists(){if !fs::symlink_metadata(&temp)?.file_type().is_file(){return Err("invalid journal temp".into())}fs::remove_file(temp)?;File::open(&self.dir)?.sync_all()?;}
+        // A published reservation may survive an accepted POST, or a
+        // crash before POST. In either case restore pending ownership and
+        // require terminal exchange evidence. Never infer zero fill.
+        let marker=self.dir.join(RESERVATION);let scratch=self.dir.join(RESERVATION_TMP);
+        if scratch.try_exists()?{
+            if marker.try_exists()?||!fs::symlink_metadata(&scratch)?.file_type().is_file(){return Err("invalid live reservation scratch".into())}
+            fs::remove_file(&scratch)?;File::open(&self.dir)?.sync_all()?;
+        }
+        if marker.try_exists()?{
+            let reservation=self.read_reservation()?;
+            let s=prior.as_mut().ok_or("reservation without base journal")?;
+            if s.seq==reservation.base_seq{
+                reservation.restore(s)?;self.commit(s)?;
+            }else if Some(s.seq)!=reservation.base_seq.checked_add(1)||!reservation.pending_matches(s){
+                return Err("live reservation journal mismatch".into())
+            }
+            self.clear_reservation()?;
+        }
         Ok(prior)
+    }
+    fn read_reservation(&self)->R<Reservation>{
+        let p=self.dir.join(RESERVATION);
+        if !fs::symlink_metadata(&p)?.file_type().is_file(){return Err("invalid live reservation file".into())}
+        Ok(serde_json::from_reader(File::open(p)?)?)
+    }
+    fn clear_reservation(&self)->R<()>{
+        fs::remove_file(self.dir.join(RESERVATION))?;File::open(&self.dir)?.sync_all()?;Ok(())
+    }
+    fn reserve(&self,s:&State)->R<()>{
+        let reservation=Reservation::from_state(s)?;
+        let path=self.dir.join(RESERVATION);let tmp=self.dir.join(RESERVATION_TMP);
+        if path.try_exists()?||tmp.try_exists()?{return Err("unresolved live reservation".into())}
+        let base=self.dir.join(format!("{:020}.state.json",s.seq));
+        let mut prior:State=serde_json::from_reader(File::open(base)?)?;
+        if !prior.valid(){return Err("invalid live reservation base".into())}
+        reservation.restore(&mut prior)?;
+        // Ensure the reservation restores the exact intended state, not a
+        // changed budget, position, risk limit or other state transition.
+        if serde_json::to_value(&prior)?!=serde_json::to_value(s)?{return Err("live reservation base changed".into())}
+        let mut f=OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        serde_json::to_writer(&mut f,&reservation)?;f.flush()?;f.sync_all()?;drop(f);
+        fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
+    }
+    fn commit_reserved(&self,s:&mut State)->R<()>{
+        let r=self.read_reservation()?;
+        if r.base_seq!=s.seq||!r.pending_matches(s){return Err("live reservation commit mismatch".into())}
+        self.commit(s)?;self.clear_reservation()
+    }
+    async fn reserve_worker(self:&std::sync::Arc<Self>,s:&State)->R<()>{
+        let store=self.clone();let snapshot=s.clone();
+        tokio::task::spawn_blocking(move||store.reserve(&snapshot).map_err(|e|e.to_string()))
+            .await.map_err(|_|"live reservation worker join failed")?
+            .map_err(|e|->Box<dyn std::error::Error>{e.into()})
+    }
+    async fn commit_reserved_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
+        let store=self.clone();let mut snapshot=s.clone();
+        let committed=tokio::task::spawn_blocking(move||{
+            store.commit_reserved(&mut snapshot).map_err(|e|e.to_string())?;
+            Ok::<State,String>(snapshot)
+        }).await.map_err(|_|"live journal worker join failed")?
+          .map_err(|e|->Box<dyn std::error::Error>{e.into()})?;
+        *s=committed;Ok(())
     }
     fn commit(&self,s:&mut State)->R<()>{
         if !s.valid(){return Err("invalid journal state".into())}
@@ -526,10 +624,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     let current=ipc.latest.borrow().signals(t)[0];
                     if let Some(signal)=current{
                         if let Some(prepared)=s.emergency_exit(signal,t,p){
-                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
+                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.reserve_worker(&next).await?;s=next;
                             if journal::utc_ns()?>=prepared.valid_until_ns{
+                                store.commit_reserved_worker(&mut s).await?;
                                 let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;
-                            }else{let _=reader.post_ioc(&prepared).await;state="emergency_reduce_only_reconcile";}
+                            }else{
+                                let _=reader.post_ioc(&prepared).await;
+                                store.commit_reserved_worker(&mut s).await?;
+                                state="emergency_reduce_only_reconcile";
+                            }
                         }
                     }
                 }
@@ -566,17 +669,20 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
                 if let Some(prepared)=s.admit(signal,t,p,available.unwrap_or(0)){
-                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
-                    // Re-read the latest signal after journal fsync. If the
-                    // deadline passed, prove no send by local transition.
+                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.reserve_worker(&next).await?;s=next;
+                    // Re-read the latest signal after the compact durable
+                    // reservation. Detailed journal follows the POST.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
                     if !s.prepared_still_valid(&prepared,signal,current,t,p,available.unwrap_or(0)){
+                        store.commit_reserved_worker(&mut s).await?;
                         let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
                         // Even an ambiguous POST result retains the pending id.
-                        let _=reader.post_ioc(&prepared).await;state="submitted_reconcile_required";
+                        let _=reader.post_ioc(&prepared).await;
+                        store.commit_reserved_worker(&mut s).await?;
+                        state="submitted_reconcile_required";
                     }
                     available=None;startup_verified=false;refreshed=Instant::now()-Duration::from_secs(60);
                 }
@@ -613,6 +719,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
             v["pre_order_durable_ack_required"]=json!(true);
+            v["pre_order_journal_mode"]=json!("compact_pending_reservation");
+            v["full_journal_after_post"]=json!(true);
             v["ram_first_enabled"]=json!(false);
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
