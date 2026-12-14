@@ -224,6 +224,22 @@ impl DemoWriter{
         assert!(submit_audited(&mut m,Asset::Btc,42,&p,&d,false,||Ok(p.valid_until_ns+1),||true,|_|{}).await.is_err());
         assert_eq!(m.calls,0);std::fs::remove_dir_all(d).unwrap();
     }
+    #[tokio::test]async fn ram_first_audit_is_created_only_after_transport_returns(){
+        struct NoPrewrite{dir:std::path::PathBuf,calls:u32}
+        impl Transport for NoPrewrite{
+            async fn post(&mut self,_:&str)->R<Value>{
+                assert_eq!(std::fs::read_dir(&self.dir)?.count(),0);
+                self.calls+=1;Err("mock lost response".into())
+            }
+        }
+        let (p,_)=fixture(Asset::Btc);let d=dir();let mut m=NoPrewrite{dir:d.clone(),calls:0};
+        assert_eq!(submit_audited(&mut m,Asset::Btc,42,&p,&d,true,||Ok(1),||true,|_|{}).await.unwrap(),Submission::Unknown);
+        assert_eq!(m.calls,1);
+        let rows=std::fs::read_to_string(d.join("test-1.submission.jsonl")).unwrap();
+        let last:Value=serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(last["event"],"unknown_reconcile_before_any_retry");
+        std::fs::remove_dir_all(d).unwrap();
+    }
     #[tokio::test]async fn guard_rejection_proves_no_post(){
         let (p,mut l)=fixture(Asset::Btc);let d=dir();l.persist_intent(p.intent.clone(),&d).unwrap();
         let mut m=Mock{calls:0,response:Some(ack(Asset::Btc,l.product_id))};
