@@ -604,6 +604,33 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[tokio::test(flavor="current_thread")]
+    async fn live_disk_worker_acknowledges_pending_before_reopen_and_rejects_conflicts(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-worker-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();
+        s.begin(&p,sig,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let seq=s.seq;assert_eq!(seq,2);
+        assert_eq!(store.load().unwrap().unwrap().pending.unwrap().intent,p.intent);
+        assert!(Store::open(&d).is_err());
+        // An I/O conflict must not advance the caller's acknowledged state.
+        let path=d.join(format!("{:020}.state.json",seq+1));
+        fs::write(&path,b"conflict").unwrap();
+        assert!(store.commit_worker(&mut s).await.is_err());assert_eq!(s.seq,seq);
+        assert_eq!(fs::read(&path).unwrap(),b"conflict");fs::remove_file(path).unwrap();
+        drop(store);let store=Store::open(&d).unwrap();let reopened=store.load().unwrap().unwrap();
+        assert_eq!(reopened.pending.as_ref().unwrap().intent,p.intent);
+        assert!(reopened.admit(sig,t,product,10_000_000).is_none());
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]fn unchanged_market_reuses_validated_payload_but_changed_or_stale_market_is_checked(){
         let t=1_775_000_000_000_000_000u64;
         let s=State::new(42,27,2_000_000_000,t).unwrap();
