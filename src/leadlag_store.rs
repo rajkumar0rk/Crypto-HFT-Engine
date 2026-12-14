@@ -185,7 +185,9 @@ impl DurableRuntime{
             self.deferred.iter().any(|q|!q.is_empty())||self.flat_check_pending.iter().any(|x|*x){
             return Err(err("RAM-first requires a reconciled flat journal"))
         }
-        let mut f=OpenOptions::new().write(true).create_new(true).mode(0o600).open(self.dir.join(RAM_SESSION_FENCE))?;
+        let mut options=OpenOptions::new();options.write(true).create_new(true);
+        #[cfg(unix)]options.mode(0o600);
+        let mut f=options.open(self.dir.join(RAM_SESSION_FENCE))?;
         f.write_all(b"RAM-first recovery required after unclean shutdown\n")?;f.sync_all()?;self.dir_handle.sync_all()?;
         self.ram_first=true;Ok(())
     }
@@ -587,6 +589,41 @@ impl DurableRuntime{
         assert!(s.post_exit_flat_verified(a,t,t+1).unwrap());
         drop(s);let s=DurableRuntime::open(&d,42,[12,13]).unwrap();assert!(!s.flat_check_pending(a));
         drop(s);fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn ram_admission_does_not_write_and_other_lane_commit_masks_volatile_state(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
+        s.start_ram_session().unwrap();
+        let before=fs::read_dir(&d).unwrap().count();let seq=s.seq;
+        let make=|a:Asset,id:&str|{
+            let e=ev(a,T,0);let i=Intent{id:id.into(),product_id:e.product.id,side:Direction::Buy,size:5,reduce_only:false,before:0};
+            e.product.prepare(&i,e.quote,T,SHARED_CAPITAL_MICRO).unwrap()
+        };
+        let btc=make(Asset::Btc,"ram-btc");let eth=make(Asset::Eth,"ram-eth");
+        assert!(s.admit_local(Asset::Btc,btc.clone(),SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_some());
+        assert!(s.admit_local(Asset::Btc,btc,SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_none());
+        assert!(s.admit_local(Asset::Eth,eth,SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_some());
+        assert_eq!(fs::read_dir(&d).unwrap().count(),before);assert_eq!(s.seq,seq);
+        assert!(s.runtime.demo.iter().all(|l|l.pending.is_some()));
+        s.persist_ram_admission(Asset::Eth).unwrap();
+        let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
+        assert!(persisted.state.demo[0].pending.is_none());assert_eq!(persisted.state.wallet.reserved_for(Asset::Btc),0);
+        assert!(persisted.state.demo[1].pending.is_some());
+        assert!(s.runtime.demo[0].pending.is_some());
+        s.persist_ram_admission(Asset::Btc).unwrap();
+        let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
+        assert!(persisted.state.demo.iter().all(|l|l.pending.is_some()));
+        assert!(s.finish_ram_session().is_err());drop(s);
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
+    #[test]fn ram_fence_releases_only_after_verified_flat_shutdown(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session().unwrap();
+        assert!(s.finish_ram_session().is_err());
+        for a in [Asset::Btc,Asset::Eth]{assert!(s.observe_recovery(a,0,true,T,T).unwrap());}
+        s.finish_ram_session().unwrap();drop(s);
+        assert!(DurableRuntime::open(&d,42,[12,13]).is_ok());fs::remove_dir_all(d).unwrap();
     }
     #[test]fn simultaneous_lane_reservations_are_durable_and_bounded(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
