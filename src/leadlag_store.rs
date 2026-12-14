@@ -308,7 +308,8 @@ impl DurableRuntime{
         }else{
             if p.stop_micro.is_none()||!self.runtime.wallet.reserve(a,p.reserve_micro,available){return Ok(None)}
         }
-        if let Err(e)=self.runtime.demo[i].persist_intent(intent.clone(),&self.dir){
+        // Both files are synced before the directory sync in record().
+        if let Err(e)=self.runtime.demo[i].persist_intent_file(intent.clone(),&self.dir){
             self.poisoned=true;self.invalidate_recovery();return Err(e)
         }
         self.known_ids.insert(intent.id.clone());
