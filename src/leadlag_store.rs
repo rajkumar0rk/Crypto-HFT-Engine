@@ -80,6 +80,72 @@ fn read<T:serde::de::DeserializeOwned>(p:&Path)->io::Result<T>{
     if b.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
     serde_json::from_slice(&b).map_err(io::Error::other)
 }
+// Each accepted command is immutable and ordered by the sole coordinator.
+#[cfg(feature="testnet-execution")]
+enum JournalJob{Write(Record,Option<Intent>),Barrier(std::sync::mpsc::Sender<()>)}
+#[cfg(feature="testnet-execution")]
+struct JournalWorker{
+    tx:Option<std::sync::mpsc::SyncSender<JournalJob>>,
+    thread:Option<std::thread::JoinHandle<()>>,
+    durable:std::sync::Arc<std::sync::atomic::AtomicU64>,
+    failed:std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+#[cfg(feature="testnet-execution")]
+impl JournalWorker{
+    fn start(dir:PathBuf,seq:u64)->io::Result<Self>{
+        use std::sync::{Arc,atomic::{AtomicU64,AtomicBool,Ordering}};
+        let (tx,rx)=std::sync::mpsc::sync_channel(128);
+        let durable=Arc::new(AtomicU64::new(seq));let failed=Arc::new(AtomicBool::new(false));
+        let done=durable.clone();let error=failed.clone();
+        let thread=std::thread::Builder::new().name("demo-state-journal".into()).spawn(move||{
+            let mut last=seq;
+            while let Ok(job)=rx.recv(){
+                match job{
+                    JournalJob::Write(record,intent)=>{
+                        let result=(||{
+                            if last.checked_add(1)!=Some(record.seq){return Err(err("journal worker sequence mismatch"))}
+                            if let Some(i)=intent{
+                                let mut f=OpenOptions::new().write(true).create_new(true).open(dir.join(format!("{}.intent.json",i.id)))?;
+                                serde_json::to_writer(&mut f,&i).map_err(io::Error::other)?;f.sync_all()?;
+                            }
+                            write_record(&dir,&record)?;Ok::<(),io::Error>(())
+                        })();
+                        if result.is_err(){error.store(true,Ordering::Release);break}
+                        last=record.seq;done.store(last,Ordering::Release);
+                    }
+                    JournalJob::Barrier(reply)=>{let _=reply.send(());}
+                }
+            }
+        })?;
+        Ok(Self{tx:Some(tx),thread:Some(thread),durable,failed})
+    }
+    fn healthy(&self)->bool{!self.failed.load(std::sync::atomic::Ordering::Acquire)}
+    fn durable(&self)->u64{self.durable.load(std::sync::atomic::Ordering::Acquire)}
+    fn enqueue(&self,r:Record,intent:Option<Intent>)->io::Result<()>{
+        if !self.healthy(){return Err(err("journal worker failed"))}
+        self.tx.as_ref().ok_or_else(||err("journal worker closed"))?.try_send(JournalJob::Write(r,intent))
+            .map_err(|_|err("journal worker queue unavailable"))
+    }
+    // Only shutdown/tests may wait on the worker; never the signal loop.
+    fn flush(&self)->io::Result<()>{
+        let (tx,rx)=std::sync::mpsc::channel();
+        self.tx.as_ref().ok_or_else(||err("journal worker closed"))?.send(JournalJob::Barrier(tx)).map_err(|_|err("journal worker failed"))?;
+        rx.recv().map_err(|_|err("journal worker failed"))?;
+        if !self.healthy(){return Err(err("journal worker failed"))}Ok(())
+    }
+}
+#[cfg(feature="testnet-execution")]
+impl Drop for JournalWorker{
+    fn drop(&mut self){drop(self.tx.take());if let Some(t)=self.thread.take(){let _=t.join();}}
+}
+fn write_record(dir:&Path,r:&Record)->io::Result<()>{
+    let bytes=serde_json::to_vec(r).map_err(io::Error::other)?;
+    if bytes.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
+    let mut opt=OpenOptions::new();opt.write(true).create_new(true);
+    #[cfg(unix)]opt.mode(0o600);
+    let mut f=opt.open(dir.join(filename(r.seq)))?;
+    f.write_all(&bytes)?;f.sync_all()?;File::open(dir)?.sync_all()?;Ok(())
+}
 fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
 // Only the durable coordinator can construct this immutable, one-use
 // submission capability. A recovered pending intent cannot obtain one.
@@ -100,9 +166,14 @@ pub struct DurableRuntime{
     #[cfg(feature="testnet-execution")] flat_check_pending:[bool;2],
     #[cfg(feature="testnet-execution")] ram_first:bool,
     #[cfg(feature="testnet-execution")] volatile:[Option<(Prepared,u64)>;2],
+    #[cfg(feature="testnet-execution")] journal_worker:Option<JournalWorker>,
+    #[cfg(feature="testnet-execution")] pending_record_seq:[u64;2],
 }
 impl Drop for DurableRuntime{
     fn drop(&mut self){
+        // Keep exclusive ownership until all queued disk operations finish.
+        #[cfg(feature="testnet-execution")]
+        drop(self.journal_worker.take());
         // Explicit unlock before closing. A concurrent fork can briefly
         // retain the open file description despite close-on-exec. Unlocking
         // the owner's description permits an immediate clean restart without
@@ -196,7 +267,7 @@ impl DurableRuntime{
         if known_ids!=intents||!submissions.is_subset(&known_ids){return Err(err("orphan intent/submission; manual read-only reconciliation required"))}
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
-        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending,#[cfg(feature="testnet-execution")] ram_first:false,#[cfg(feature="testnet-execution")] volatile:[None,None]};
+        let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending,#[cfg(feature="testnet-execution")] ram_first:false,#[cfg(feature="testnet-execution")] volatile:[None,None],#[cfg(feature="testnet-execution")] journal_worker:None,#[cfg(feature="testnet-execution")] pending_record_seq:[0;2]};
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
@@ -217,6 +288,7 @@ impl DurableRuntime{
         let mut f=options.open(self.dir.join(RAM_SESSION_FENCE))?;
         let fence=RamSessionFence{version:1,started_ns:crate::journal::utc_ns()?,account:self.account,products:self.products};
         serde_json::to_writer(&mut f,&fence).map_err(io::Error::other)?;f.sync_all()?;self.dir_handle.sync_all()?;
+        self.journal_worker=Some(JournalWorker::start(self.dir.clone(),self.seq)?);
         self.ram_first=true;Ok(())
     }
     #[cfg(feature="testnet-execution")]
@@ -227,6 +299,8 @@ impl DurableRuntime{
             self.deferred.iter().any(|q|!q.is_empty())||self.flat_check_pending.iter().any(|x|*x)||!self.recovery_ready(){
             return Err(err("RAM-first shutdown requires verified flat state"))
         }
+        if let Some(worker)=&self.journal_worker{worker.flush()?;}
+        drop(self.journal_worker.take());
         fs::remove_file(self.dir.join(RAM_SESSION_FENCE))?;self.dir_handle.sync_all()?;self.ram_first=false;Ok(())
     }
     #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report["post_exit_flat_check_pending"]=json!(self.flat_check_pending);report}
@@ -309,8 +383,21 @@ impl DurableRuntime{
         // Never make a new POST on behalf of a recovered pending intent.
         self.runtime.submit_prepared(a,p,writer,&self.dir).await
     }
-    fn healthy(&self)->io::Result<()>{if self.poisoned{Err(err("journal write failed; stop and recover"))}else{Ok(())}}
-    fn append(&mut self,seq:u64,event:Value)->io::Result<()>{
+    fn healthy(&self)->io::Result<()>{
+        #[cfg(feature="testnet-execution")]
+        if self.journal_worker.as_ref().is_some_and(|w|!w.healthy()){return Err(err("journal worker failed"))}
+        if self.poisoned{Err(err("journal write failed; stop and recover"))}else{Ok(())}
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn poll_journal_health(&self)->io::Result<()>{self.healthy()}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn journal_backlog(&self)->u64{self.journal_worker.as_ref().map_or(0,|w|self.seq.saturating_sub(w.durable()))}
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn pending_record_ready(&self,a:Asset)->bool{
+        self.volatile[idx(a)].is_none()&&self.journal_worker.as_ref().map_or(true,|w|w.healthy()&&w.durable()>=self.pending_record_seq[idx(a)])
+    }
+    fn append(&mut self,seq:u64,event:Value)->io::Result<()>{self.append_intent(seq,event,None)}
+    fn append_intent(&mut self,seq:u64,event:Value,intent:Option<Intent>)->io::Result<()>{
         self.healthy()?;
         let result=(||{
             let mut state=State::capture(&self.runtime);
@@ -326,12 +413,10 @@ impl DurableRuntime{
             }
             state.check(self.products)?;
             let r=Record{version:VERSION,seq,account:self.account,products:self.products,state,event};
-            let bytes=serde_json::to_vec(&r).map_err(io::Error::other)?;
-            if bytes.len() as u64>MAX_RECORD{return Err(err("record size limit"))}
-            let mut opt=OpenOptions::new();opt.write(true).create_new(true);
-            #[cfg(unix)]opt.mode(0o600);
-            let mut f=opt.open(self.dir.join(filename(seq)))?;
-            f.write_all(&bytes)?;f.sync_all()?;self.dir_handle.sync_all()?;Ok(())
+            #[cfg(feature="testnet-execution")]
+            if let Some(worker)=&self.journal_worker{return worker.enqueue(r,intent)}
+            if intent.is_some(){return Err(err("RAM journal worker unavailable"))}
+            write_record(&self.dir,&r)
         })();
         match result{Ok(())=>{self.seq=seq;Ok(())},Err(e)=>{self.poisoned=true;self.recovery=[false;2];Err(e)}}
     }
@@ -374,7 +459,7 @@ impl DurableRuntime{
     pub(crate) fn admit_local(&mut self,a:Asset,mut p:Prepared,available:i64,now:u64,deadline:u64)->io::Result<Option<Prepared>>{
         self.healthy()?;let i=idx(a);let intent=&p.intent;let lane=&self.runtime.demo[i];
         p.valid_until_ns=p.valid_until_ns.min(deadline);
-        if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&(!self.deferred[i].is_empty()||self.flat_check_pending[i]))||
+        if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&(!self.deferred[i].is_empty()||self.flat_check_pending[i]||self.journal_backlog()>=16))||
            !valid_id(&intent.id)||self.known_ids.contains(&intent.id)||intent.product_id!=self.products[i]||
            intent.before!=lane.owned||intent.size<=0||intent.size>LOTS||p.valid_until_ns<=now||
            p.valid_until_ns-now>MAX_AGE_NS||p.limit_micro<=0||available<0{return Ok(None)}
@@ -427,13 +512,12 @@ impl DurableRuntime{
         self.healthy()?;let i=idx(a);
         let Some((p,now))=self.volatile[i].take()else{return Ok(())};
         if self.runtime.demo[i].pending.as_ref()!=Some(&p.intent){self.poisoned=true;return Err(err("RAM intent mismatch"))}
-        // persist_intent_file validates ownership and requires no pending.
-        self.runtime.demo[i].pending=None;
-        if let Err(e)=self.runtime.demo[i].persist_intent_file(p.intent.clone(),&self.dir){
-            self.poisoned=true;self.invalidate_recovery();return Err(e)
-        }
+        // Already reserved and identity checked in RAM. Enqueue the intent
+        // file and its exact state snapshot as one ordered worker command.
+        let next=self.seq.checked_add(1).ok_or_else(||err("journal sequence overflow"))?;
         self.last_direct_intents[i]=Some(p.intent.clone());
-        self.record(json!({"kind":"intent_prepared","asset":i,"id":p.intent.id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now,"admission":"ram_first_post_returned"}))
+        self.append_intent(next,json!({"kind":"intent_prepared","asset":i,"id":p.intent.id,"body":p.body,"valid_until_ns":p.valid_until_ns,"reserve_micro":p.reserve_micro,"admitted_ns":now,"admission":"ram_first_post_returned"}),Some(p.intent))?;
+        self.pending_record_seq[i]=next;Ok(())
     }
     // Only a durable, explicit before-POST terminal marker proves that no
     // order was sent. A timeout, missing file or missing exchange order does not.
@@ -634,11 +718,15 @@ impl DurableRuntime{
         assert_eq!(fs::read_dir(&d).unwrap().count(),before);assert_eq!(s.seq,seq);
         assert!(s.runtime.demo.iter().all(|l|l.pending.is_some()));
         s.persist_ram_admission(Asset::Eth).unwrap();
+        s.journal_worker.as_ref().unwrap().flush().unwrap();
+        assert!(s.pending_record_ready(Asset::Eth));assert!(!s.pending_record_ready(Asset::Btc));
         let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
         assert!(persisted.state.demo[0].pending.is_none());assert_eq!(persisted.state.wallet.reserved_for(Asset::Btc),0);
         assert!(persisted.state.demo[1].pending.is_some());
         assert!(s.runtime.demo[0].pending.is_some());
         s.persist_ram_admission(Asset::Btc).unwrap();
+        s.journal_worker.as_ref().unwrap().flush().unwrap();
+        assert!(s.pending_record_ready(Asset::Btc));
         let persisted:Record=read(&d.join(filename(s.seq))).unwrap();
         assert!(persisted.state.demo.iter().all(|l|l.pending.is_some()));
         assert!(s.finish_ram_session().is_err());
