@@ -88,8 +88,38 @@ systemctl --user disable --now "$worker"
 ! systemctl --user is-active --quiet "$worker"
 systemctl --user start crypto-hft-engine-leadlag-dashboard.service
 curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c 'import json,sys;s=json.load(sys.stdin);assert len(s["strategies"])==2 and all(a["source"]=="native_rust" for a in s["strategies"]);print("NATIVE_PAPER_HISTORY_VERIFIED",json.dumps([{k:a.get(k) for k in ("asset","entries","closed")} for a in s["strategies"]]))'
-# Probe both live producers via the exact local socket, without arming a writer.
-# Refuse to displace any active execution receiver.
+# If the Demo owner is already running, its exclusive receiver is the
+# authoritative end-to-end probe. Never bind over or unlink its socket.
+# Check two advancing status samples plus fresh ages for BOTH publishers.
+if systemctl --user is-active --quiet crypto-hft-engine-demo-execution.service; then
+  python3 - "$root/data" <<'PY_ACTIVE'
+import json,pathlib,sys,time
+d=pathlib.Path(sys.argv[1])
+assert (d/"signal-ipc.sock").is_socket()
+deadline=time.monotonic()+20
+first=None
+while time.monotonic()<deadline:
+    try:
+        s=json.loads((d/"demo-execution-status.json").read_text())
+        now=time.time_ns()
+        stamp=s["updated_ns"]
+        ages=s["signal_ipc_age_ms"]
+        if (s.get("mode")=="demo_execution" and s.get("signal_transport")=="unix_datagram"
+            and 0<=now-stamp<3_000_000_000 and len(ages)==2
+            and all(type(a) is int and 0<=a<=500 for a in ages)):
+            if first is None: first=stamp
+            elif stamp>first:
+                print("LIVE_IPC_VERIFIED_EXISTING_RECEIVER",json.dumps({"ages_ms":ages,"advanced":True}))
+                break
+    except (OSError,ValueError,KeyError,TypeError):
+        pass
+    time.sleep(.25)
+else:
+    raise SystemExit("Existing Demo receiver did not report two fresh IPC publishers")
+PY_ACTIVE
+else
+# An inactive owner permits a temporary test receiver only while the
+# exclusive lock is held. A concurrent start must fail this probe safely.
 python3 - "$root/data" <<'PY'
 import fcntl,sys,socket,time,json,os,pathlib
 d=pathlib.Path(sys.argv[1]);assert d.stat().st_mode & 0o077==0
@@ -117,6 +147,7 @@ with (d/"signal-ipc.lock").open("a") as lock:
     finally:
         s.close();path.unlink(missing_ok=True)
 PY
+fi
 # Install the upgraded consumer only after verifying producers. Preserve the
 # local-arm policy; do not restart the authenticated service from CI.
 "$stage/demo-execution" --help
