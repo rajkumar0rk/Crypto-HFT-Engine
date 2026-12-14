@@ -143,9 +143,17 @@ async fn run(root:&Path)->R<()>{
 #[tokio::main(flavor="current_thread")]
 async fn main(){
     let a=std::env::args().collect::<Vec<_>>();
-    if a.len()==2&&a[1]=="--help"{println!("demo-execution ROOT: explicitly armed Delta India Demo only");return}
-    if a.len()!=2{std::process::exit(2)}
+    if a.len()==2&&a[1]=="--help"{println!("demo-execution ROOT: explicitly armed Delta India Demo only; demo-execution --inspect-ram-recovery ROOT: read-only crash inspection");return}
+    let inspect=a.len()==3&&a[1]=="--inspect-ram-recovery";
+    if a.len()!=2&&!inspect{std::process::exit(2)}
     if rustls::crypto::CryptoProvider::get_default().is_none()&&rustls::crypto::ring::default_provider().install_default().is_err(){std::process::exit(1)}
+    if inspect{
+        match crypto_hft_engine::demo_recovery::inspect_ram_recovery(&Path::new(&a[2]).join("data/demo-execution-journal")).await{
+            Ok(report)=>println!("{}",report),
+            Err(e)=>{eprintln!("DEMO_RAM_RECOVERY_INSPECTION_FAILED diagnostic={}",reason(e.as_ref()));std::process::exit(1)}
+        }
+        return
+    }
     if let Err(e)=tokio::task::LocalSet::new().run_until(run(Path::new(&a[1]))).await{eprintln!("DEMO_EXECUTION_FAILED diagnostic={}",reason(e.as_ref()));std::process::exit(1)}
 }
 #[cfg(test)]mod tests{
