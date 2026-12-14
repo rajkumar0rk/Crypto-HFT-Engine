@@ -92,7 +92,7 @@ struct JournalWorker{
 }
 #[cfg(feature="testnet-execution")]
 impl JournalWorker{
-    fn start(dir:PathBuf,seq:u64)->io::Result<Self>{
+    fn start(dir:PathBuf,seq:u64,notify:Option<std::sync::Arc<tokio::sync::Notify>>)->io::Result<Self>{
         use std::sync::{Arc,atomic::{AtomicU64,AtomicBool,Ordering}};
         let (tx,rx)=std::sync::mpsc::sync_channel(128);
         let durable=Arc::new(AtomicU64::new(seq));let failed=Arc::new(AtomicBool::new(false));
@@ -110,8 +110,9 @@ impl JournalWorker{
                             }
                             write_record(&dir,&record)?;Ok::<(),io::Error>(())
                         })();
-                        if result.is_err(){error.store(true,Ordering::Release);break}
+                        if result.is_err(){error.store(true,Ordering::Release);if let Some(n)=&notify{n.notify_one();}break}
                         last=record.seq;done.store(last,Ordering::Release);
+                        if let Some(n)=&notify{n.notify_one();}
                     }
                     JournalJob::Barrier(reply)=>{let _=reply.send(());}
                 }
@@ -119,7 +120,7 @@ impl JournalWorker{
         })?;
         Ok(Self{tx:Some(tx),thread:Some(thread),durable,failed})
     }
-    fn healthy(&self)->bool{!self.failed.load(std::sync::atomic::Ordering::Acquire)}
+    fn healthy(&self)->bool{!self.failed.load(std::sync::atomic::Ordering::Acquire)&&self.thread.as_ref().is_some_and(|t|!t.is_finished())}
     fn durable(&self)->u64{self.durable.load(std::sync::atomic::Ordering::Acquire)}
     fn enqueue(&self,r:Record,intent:Option<Intent>)->io::Result<()>{
         if !self.healthy(){return Err(err("journal worker failed"))}
@@ -277,7 +278,7 @@ impl DurableRuntime{
     // Startup fence is durable once per session, never on the order hot path.
     // An unexpected shutdown requires operator-assisted read-only recovery.
     #[cfg(feature="testnet-execution")]
-    pub(crate) fn start_ram_session(&mut self)->io::Result<()>{
+    pub(crate) fn start_ram_session(&mut self,notify:Option<std::sync::Arc<tokio::sync::Notify>>)->io::Result<()>{
         self.healthy()?;
         if self.ram_first||self.runtime.demo.iter().any(|l|l.pending.is_some()||l.owned!=0||l.halted)||
             self.deferred.iter().any(|q|!q.is_empty())||self.flat_check_pending.iter().any(|x|*x){
@@ -288,7 +289,7 @@ impl DurableRuntime{
         let mut f=options.open(self.dir.join(RAM_SESSION_FENCE))?;
         let fence=RamSessionFence{version:1,started_ns:crate::journal::utc_ns()?,account:self.account,products:self.products};
         serde_json::to_writer(&mut f,&fence).map_err(io::Error::other)?;f.sync_all()?;self.dir_handle.sync_all()?;
-        self.journal_worker=Some(JournalWorker::start(self.dir.clone(),self.seq)?);
+        self.journal_worker=Some(JournalWorker::start(self.dir.clone(),self.seq,notify)?);
         self.ram_first=true;Ok(())
     }
     #[cfg(feature="testnet-execution")]
@@ -311,7 +312,13 @@ impl DurableRuntime{
         let Some(p)=self.runtime.demo[idx(a)].pending.as_ref()else{return Ok(None)};
         // A pending intent may be old after a restart. Preserve its actual
         // admission time rather than treating the restart as a new order.
-        for seq in (0..=self.seq).rev(){
+        let mut durable_seq=self.seq;
+        #[cfg(feature="testnet-execution")]
+        if let Some(worker)=&self.journal_worker{
+            if !self.pending_record_ready(a){return Err(err("pending intent journal not committed"))}
+            durable_seq=worker.durable();
+        }
+        for seq in (0..=durable_seq).rev(){
             let r:Record=read(&self.dir.join(filename(seq)))?;
             if r.event.get("kind").and_then(Value::as_str)==Some("intent_prepared")&&r.event.get("id").and_then(Value::as_str)==Some(p.id.as_str()){
                 let expiry=r.event.get("valid_until_ns").and_then(Value::as_u64).ok_or_else(||err("missing admission time"))?;
@@ -705,7 +712,7 @@ impl DurableRuntime{
     #[cfg(feature="testnet-execution")]
     #[test]fn ram_admission_does_not_write_and_other_lane_commit_masks_volatile_state(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
-        s.start_ram_session().unwrap();
+        s.start_ram_session(None).unwrap();
         let before=fs::read_dir(&d).unwrap().count();let seq=s.seq;
         let make=|a:Asset,id:&str|{
             let e=ev(a,T,0);let i=Intent{id:id.into(),product_id:e.product.id,side:Direction::Buy,size:5,reduce_only:false,before:0};
@@ -737,8 +744,24 @@ impl DurableRuntime{
         fs::remove_dir_all(d).unwrap();
     }
     #[cfg(feature="testnet-execution")]
+    #[test]fn ram_journal_disk_failure_retains_fence_and_stops_admissions(){
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session(None).unwrap();
+        let a=Asset::Btc;let e=ev(a,T,0);
+        let i=Intent{id:"worker-failure".into(),product_id:e.product.id,side:Direction::Buy,size:5,reduce_only:false,before:0};
+        let p=e.product.prepare(&i,e.quote,T,SHARED_CAPITAL_MICRO).unwrap();
+        assert!(s.admit_local(a,p,SHARED_CAPITAL_MICRO,T,T+MAX_AGE_NS).unwrap().is_some());
+        // Occupy the target sequence with a conflicting file. The worker
+        // must not overwrite it or release the startup recovery fence.
+        fs::write(d.join(filename(s.seq+1)),b"conflict").unwrap();
+        s.persist_ram_admission(a).unwrap();
+        assert!(s.journal_worker.as_ref().unwrap().flush().is_err());
+        assert!(s.poll_journal_health().is_err());assert!(!s.pending_record_ready(a));
+        drop(s);assert!(d.join(RAM_SESSION_FENCE).exists());assert!(DurableRuntime::open(&d,42,[12,13]).is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[cfg(feature="testnet-execution")]
     #[test]fn ram_fence_releases_only_after_verified_flat_shutdown(){
-        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session().unwrap();
+        let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();s.start_ram_session(None).unwrap();
         assert!(s.finish_ram_session().is_err());
         for a in [Asset::Btc,Asset::Eth]{assert!(s.observe_recovery(a,0,true,T,T).unwrap());}
         s.finish_ram_session().unwrap();drop(s);
