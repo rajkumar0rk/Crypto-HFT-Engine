@@ -18,7 +18,15 @@ const RAM_SESSION_FENCE:&str="ram-first-session.pending";
 #[derive(Serialize,Deserialize)]
 pub(crate) struct RamSessionFence{pub version:u32,pub started_ns:u64,pub account:u64,pub products:[u64;2]}
 #[cfg(feature="testnet-execution")]
-pub(crate) struct RamInspection{pub fence:RamSessionFence,pub intent_ids:HashSet<String>,_lock:File}
+pub(crate) struct RamInspection{pub fence:RamSessionFence,pub intent_ids:HashSet<String>,lock:File}
+#[cfg(feature="testnet-execution")]
+impl RamInspection{
+    // Recovery holds the same exclusive lock through replay and reopening.
+    // This does not clear the fence or permit any orders.
+    pub(crate) fn replay(self,dir:&Path)->io::Result<DurableRuntime>{
+        DurableRuntime::open_locked(dir,self.fence.account,self.fence.products,self.lock,true)
+    }
+}
 #[cfg(feature="testnet-execution")]
 pub(crate) fn inspect_ram_fence(dir:&Path)->io::Result<RamInspection>{
     // Inspection is mutually exclusive with every execution owner. Never
@@ -39,7 +47,7 @@ pub(crate) fn inspect_ram_fence(dir:&Path)->io::Result<RamInspection>{
             intent_ids.insert(id.to_owned());
         }
     }
-    Ok(RamInspection{fence,intent_ids,_lock:lock})
+    Ok(RamInspection{fence,intent_ids,lock})
 }
 fn err(s:&str)->io::Error{io::Error::other(s)}
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
@@ -203,14 +211,20 @@ impl DurableRuntime{
         let mut opt=OpenOptions::new();opt.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]opt.mode(0o600);
         let owner=opt.open(dir.join("owner.lock"))?;fs2::FileExt::try_lock_exclusive(&owner)?;
+        Self::open_locked(dir,account,products,owner,false)
+    }
+    fn open_locked(dir:&Path,account:u64,products:[u64;2],owner:File,inspect_dirty:bool)->io::Result<Self>{
         let dir_handle=File::open(dir)?;
         #[cfg(feature="testnet-execution")]
-        if dir.join(RAM_SESSION_FENCE).try_exists()?{return Err(err("RAM-first session requires read-only exchange recovery; do not reset journal"))}
+        if !inspect_dirty&&dir.join(RAM_SESSION_FENCE).try_exists()?{return Err(err("RAM-first session requires read-only exchange recovery; do not reset journal"))}
+        #[cfg(not(feature="testnet-execution"))]let _=inspect_dirty;
         let mut seqs=Vec::new();let mut intents=HashSet::new();let mut submissions=HashSet::new();
         for entry in fs::read_dir(dir)?{
             let entry=entry?;let name=entry.file_name().into_string().map_err(|_|err("invalid journal filename"))?;
             if !entry.file_type()?.is_file(){return Err(err("non-file in private journal"))}
             if name=="owner.lock"{continue}
+            #[cfg(feature="testnet-execution")]
+            if inspect_dirty&&name==RAM_SESSION_FENCE{continue}
             if let Some(s)=name.strip_suffix(".state.json"){
                 let n=s.parse::<u64>().map_err(|_|err("invalid sequence"))?;
                 if name!=filename(n){return Err(err("noncanonical sequence"))}seqs.push(n);
@@ -269,6 +283,7 @@ impl DurableRuntime{
         let fresh=last.is_none();
         let (runtime,seq)=match last{Some(r)=>(r.state.restore()?,r.seq),None=>(Runtime::new(products[0],products[1]).unwrap(),0)};
         let mut out=Self{runtime,dir:dir.to_owned(),account,products,seq,_owner:owner,dir_handle,recovery:[false;2],pending_risk:[false;2],poisoned:false,known_ids,#[cfg(feature="testnet-execution")] accounting,#[cfg(feature="testnet-execution")] last_direct_intents,#[cfg(feature="testnet-execution")] deferred,#[cfg(feature="testnet-execution")] flat_check_pending,#[cfg(feature="testnet-execution")] ram_first:false,#[cfg(feature="testnet-execution")] volatile:[None,None],#[cfg(feature="testnet-execution")] journal_worker:None,#[cfg(feature="testnet-execution")] pending_record_seq:[0;2]};
+        if fresh&&inspect_dirty{return Err(err("missing recovery journal"))}
         if fresh{out.append(0,json!({"kind":"initialized"}))?;}
         Ok(out)
     }
@@ -303,6 +318,69 @@ impl DurableRuntime{
         if let Some(worker)=&self.journal_worker{worker.flush()?;}
         drop(self.journal_worker.take());
         fs::remove_file(self.dir.join(RAM_SESSION_FENCE))?;self.dir_handle.sync_all()?;self.ram_first=false;Ok(())
+    }
+    // Only a fully replayed, flat, accounted session can take the bounded
+    // Demo auto-resume path. No missing or partially committed trade is
+    // repaired by guessing at balances, order size or the pre-order state.
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn recovery_receipts(&self,started:u64)->io::Result<Vec<(Intent,crate::demo_reconcile::TerminalReceipt,Vec<crate::demo_reconcile::FillReceipt>)>>{
+        self.healthy()?;
+        if self.runtime.demo.iter().any(|l|l.owned!=0||l.pending.is_some()||l.halted)||
+            self.runtime.wallet.reserved()!=0||self.deferred.iter().any(|q|!q.is_empty())||
+            self.flat_check_pending.iter().any(|p|*p){return Err(err("RAM recovery journal not fully reconciled flat"))}
+        use std::collections::BTreeMap;
+        let mut intents=BTreeMap::new();let mut receipts=BTreeMap::new();let mut fills=BTreeMap::new();let mut unsent=HashSet::new();
+        for seq in 0..=self.seq{
+            let r:Record=read(&self.dir.join(filename(seq)))?;let e=&r.event;
+            match e["kind"].as_str(){
+                Some("intent_prepared") if e["admitted_ns"].as_u64().is_some_and(|t|t>=started)=>{
+                    let i=e["asset"].as_u64().filter(|v|*v<2).ok_or_else(||err("invalid recovery asset"))? as usize;
+                    let intent=r.state.demo[i].pending.clone().ok_or_else(||err("missing recovery intent"))?;
+                    if intents.insert(intent.id.clone(),intent).is_some(){return Err(err("duplicate recovery intent"))}
+                }
+                Some("execution_confirmed")=>{
+                    let proof:crate::demo_reconcile::ExecutionProof=serde_json::from_value(e["proof"].clone()).map_err(io::Error::other)?;
+                    let id=proof.receipt.order.id.clone();
+                    if intents.contains_key(&id)&&receipts.insert(id,proof.receipt).is_some(){return Err(err("duplicate recovery receipt"))}
+                }
+                Some("exchange_reconcile") if e["deferred_accounting"]==true=>{
+                    let id=e["evidence"]["order"]["id"].as_str().ok_or_else(||err("missing recovery receipt id"))?;
+                    if intents.contains_key(id){
+                        let rows=serde_json::from_value(e["evidence"]["fills"].clone()).map_err(io::Error::other)?;
+                        if fills.insert(id.to_owned(),rows).is_some(){return Err(err("duplicate recovery fills"))}
+                    }
+                }
+                Some("intent_not_transmitted")=>{
+                    if let Some(id)=e["id"].as_str(){if intents.contains_key(id){unsent.insert(id.to_owned());}}
+                }
+                _=>{}
+            }
+        }
+        let mut expected=Vec::new();
+        for (id,intent) in intents{
+            if unsent.contains(&id){
+                if receipts.contains_key(&id)||fills.contains_key(&id){return Err(err("conflicting unsent receipt"))}
+                continue
+            }
+            let receipt=receipts.remove(&id).ok_or_else(||err("missing recovery terminal receipt"))?;
+            if !receipt.matches(&intent){return Err(err("recovery receipt identity mismatch"))}
+            let rows:Vec<crate::demo_reconcile::FillReceipt>=if receipt.order.filled==0{
+                if fills.contains_key(&id){return Err(err("unexpected zero-fill accounting"))}Vec::new()
+            }else{fills.remove(&id).ok_or_else(||err("missing recovery fill accounting"))?};
+            expected.push((intent,receipt,rows));
+        }
+        Ok(expected)
+    }
+    #[cfg(feature="testnet-execution")]
+    pub(crate) fn clear_verified_recovery_fence(&mut self,started:u64,checks:u8,now:u64)->io::Result<()>{
+        self.healthy()?;
+        let f:RamSessionFence=read(&self.dir.join(RAM_SESSION_FENCE))?;
+        if self.ram_first||checks!=3||f.started_ns!=started||f.account!=self.account||f.products!=self.products||
+            now<started||now-started<30_000_000_000{return Err(err("RAM recovery confirmation invalid"))}
+        self.recovery_receipts(started)?;
+        self.record(json!({"kind":"ram_session_recovered","previous_started_ns":started,"verified_checks":checks,
+            "observed_ns":now,"scope":"testnet_flat_reconciled_history"}))?;
+        fs::remove_file(self.dir.join(RAM_SESSION_FENCE))?;self.dir_handle.sync_all()?;Ok(())
     }
     #[cfg(feature="testnet-execution")] pub fn accounting_report(&self)->Value{let mut report=self.accounting.report();report["pending_receipts"]=json!(self.deferred.each_ref().map(|q|q.len()));report["post_exit_flat_check_pending"]=json!(self.flat_check_pending);report}
     #[cfg(feature="testnet-execution")] pub(crate) fn last_direct_intents(&self)->[Option<Intent>;2]{self.last_direct_intents.clone()}
