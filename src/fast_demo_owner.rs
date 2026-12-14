@@ -65,8 +65,16 @@ impl IocRetry{
             self.eligible_until_ns=now.saturating_add(MAX_AGE_NS);
         }
     }
+    fn retry_blocker(&self,now:u64,d:Option<crate::demo_order::DemoQuote>)->Option<&'static str>{
+        if self.attempts!=1{return Some("ioc_retry_budget_exhausted")}
+        if !self.continuous{return Some("ioc_retry_signal_interrupted")}
+        if self.eligible_until_ns==0{return Some("ioc_retry_zero_fill_not_eligible")}
+        if self.eligible_until_ns<=now{return Some("ioc_retry_window_expired")}
+        if !d.is_some_and(|d|d.quote.received_ns>self.price_after_ns){return Some("ioc_retry_fresh_demo_price_missing")}
+        None
+    }
     fn can_retry(&self,now:u64,d:Option<crate::demo_order::DemoQuote>)->bool{
-        self.attempts==1&&self.continuous&&self.eligible_until_ns>now&&d.is_some_and(|d|d.quote.received_ns>self.price_after_ns)
+        self.retry_blocker(now,d).is_none()
     }
     fn next_id(&self,now:u64,i:usize)->Option<String>{
         if self.attempts==0{Some(format!("hft-{:016x}-{}",now,i))}
@@ -463,7 +471,7 @@ impl FastOwner{
             // cancellation retry is eligible. No automatic price chasing.
             let retrying=self.ioc_retry[i].attempts>0;
             if retrying&&!self.ioc_retry[i].can_retry(now,demo[i]){
-                self.audit.block(i,now,"ioc_retry_budget_or_fresh_price");
+                self.audit.block(i,now,self.ioc_retry[i].retry_blocker(now,demo[i]).unwrap_or("ioc_retry_budget_or_fresh_price"));
                 continue
             }
             let Some(id)=self.ioc_retry[i].next_id(now,i)else{continue};
@@ -533,6 +541,8 @@ impl FastOwner{
         let mut e=Evidence{order:OrderEvidence{id:id.clone(),product_id:13,side:Direction::Sell,size:5,filled:0,reduce_only:false,terminal:Terminal::Cancelled},exchange_order_id:12,fills:vec![],actual_lots:0,protection_verified:false,isolated_verified:true,available_e8:10000000000,observed_ns:t+1,order_diagnostics:Some(OrderDiagnostics{cancellation_reason:Some("no_match_at_price".into()),..Default::default()})};
         assert!(!r.can_retry(t+1,Some(d)));
         r.confirmed(&e,t+1);assert!(!r.can_retry(t+2,Some(d)));
+        assert_eq!(r.retry_blocker(t+2,Some(d)),Some("ioc_retry_fresh_demo_price_missing"));
+        assert_eq!(r.retry_blocker(t+1+MAX_AGE_NS,Some(d)),Some("ioc_retry_window_expired"));
         d.quote.received_ns=t+2;
         assert!(r.can_retry(t+2,Some(d)));assert!(!r.can_retry(t+2,None));
         assert!(!r.can_retry(t+1+MAX_AGE_NS,Some(d)));
