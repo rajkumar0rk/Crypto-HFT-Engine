@@ -296,7 +296,16 @@ impl FastOwner{
             for i in 0..2{self.retry[i]=self.retry[i].min(Instant::now()+Duration::from_millis(100));}
             let ws=*private.borrow();
             for i in 0..2{
-                if ws.terminal_hint(i,crate::status::unix_ms()).is_some(){self.retry[i]=Instant::now();}
+                if let Some(intent)=self.state.runtime().demo[i].pending.as_ref(){
+                    let a=ASSETS[i];
+                    let ack=self.state.pending_ack_id(a)?;
+                    let start=self.state.pending_start_us(a)?.ok_or("missing pending intent record")?;
+                    // Incomplete WS snapshots can accelerate the REST lookup,
+                    // never replace it. Only an exact current IOC may wake it.
+                    if ws.terminal_wakeup(i,crate::status::unix_ms()).is_some_and(|h|h.evidence(intent,ack,start,now).is_some()){
+                        self.retry[i]=Instant::now();
+                    }
+                }
             }
         }
         if self.cache.is_some_and(|s|!s.valid(now,ep,self.generation)){self.cache=None;}
