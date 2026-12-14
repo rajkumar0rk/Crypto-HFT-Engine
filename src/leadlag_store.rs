@@ -52,6 +52,14 @@ fn read<T:serde::de::DeserializeOwned>(p:&Path)->io::Result<T>{
     serde_json::from_slice(&b).map_err(io::Error::other)
 }
 fn filename(seq:u64)->String{format!("{seq:020}.state.json")}
+// Only the durable coordinator can construct this immutable, one-use
+// submission capability. A recovered pending intent cannot obtain one.
+#[cfg(feature="testnet-execution")]
+pub(crate) struct DirectTicket{prepared:Prepared,asset:Asset,account:u64,dir:PathBuf}
+#[cfg(feature="testnet-execution")]
+impl DirectTicket{
+    pub(crate) fn into_parts(self)->(Prepared,Asset,u64,PathBuf){(self.prepared,self.asset,self.account,self.dir)}
+}
 pub struct DurableRuntime{
     runtime:Runtime,dir:PathBuf,account:u64,products:[u64;2],seq:u64,
     _owner:File,dir_handle:File,recovery:[bool;2],pending_risk:[bool;2],poisoned:bool,known_ids:HashSet<String>,
@@ -320,12 +328,15 @@ impl DurableRuntime{
     // The coordinator owns the journal and reserves collateral synchronously.
     // Network tasks receive only the immutable, already-persisted lane ticket.
     #[cfg(feature="testnet-execution")]
-    pub(crate) fn submission_ticket(&self,a:Asset,p:&Prepared,writer:&crate::demo_writer::DemoWriter)->io::Result<(Lane,PathBuf)>{
+    pub(crate) fn submission_ticket(&self,a:Asset,p:Prepared,writer:&crate::demo_writer::DemoWriter)->io::Result<DirectTicket>{
         self.healthy()?;
         let l=&self.runtime.demo[idx(a)];
         if l.halted||writer.identity()!=(self.account,self.products)||l.pending.as_ref()!=Some(&p.intent)||
            (!p.intent.reduce_only&&self.runtime.wallet.reserved_for(a)!=p.reserve_micro){return Err(err("invalid prepared submission ticket"))}
-        Ok((l.clone(),self.dir.clone()))
+        // Validate the fully constructed payload exactly once, in the
+        // coordinator. No reread of the just-synced intent on the writer path.
+        crate::demo_writer::validate(&p,l,self.products[idx(a)],p.valid_until_ns).map_err(|_|err("invalid prepared payload"))?;
+        Ok(DirectTicket{prepared:p,asset:a,account:self.account,dir:self.dir.clone()})
     }
     // Only a durable, explicit before-POST terminal marker proves that no
     // order was sent. A timeout, missing file or missing exchange order does not.
