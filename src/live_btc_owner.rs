@@ -548,9 +548,20 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         // keep the lane hostage to missing accounting history.
         if s.pending.is_none()&&!s.deferred.is_empty()&&last_accounting.elapsed()>=Duration::from_secs(2){
             last_accounting=Instant::now();
-            // An open position gets a short deadline; missing fees are not
-            // an execution gate. Flat state can wait for complete accounting.
-            let _=tokio::time::timeout(Duration::from_millis(if s.owned==0{1000}else{150}),deferred_accounting(&reader,p,&mut s,&store)).await;
+            // Cancel only the read-only receipt fetch when a newer market
+            // signal arrives with an open position. No await occurs between
+            // the receipt result and its durable accounting commit, so the
+            // FIFO remains consistent and cancellation cannot lose receipts.
+            // Flat-state accounting remains a capital/daily-loss gate.
+            if s.owned!=0{
+                tokio::select!{
+                    biased;
+                    _=events.changed()=>{continue}
+                    _=tokio::time::timeout(Duration::from_millis(150),deferred_accounting(&reader,p,&mut s,&store))=>{}
+                }
+            }else{
+                let _=tokio::time::timeout(Duration::from_secs(1),deferred_accounting(&reader,p,&mut s,&store)).await;
+            }
         }
         if last_status.elapsed()>=Duration::from_secs(1){
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
