@@ -11,7 +11,7 @@ enum Response{Acknowledged,Unknown}
 enum Stage{RamReserved,PostReturned,JournalWritten,Verified}
 struct Pending{intent:Intent,phase:Phase,response:Option<Response>}
 #[derive(Default)]
-struct Lane{owned:i32,pending:Option<Pending>,last_id:Option<String>,accounting_pending:bool}
+struct Lane{owned:i32,pending:Option<Pending>,seen:std::collections::HashSet<String>,accounting_pending:bool}
 #[derive(Default)]
 struct Model{lanes:[Lane;2],recovered:bool,events:Vec<Stage>}
 impl Model{
@@ -21,11 +21,11 @@ impl Model{
     }
     fn reserve(&mut self,lane:usize,i:Intent)->bool{
         let l=&mut self.lanes[lane];
-        if !self.recovered||l.pending.is_some()||l.last_id.as_deref()==Some(i.id.as_str())||i.before!=l.owned||i.size<=0{return false}
+        if !self.recovered||l.pending.is_some()||l.seen.contains(&i.id)||i.before!=l.owned||i.size<=0{return false}
         if i.reduce_only{
             if i.size!=l.owned.abs()||!((l.owned>0&&i.side==Direction::Sell)||(l.owned<0&&i.side==Direction::Buy)){return false}
         }else if l.owned!=0||l.accounting_pending{return false}
-        l.last_id=Some(i.id.clone());l.pending=Some(Pending{intent:i,phase:Phase::Sending,response:None});
+        l.seen.insert(i.id.clone());l.pending=Some(Pending{intent:i,phase:Phase::Sending,response:None});
         self.events.push(Stage::RamReserved);true
     }
     fn post_returned(&mut self,lane:usize,r:Response)->bool{
