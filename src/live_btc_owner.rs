@@ -88,6 +88,22 @@ impl State{
         let budget=if self.owned==0{self.entry_budget(available)?}else{available};
         live_btc::plan_config(p,s,now,available.min(budget),self.owned,false,&id,self.config)
     }
+    // Reuse an already validated immutable payload when the exact same
+    // fresh market input is still present. Changed inputs retain the original
+    // full price/stop/intent equivalence check; no risk gate is relaxed.
+    fn prepared_still_valid(&self,prepared:&Prepared,original:Signal,current:Option<Signal>,now:u64,p:Product,available:i64)->bool{
+        if now>=prepared.valid_until_ns{return false}
+        let Some(v)=current else{return false};
+        if Signal::new(v.asset,v.binance,v.delta,now).is_none(){return false}
+        let Some(budget)=(if self.owned==0{self.entry_budget(available)}else{Some(available)})else{return false};
+        if v==original{
+            // The local state/budget cannot change across the synchronous
+            // journal commit. Still ensure reservation and deadline hold.
+            return prepared.intent.before==self.owned&&prepared.reserve_micro<=available.min(budget);
+        }
+        live_btc::plan_config(p,v,now,available.min(budget),self.owned,false,&prepared.intent.id,self.config)
+            .is_some_and(|q|q.intent==prepared.intent&&q.limit_micro==prepared.limit_micro&&q.stop_micro==prepared.stop_micro)
+    }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned==0||s.observed_ns<=self.last_signal_ns{return None}
         let intent=Intent{id:format!("lb-{:016x}",self.seq.checked_add(1)?),product_id:p.id,size:self.owned.abs(),
@@ -517,7 +533,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     // deadline passed, prove no send by local transition.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
-                    if t>=prepared.valid_until_ns||current.and_then(|v|{let avail=available.unwrap_or(0);let budget=if s.owned==0{s.entry_budget(avail)?}else{avail};live_btc::plan_config(p,v,t,budget,s.owned,false,&prepared.intent.id,s.config)}).is_none_or(|q|q.intent!=prepared.intent||q.limit_micro!=prepared.limit_micro||q.stop_micro!=prepared.stop_micro){
+                    if !s.prepared_still_valid(&prepared,signal,current,t,p,available.unwrap_or(0)){
                         let mut next=s.clone();next.pending=None;store.commit(&mut next)?;s=next;state="signal_expired_before_send";
                     }else{
                         // POST acknowledgement is never counted as a fill.
@@ -548,6 +564,20 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn unchanged_market_reuses_validated_payload_but_changed_or_stale_market_is_checked(){
+        let t=1_775_000_000_000_000_000u64;
+        let s=State::new(42,27,2_000_000_000,t).unwrap();
+        let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t};
+        let signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let prepared=s.admit(signal,t,p,10_000_000).unwrap();
+        assert!(s.prepared_still_valid(&prepared,signal,Some(signal),t+1,p,10_000_000));
+        assert!(!s.prepared_still_valid(&prepared,signal,None,t+1,p,10_000_000));
+        assert!(!s.prepared_still_valid(&prepared,signal,Some(signal),prepared.valid_until_ns,p,10_000_000));
+        assert!(!s.prepared_still_valid(&prepared,signal,Some(signal),t+1,p,0));
+        let hold=Signal::new(Asset::Btc,q,q,t).unwrap();
+        assert!(!s.prepared_still_valid(&prepared,signal,Some(hold),t+1,p,10_000_000));
+    }
     #[test]fn multi_lot_partial_fills_survive_restart_and_count_one_trade(){
         let t=1_775_000_000_000_000_000u64;
         let cfg=LiveConfig{capital_micro:50_000_000,lots:3,..LiveConfig::default()};
