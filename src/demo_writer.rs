@@ -72,25 +72,39 @@ async fn submit_guarded<T:Transport>(transport:&mut T,asset:Asset,account:u64,pi
 }
 // Shared write-ahead duplicate marker. The fast path consumes the
 // coordinator's immutable ticket, without rebuilding or rereading its intent.
+fn open_submission_audit(dir:&Path,p:&Prepared,asset:Asset,ram_first:bool)->R<File>{
+    let path=dir.join(format!("{}.submission.jsonl",p.intent.id));
+    let mut opts=OpenOptions::new();opts.write(true).create_new(true);
+    #[cfg(unix)]opts.mode(0o600);
+    let mut audit=opts.open(path)?;
+    writeln!(audit,"{}",json!({"event":"prepared","client_order_id":p.intent.id,"endpoint":"delta-india-testnet","asset":symbol(asset),"body":p.body,"reserve_micro":p.reserve_micro,"valid_until_ns":p.valid_until_ns,"ram_first":ram_first}))?;
+    audit.sync_all()?;File::open(dir)?.sync_all()?;
+    Ok(audit)
+}
+async fn finish_submission_audit(audit:Option<File>,dir:&Path,p:&Prepared,asset:Asset,line:Value)->R<()>{
+    if let Some(mut f)=audit{
+        writeln!(f,"{}",line)?;f.sync_all()?;
+    }else{
+        // Testnet RAM-first: response (including timeout) has already
+        // returned. Offload only the independent disk task.
+        let dir=dir.to_owned();let p=p.clone();
+        tokio::task::spawn_blocking(move||->Result<(),String>{
+            let mut f=open_submission_audit(&dir,&p,asset,true).map_err(|e|e.to_string())?;
+            writeln!(f,"{}",line).map_err(|e|e.to_string())?;
+            f.sync_all().map_err(|e|e.to_string())
+        }).await?.map_err(|e|->Box<dyn std::error::Error>{e.into()})?;
+    }
+    Ok(())
+}
 async fn submit_audited<T:Transport>(transport:&mut T,asset:Asset,account:u64,p:&Prepared,dir:&Path,ram_first:bool,clock:impl Fn()->R<u64>,guard:impl Fn()->bool,observe:impl Fn(PostTiming))->R<Submission>{
-    let open_audit=||->R<File>{
-        let path=dir.join(format!("{}.submission.jsonl",p.intent.id));
-        let mut opts=OpenOptions::new();opts.write(true).create_new(true);
-        #[cfg(unix)]opts.mode(0o600);
-        let mut audit=opts.open(path)?;
-        writeln!(audit,"{}",json!({"event":"prepared","client_order_id":p.intent.id,"endpoint":"delta-india-testnet","asset":symbol(asset),"body":p.body,"reserve_micro":p.reserve_micro,"valid_until_ns":p.valid_until_ns,"ram_first":ram_first}))?;
-        audit.sync_all()?;File::open(dir)?.sync_all()?;
-        Ok(audit)
-    };
     // In the opt-in RAM mode the one-use coordinator ticket and durable
     // startup recovery fence replace per-order write-ahead duplicate I/O.
     // Never retry the POST; on ambiguity keep the pending ID.
-    let mut audit=if ram_first{None}else{Some(open_audit()?)};
+    let audit=if ram_first{None}else{Some(open_submission_audit(dir,p,asset,false)?)};
     let body=p.body.to_string();
     let now=clock()?;
     if now>p.valid_until_ns||!guard(){
-        let mut audit=match audit.take(){Some(f)=>f,None=>open_audit()?};
-        writeln!(audit,"{}",json!({"event":"expired_before_post","at_ns":now}))?;audit.sync_all()?;
+        finish_submission_audit(audit,dir,p,asset,json!({"event":"expired_before_post","at_ns":now})).await?;
         return Err("Demo admission invalidated before POST".into())
     }
     let post_at=clock()?;
@@ -107,12 +121,11 @@ async fn submit_audited<T:Transport>(transport:&mut T,asset:Asset,account:u64,p:
     observe(PostTiming{post_ns:post_at,response_ns:ack_at});
     // Sequential: only after the POST future returns do RAM-first orders
     // create a submission audit, including ambiguous transport outcomes.
-    let mut audit=match audit.take(){Some(f)=>f,None=>open_audit()?};
-    match outcome{
-        Submission::Acknowledged{exchange_order_id}=>writeln!(audit,"{}",json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"terminal_receipt":terminal,"post_at_ns":post_at,"ack_at_ns":ack_at}))?,
-        Submission::Unknown=>writeln!(audit,"{}",json!({"event":"unknown_reconcile_before_any_retry","post_at_ns":post_at,"ack_at_ns":ack_at}))?,
-    }
-    audit.sync_all()?;
+    let line=match outcome{
+        Submission::Acknowledged{exchange_order_id}=>json!({"event":"acknowledged_not_fill","exchange_order_id":exchange_order_id,"terminal_receipt":terminal,"post_at_ns":post_at,"ack_at_ns":ack_at}),
+        Submission::Unknown=>json!({"event":"unknown_reconcile_before_any_retry","post_at_ns":post_at,"ack_at_ns":ack_at}),
+    };
+    finish_submission_audit(audit,dir,p,asset,line).await?;
     Ok(outcome)
 }
 pub struct DemoWriter{transport:Testnet,account:u64,products:[u64;2]}
