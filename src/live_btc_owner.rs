@@ -507,6 +507,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // POST and terminal/position verification are independent local tasks.
     // The owner loop keeps sampling exit signals while either task is in flight.
     let mut post_task:Option<tokio::task::JoinHandle<R<Value>>>=None;
+    let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
     let mut last_accounting=Instant::now()-Duration::from_secs(60);
@@ -521,16 +522,21 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let exit_position=exit_position(&s);
         let exit_signal_observed=exit_position!=0&&sig.is_some_and(|signal|
             matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
-        if s.pending.is_some()&&exit_signal_observed&&!s.exit_requested{
+        if s.pending.is_some()&&journal_task.is_none()&&exit_signal_observed&&!s.exit_requested{
             let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
         }
         if s.pending.is_some(){
-            state=if post_task.is_some(){"post_submission_in_flight"}else{"reconciling_unknown_or_terminal"};
+            state=if post_task.is_some(){"post_submission_in_flight"}else if journal_task.is_some(){"intent_persisting"}else{"reconciling_unknown_or_terminal"};
             // A POST timeout is ambiguous, not proof of non-submission. Once
             // the POST task returns, always reconcile the durable client id.
             if post_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=post_task.take().unwrap();
                 let _post_result=h.await?; // retain pending regardless of acknowledgement/error
+                last_reconcile=Instant::now()-Duration::from_millis(500);
+            }
+            if journal_task.as_ref().is_some_and(|h|h.is_finished()){
+                let h=journal_task.take().unwrap();
+                s=h.await??; // POST may already be accepted; fail closed if durable commit fails
                 last_reconcile=Instant::now()-Duration::from_millis(500);
             }
             if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
@@ -540,7 +546,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     Err(_)=>{last_reconcile=Instant::now();}
                 }
             }
-            if post_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
+            if post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
                 let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
                 reconcile_task=Some(tokio::task::spawn_local(async move{
@@ -565,12 +571,19 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     let current=ipc.latest.borrow().signals(t)[0];
                     if let Some(signal)=current{
                         if let Some(prepared)=s.emergency_exit(signal,t,p){
-                            let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
+                            let mut next=s.clone();next.begin(&prepared,signal,t)?;
                             if journal::utc_ns()?>=prepared.valid_until_ns{
-                                let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;
+                                state="emergency_exit_signal_expired";
                             }else{
+                                // Give the exchange POST the first scheduling opportunity;
+                                // persist the exact same pending intent concurrently.
+                                s=next.clone();
                                 let post_reader=reader.clone();
                                 post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                                let journal_store=store.clone();let mut journal_state=next;
+                                journal_task=Some(tokio::task::spawn_local(async move{
+                                    journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                                }));
                                 state="emergency_reduce_only_submitted_reconcile_required";
                             }
                         }
@@ -610,13 +623,17 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 if let Some(signal)=sig{
                     let t=journal::utc_ns()?;
                     if let Some(prepared)=s.emergency_exit(signal,t,p){
-                        let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
+                        let mut next=s.clone();next.begin(&prepared,signal,t)?;
                         if journal::utc_ns()?>=prepared.valid_until_ns{
-                            let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;
                             state="queued_exit_signal_expired";
                         }else{
+                            s=next.clone();
                             let post_reader=reader.clone();
                             post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                            let journal_store=store.clone();let mut journal_state=next;
+                            journal_task=Some(tokio::task::spawn_local(async move{
+                                journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                            }));
                             state="queued_exit_submitted_reconcile_required";
                         }
                     }
@@ -626,18 +643,21 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
                 if let Some(prepared)=s.admit(signal,t,p,available.unwrap_or(0)){
-                    let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
-                    // Re-read the latest signal after journal fsync. If the
-                    // deadline passed, prove no send by local transition.
+                    let mut next=s.clone();next.begin(&prepared,signal,t)?;
+                    // Revalidate immediately before submission; do not wait for
+                    // disk before giving the exchange POST priority.
                     let t=journal::utc_ns()?;
                     let current=ipc.latest.borrow().signals(t)[0];
                     if !s.prepared_still_valid(&prepared,signal,current,t,p,available.unwrap_or(0)){
-                        let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;state="signal_expired_before_send";
+                        state="signal_expired_before_send";
                     }else{
-                        // POST acknowledgement is never counted as a fill.
-                        // Even an ambiguous POST result retains the pending id.
+                        s=next.clone();
                         let post_reader=reader.clone();
                         post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                        let journal_store=store.clone();let mut journal_state=next;
+                        journal_task=Some(tokio::task::spawn_local(async move{
+                            journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                        }));
                         state="submitted_reconcile_required";
                     }
                     available=None;startup_verified=false;refreshed=Instant::now()-Duration::from_secs(60);
@@ -675,6 +695,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["account_preflight_verified"]=json!(startup_verified);
             v["accounting_in_flight"]=json!(accounting.is_some());
             v["post_submission_in_flight"]=json!(post_task.is_some());
+            v["intent_persistence_in_flight"]=json!(journal_task.is_some());
             v["post_verification_in_flight"]=json!(reconcile_task.is_some());
             v["exit_signal_monitor_active"]=json!(true);
             v["exit_signal_observed_while_pending"]=json!(s.pending.is_some()&&exit_signal_observed);
@@ -682,8 +703,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["durable_exit_requested"]=json!(s.exit_requested);
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
-            v["pre_order_durable_ack_required"]=json!(true);
-            v["ram_first_enabled"]=json!(false);
+            v["pre_order_durable_ack_required"]=json!(false);
+            v["order_submit_priority"]="exchange_post_first_parallel_journal";
+            v["intent_persistence_in_flight"]=json!(journal_task.is_some());
+            v["ram_first_enabled"]=json!(true);
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
