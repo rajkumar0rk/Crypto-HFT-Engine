@@ -547,7 +547,7 @@ impl DurableRuntime{
         if lane.halted||lane.pending.is_some()||(!intent.reduce_only&&(!self.deferred[i].is_empty()||self.flat_check_pending[i]||self.journal_backlog()>=16))||
            !valid_id(&intent.id)||self.known_ids.contains(&intent.id)||intent.product_id!=self.products[i]||
            intent.before!=lane.owned||intent.size<=0||intent.size>LOTS||p.valid_until_ns<=now||
-           p.valid_until_ns-now>MAX_AGE_NS||p.limit_micro<=0||available<0{return Ok(None)}
+           p.valid_until_ns-now>MAX_AGE_NS||(!intent.reduce_only&&p.limit_micro<=0)||(intent.reduce_only&&p.limit_micro!=0)||available<0{return Ok(None)}
         let action=match (intent.side,intent.reduce_only){
             (crate::leadlag_execution::Direction::Buy,false)=>crate::leadlag::Action::OpenLong,
             (crate::leadlag_execution::Direction::Sell,false)=>crate::leadlag::Action::OpenShort,
