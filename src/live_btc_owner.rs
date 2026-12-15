@@ -43,6 +43,8 @@ struct State{
     day:u64,day_start_e8:i128,day_halted:bool,integrity_halted:bool,
     posted_net_e8:Option<i128>,last_trade:Option<Value>,last_terminal:Option<Value>,
     stop_verified:bool,last_signal_ns:u64,
+    // Durable reduce-only request observed while an earlier order is unresolved.
+    #[serde(default)] exit_requested:bool,
     #[serde(default)] stop_id:Option<u64>,
     #[serde(default)] expected_stop_micro:Option<i64>,
     #[serde(default)] entry_exchange_id:Option<u64>,
@@ -58,13 +60,14 @@ impl State{
         if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![]})
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![]})
     }
     fn valid(&self)->bool{
         self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
         self.deferred.iter().all(|d|d.receipt.matches(&d.intent)&&d.receipt.order.filled>0&&d.intent.size>0&&d.intent.size<=self.config.lots&&d.intent.product_id==self.pid&&d.confirmed_ns>=d.started_ns)&&
         (self.deferred.is_empty().then_some(self.entry.is_some()==(self.owned!=0)&&self.entry.as_ref().map_or(self.exit_legs.is_empty(),|e|e.lots-self.exit_legs.iter().map(|l|l.lots).sum::<i32>()==self.owned.abs())).unwrap_or(true))&&
+        (!self.exit_requested||self.owned!=0||self.pending.as_ref().is_some_and(|p|!p.intent.reduce_only&&p.intent.before==0))&&
         self.pending.as_ref().is_none_or(|p|p.intent.product_id==self.pid&&p.intent.size>0&&p.intent.size<=self.config.lots&&p.intent.before==self.owned&&p.intent.size==(if p.intent.reduce_only{self.owned.abs()}else{self.config.lots})&&p.started_ns>0)
     }
     fn can_change_config(&self)->bool{self.owned==0&&self.pending.is_none()&&self.deferred.is_empty()&&self.entry.is_none()&&self.exit_legs.is_empty()&&self.posted_net_e8.is_some()&&!self.integrity_halted}
@@ -113,6 +116,7 @@ impl State{
     fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
         if self.pending.is_some()||p.intent.before!=self.owned||p.intent.product_id!=self.pid||p.intent.size<=0||p.intent.size!=(if p.intent.reduce_only{self.owned.abs()}else{self.config.lots})||
            now>=p.valid_until_ns||s.observed_ns<=self.last_signal_ns{return Err("invalid live intent".into())}
+        if p.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone()});self.last_signal_ns=s.observed_ns;Ok(())
     }
     // Execution ownership depends on terminal IOC and independent position,
@@ -134,7 +138,7 @@ impl State{
         }
         self.owned=actual;self.pending=None;self.stop_verified=actual!=0&&stop.is_some();
         self.stop_id=if actual!=0{stop.or(self.stop_id)}else{None};
-        if actual==0{self.entry_started_ns=None;self.expected_stop_micro=None;self.entry_exchange_id=None;}
+        if actual==0{self.entry_started_ns=None;self.expected_stop_micro=None;self.entry_exchange_id=None;self.exit_requested=false;}
         if actual!=0&&!self.stop_verified{self.integrity_halted=true;}
         self.last_terminal=Some(json!({"order":e,"position_lots":actual,"stop_verified":self.stop_verified,"accounting_pending":filled>0}));
         if !self.valid(){return Err("invalid confirmed live state".into())}Ok(())
@@ -446,12 +450,17 @@ async fn cashflow(r:&Reader,s:&mut State,store:&std::sync::Arc<Store>)->R<i64>{
         store.commit_worker(&mut next).await?;*s=next;
     }Ok(avail)
 }
+fn exit_position(s:&State)->i32{
+    if s.owned!=0{return s.owned}
+    s.pending.as_ref().filter(|p|!p.intent.reduce_only&&p.intent.before==0)
+        .map(|p|if p.intent.side==Direction::Buy{p.intent.size}else{-p.intent.size}).unwrap_or(0)
+}
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
     json!({"mode":"live_btc_execution","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":state,"updated_ms":now/1_000_000,
        "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_micro":s.config.entry_gap_micro,"exit_gap_micro":s.config.exit_gap_micro,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.posted_net_e8.is_some()&&day(now)==s.day)),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
-       "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
+       "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
 // Same cooldown/check policy as Demo, using Live's own durable receipt
 // recovery and account evidence. Restricts new entries only; never delays a
@@ -506,6 +515,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
+        // Evaluate against the owned position, or the intended direction of an
+        // unresolved entry. Persist the exit request before reconciliation can
+        // clear pending state and the market signal can disappear.
+        let exit_position=exit_position(&s);
+        let exit_signal_observed=exit_position!=0&&sig.is_some_and(|signal|
+            matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
+        if s.pending.is_some()&&exit_signal_observed&&!s.exit_requested{
+            let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
+        }
         if s.pending.is_some(){
             state=if post_task.is_some(){"post_submission_in_flight"}else{"reconciling_unknown_or_terminal"};
             // A POST timeout is ambiguous, not proof of non-submission. Once
@@ -550,7 +568,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
                             if journal::utc_ns()?>=prepared.valid_until_ns{
                                 let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;
-                            }else{let _=reader.post_ioc(&prepared).await;state="emergency_reduce_only_reconcile";}
+                            }else{
+                                let post_reader=reader.clone();
+                                post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                                state="emergency_reduce_only_submitted_reconcile_required";
+                            }
                         }
                     }
                 }
@@ -583,6 +605,23 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
             else if !recovery.permits(s.owned){state="waiting_for_restart_recovery";}
+            else if s.exit_requested&&s.owned!=0{
+                state="queued_reduce_only_exit";
+                if let Some(signal)=sig{
+                    let t=journal::utc_ns()?;
+                    if let Some(prepared)=s.emergency_exit(signal,t,p){
+                        let mut next=s.clone();next.begin(&prepared,signal,t)?;store.commit_worker(&mut next).await?;s=next;
+                        if journal::utc_ns()?>=prepared.valid_until_ns{
+                            let mut next=s.clone();next.pending=None;store.commit_worker(&mut next).await?;s=next;
+                            state="queued_exit_signal_expired";
+                        }else{
+                            let post_reader=reader.clone();
+                            post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                            state="queued_exit_submitted_reconcile_required";
+                        }
+                    }
+                }
+            }
             else if s.owned==0&&s.day_halted{state="daily_loss_halted";}
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
@@ -642,6 +681,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["exit_signal_monitor_active"]=json!(true);
             v["exit_signal_observed_while_pending"]=json!(s.pending.is_some()&&exit_signal_observed);
             v["exit_signal_monitor_evaluated_each_loop"]=json!(true);
+            v["durable_exit_requested"]=json!(s.exit_requested);
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
             v["pre_order_durable_ack_required"]=json!(true);
@@ -831,6 +871,34 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         s.change_config(c).unwrap();assert_eq!(s.entry_budget(20_000_000),Some(20_000_000));assert_eq!(s.initial_wallet_e8,2_000_000_000);
         s.owned=1;assert!(s.change_config(LiveConfig::default()).is_err());
         s.owned=0;s.posted_net_e8=None;assert!(s.change_config(LiveConfig::default()).is_err());
+    }
+    #[test]fn queued_exit_is_durable_across_pending_entry_and_clears_only_when_flat(){
+        let t=1_775_000_000_000_000_000u64;
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let quote=|at:u64|crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:at,received_ns:at,sequence:at};
+        let entry_signal=Signal::new(Asset::Btc,crate::Quote{bid:50_150_000_000,ask:50_151_000_000,..quote(t)},quote(t),t).unwrap();
+        let entry=s.admit(entry_signal,t,product,10_000_000).unwrap();
+        s.begin(&entry,entry_signal,t).unwrap();
+        assert_eq!(exit_position(&s),entry.intent.size);
+        s.exit_requested=true;
+        let disk:State=serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert!(disk.exit_requested);
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
+            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":entry.intent.id,
+            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&entry.intent,42,Asset::Btc).unwrap();
+        s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
+        assert!(s.exit_requested);
+        let exit_signal=Signal::new(Asset::Btc,quote(t+2),quote(t+2),t+2).unwrap();
+        let exit=s.emergency_exit(exit_signal,t+2,product).unwrap();
+        assert!(exit.intent.reduce_only);
+        s.begin(&exit,exit_signal,t+2).unwrap();
+        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
+            "id":124,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":exit.intent.id,
+            "side":"sell","size":1,"unfilled_size":0,"reduce_only":true,"state":"closed"}}),&exit.intent,42,Asset::Btc).unwrap();
+        s.confirm(&receipt,0,false,None,t+3).unwrap();
+        assert!(!s.exit_requested);
+        assert_eq!(exit_position(&s),0);
     }
     #[test]fn durable_pending_survives_restart_and_zero_fill_requires_matching_receipts(){
         let t=1_775_000_000_000_000_000u64;
