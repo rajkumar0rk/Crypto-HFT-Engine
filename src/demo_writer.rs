@@ -27,7 +27,7 @@ pub(crate) fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
             "order_type":"market_order","reduce_only":true,"client_order_id":i.id})
     }else{
         json!({"product_id":pid,"size":i.size,"side":if i.side==Direction::Buy{"buy"}else{"sell"},
-            "order_type":"limit_order","limit_price":decimal(p.limit_micro),"time_in_force":"ioc","reduce_only":false,"client_order_id":i.id})
+            "order_type":"market_order","reduce_only":false,"client_order_id":i.id})
     };
     if i.reduce_only{
         if p.stop_micro.is_some()||p.reserve_micro!=0||!((i.before>0&&i.side==Direction::Sell&&i.size==i.before)||(i.before<0&&i.side==Direction::Buy&&i.size==-i.before)){
