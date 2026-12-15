@@ -507,6 +507,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // The owner loop keeps sampling exit signals while either task is in flight.
     let mut post_task:Option<tokio::task::JoinHandle<R<Value>>>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
+    let mut exit_latch_pending=false;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
     let mut last_accounting=Instant::now()-Duration::from_secs(60);
@@ -521,8 +522,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let exit_position=exit_position(&s);
         let exit_signal_observed=exit_position!=0&&sig.is_some_and(|signal|
             matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
-        if s.pending.is_some()&&journal_task.is_none()&&exit_signal_observed&&!s.exit_requested{
-            let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
+        if s.pending.is_some()&&exit_signal_observed&&!s.exit_requested{
+            if journal_task.is_some(){exit_latch_pending=true;}
+            else{let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;}
         }
         if s.pending.is_some(){
             state=if post_task.is_some(){"post_submission_in_flight"}else if journal_task.is_some(){"intent_persisting"}else{"reconciling_unknown_or_terminal"};
@@ -536,6 +538,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=journal_task.take().unwrap();
                 s=h.await??; // POST may already be accepted; fail closed if durable commit fails
+                if exit_latch_pending&&s.pending.is_some()&&!s.exit_requested{
+                    let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
+                }
+                exit_latch_pending=false;
                 last_reconcile=Instant::now()-Duration::from_millis(500);
             }
             if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
