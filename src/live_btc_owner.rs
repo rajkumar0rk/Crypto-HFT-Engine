@@ -260,8 +260,8 @@ impl Store{
             prior=Some(s);
         }
         // A leftover next-sequence temp file was never renamed into authority.
-        // POST is only allowed after commit returns. Remove it under the owner
-        // lock, preserving every durable intent and never retrying a POST.
+        // A temp file was never atomically published as durable authority.
+        // Remove it under the owner lock; a POST may have raced this commit.
         let next=prior.as_ref().map_or(1,|s|s.seq.saturating_add(1));
         let temp=self.dir.join(format!("{next:020}.tmp"));
         if temp.exists(){if !fs::symlink_metadata(&temp)?.file_type().is_file(){return Err("invalid journal temp".into())}fs::remove_file(temp)?;File::open(&self.dir)?.sync_all()?;}
@@ -278,9 +278,8 @@ impl Store{
         fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
     }
     // Run disk I/O off the current-thread market/account executor. The
-    // exclusive owner lock is retained by the worker, and the caller MUST
-    // await the durable acknowledgement before any order can be submitted.
-    // This is intentionally not the Demo RAM-first mode.
+    // exchange POST is started first; this durable journal commit runs in
+    // parallel. Reconciliation is gated until both tasks have completed.
     async fn commit_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
         let store=self.clone();let mut snapshot=s.clone();
         let committed=tokio::task::spawn_blocking(move||{
@@ -705,7 +704,6 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["state_journal_disk_worker"]=json!(true);
             v["pre_order_durable_ack_required"]=json!(false);
             v["order_submit_priority"]="exchange_post_first_parallel_journal";
-            v["intent_persistence_in_flight"]=json!(journal_task.is_some());
             v["ram_first_enabled"]=json!(true);
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
