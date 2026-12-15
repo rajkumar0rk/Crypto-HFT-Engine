@@ -1,0 +1,45 @@
+name: Read-only Demo end-to-end diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/verify-demo-e2e.yml']
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  verify-demo:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Read Demo runtime evidence only (no orders, no service changes)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -Eeuo pipefail
+          [[ "$(hostname -s)" == delta-demo-trading && "$(uname -m)" == x86_64 ]]
+          root="$HOME/.local/share/crypto-hft-engine"
+          systemctl --user is-active crypto-hft-engine-demo-execution.service || true
+          systemctl --user is-active crypto-hft-engine-demo-market-monitor.service || true
+          pid="$(systemctl --user show crypto-hft-engine-demo-execution.service --property=MainPID --value)"
+          echo "MAINPID=$pid"
+          if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then tr '\0' ' ' < "/proc/$pid/cmdline"; echo; fi
+          for f in data/demo-execution-status.json data/demo-account-verification.json data/demo-private-health.json data/demo-public-market.json data/demo-latency-shadow.json; do
+            if [[ -f "$root/$f" ]]; then echo "REPORT_BEGIN:$f"; cat "$root/$f"; echo; echo "REPORT_END:$f"; else echo "REPORT_MISSING:$f"; fi
+          done
+          echo "RECENT_SANITIZED_EXECUTION_LOG"
+          journalctl --user -u crypto-hft-engine-demo-execution.service -n 80 --no-pager -o cat | grep -E 'DEMO_EXECUTION logged_ns=|DEMO_EXECUTION_STARTUP|DEMO_EXECUTION_FAILED' | tail -30 || true
+          REMOTE
