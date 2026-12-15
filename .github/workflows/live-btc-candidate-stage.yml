@@ -72,6 +72,18 @@ jobs:
           pid=$(systemctl --user show "$unit" -p MainPID --value)
           test "$pid" -gt 0
           binary_hash=$(sha256sum "$root/bin/live-btc-execution")
+          verify_running_snapshot(){
+            python3 - "$root/public/live-btc.json" "$pid" <<'PY'
+          import json, sys, time
+          s=json.load(open(sys.argv[1]))
+          with open("/proc/"+sys.argv[2]+"/environ","rb") as f:
+              flags=[x for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+          assert (s["mode"]=="live_btc_preflight" and flags==[b"HFT_LIVE_WRITE=NO"] and s["orders_enabled"] is False) or (s["mode"]=="live_btc_execution" and flags==[b"HFT_LIVE_WRITE=YES"])
+          assert 0<=time.time()*1000-s["updated_ms"]<10000
+          print("EXISTING_SERVICE_SNAPSHOT_VERIFIED",s["mode"])
+          PY
+          }
+          verify_running_snapshot
           demo_pid=$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)
           collector_pid=$(systemctl --user show crypto-hft-engine-collector.service -p MainPID --value)
           test "$demo_pid" -gt 0 && test "$collector_pid" -gt 0
@@ -100,6 +112,7 @@ jobs:
           test "$demo_pid" = "$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
           test "$collector_pid" = "$(systemctl --user show crypto-hft-engine-collector.service -p MainPID --value)"
           test "$(sha256sum "$root/bin/live-btc-execution" | cut -d' ' -f1)" = "$expected_hash"
+          verify_running_snapshot
           systemctl --user is-active --quiet "$unit"
           systemctl --user is-active --quiet crypto-hft-engine-demo-execution.service
           systemctl --user is-active --quiet crypto-hft-engine-collector.service
