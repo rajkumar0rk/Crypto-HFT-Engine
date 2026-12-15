@@ -24,8 +24,8 @@ jobs:
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
-          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
@@ -42,7 +42,7 @@ jobs:
           systemctl --user is-active --quiet "$unit"
           pid="$(systemctl --user show "$unit" --property=MainPID --value)"
           [[ "$pid" =~ ^[1-9][0-9]*$ ]]
-          cmd="$(tr '\\0' ' ' < "/proc/$pid/cmdline")"
+          cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
           [[ "$cmd" == *"$root/bin/demo-execution"* ]]
           echo "DEMO_EXECUTION_RESTART_SUCCESS pid=$pid"
           REMOTE
