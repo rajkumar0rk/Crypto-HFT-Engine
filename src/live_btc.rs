@@ -201,13 +201,14 @@ fn submission_shape(p:&Prepared,now:u64)->bool{submission_shape_config(p,now,Liv
 fn submission_shape_config(p:&Prepared,now:u64,c:LiveConfig)->bool{
     let i=&p.intent;let buy=i.side==Direction::Buy;
     if i.product_id==0||i.size<=0||i.size>c.lots||p.body["size"]!=i.size||p.body["product_id"]!=i.product_id||
-        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["time_in_force"]!="ioc"||
-        p.body["order_type"]!="limit_order"||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
-        positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro)||now>=p.valid_until_ns{return false}
+        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
+        now>=p.valid_until_ns{return false}
     if i.reduce_only{
-        i.before==if buy{-i.size}else{i.size}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
+        i.before==if buy{-i.size}else{i.size}&&p.limit_micro==0&&p.body["order_type"]=="market_order"&&
+            p.body.get("limit_price").is_none()&&p.body.get("time_in_force").is_none()&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
+        if p.body["time_in_force"]!="ioc"||p.body["order_type"]!="limit_order"||positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro){return false}
         i.before==0&&i.size==c.lots&&p.reserve_micro>0&&p.reserve_micro<=c.capital_micro&&
         p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
         positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
