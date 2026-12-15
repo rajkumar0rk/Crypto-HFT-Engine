@@ -709,7 +709,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
             v["pre_order_durable_ack_required"]=json!(false);
-            v["order_submit_priority"]="exchange_post_first_parallel_journal";
+            v["order_submit_priority"]=json!("exchange_post_first_parallel_journal");
             v["ram_first_enabled"]=json!(true);
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
