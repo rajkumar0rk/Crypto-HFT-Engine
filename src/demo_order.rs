@@ -84,11 +84,17 @@ impl Product{
         if i.reduce_only{
             if !((i.before>0&&!buy&&i.size==i.before)||(i.before<0&&buy&&i.size==-i.before)){return None}
         }else if i.before!=0||i.size!=lots{return None}
-        // Bound adverse entry/exit limit to 5 bps, rounding inward.
-        let limit=if buy{down(q.ask as i128*10005/10000,tick)}else{up((q.bid as i128*9995+9999)/10000,tick)};
-        if limit<=0||limit>i64::MAX as i128||(buy&&limit<q.ask as i128)||(!buy&&limit>q.bid as i128){return None}
-        let mut body=json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"limit_order",
-            "limit_price":decimal(limit),"time_in_force":"ioc","reduce_only":i.reduce_only,"client_order_id":i.id});
+        // Entries remain bounded limit IOC. Exits use reduce-only market orders:
+        // no price cap can strand the position when the market moves.
+        let limit=if i.reduce_only{0}else if buy{down(q.ask as i128*10005/10000,tick)}else{up((q.bid as i128*9995+9999)/10000,tick)};
+        if !i.reduce_only&&(limit<=0||limit>i64::MAX as i128||(buy&&limit<q.ask as i128)||(!buy&&limit>q.bid as i128)){return None}
+        let mut body=if i.reduce_only{
+            json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"market_order",
+                "reduce_only":true,"client_order_id":i.id})
+        }else{
+            json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"limit_order",
+                "limit_price":decimal(limit),"time_in_force":"ioc","reduce_only":false,"client_order_id":i.id})
+        };
         let mut stop=None;
         let mut reserve_micro=0;
         if !i.reduce_only{
@@ -206,7 +212,7 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
     }
     #[test]fn reduce_only_exit_no_new_bracket(){
         let x=prod(Asset::Eth).prepare(&i(Direction::Sell,5,true),quote(2_000_000_000),1,0).unwrap();
-        assert_eq!(x.body["reduce_only"],true);assert!(x.stop_micro.is_none());
+        assert_eq!(x.body["reduce_only"],true);assert_eq!(x.body["order_type"],"market_order");assert!(x.body.get("limit_price").is_none());assert_eq!(x.limit_micro,0);assert!(x.stop_micro.is_none());
         assert!(prod(Asset::Eth).prepare(&i(Direction::Sell,0,true),quote(2_000_000_000),1,0).is_none());
     }
     #[test]fn stop_must_cover_liquidation_buffer(){
