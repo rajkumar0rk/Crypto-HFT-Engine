@@ -670,8 +670,6 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         }
         // Evaluate the owned-position exit rule on every owner-loop turn,
         // including while POST or terminal/position verification is in flight.
-        let exit_signal_observed=s.owned!=0&&ipc.latest.borrow().signals(journal::utc_ns()?)[0].is_some_and(|sig|
-            matches!(s.config.action(sig,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
         if last_status.elapsed()>=Duration::from_secs(1){
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
             v["account_preflight_verified"]=json!(startup_verified);
@@ -888,6 +886,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":entry.intent.id,
             "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&entry.intent,42,Asset::Btc).unwrap();
         s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
+        s.seq+=2; // model the durable begin + terminal-reconciliation commits
         assert!(s.exit_requested);
         let exit_signal=Signal::new(Asset::Btc,quote(t+2),quote(t+2),t+2).unwrap();
         let exit=s.emergency_exit(exit_signal,t+2,product).unwrap();
