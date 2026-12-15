@@ -497,7 +497,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     // POST and terminal/position verification are independent local tasks.
     // The owner loop keeps sampling exit signals while either task is in flight.
-    let mut post_task:Option<tokio::task::JoinHandle<R<()>>>=None;
+    let mut post_task:Option<tokio::task::JoinHandle<R<Value>>>=None;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
     let mut last_accounting=Instant::now()-Duration::from_secs(60);
