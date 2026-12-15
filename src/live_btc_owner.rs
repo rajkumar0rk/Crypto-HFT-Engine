@@ -495,6 +495,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut available=None;let mut refreshed=Instant::now()-Duration::from_secs(60);
     let mut last_status=Instant::now()-Duration::from_secs(60);
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
+    // POST and terminal/position verification are independent local tasks.
+    // The owner loop keeps sampling exit signals while either task is in flight.
+    let mut post_task:Option<tokio::task::JoinHandle<R<()>>>=None;
+    let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
     let mut last_accounting=Instant::now()-Duration::from_secs(60);
     let accounting_notify=std::sync::Arc::new(tokio::sync::Notify::new());
@@ -503,10 +507,27 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
         if s.pending.is_some(){
-            state="reconciling_unknown_or_terminal";
-            if last_reconcile.elapsed()>=Duration::from_millis(500){
+            state=if post_task.is_some(){"post_submission_in_flight"}else{"reconciling_unknown_or_terminal"};
+            // A POST timeout is ambiguous, not proof of non-submission. Once
+            // the POST task returns, always reconcile the durable client id.
+            if post_task.as_ref().is_some_and(|h|h.is_finished()){
+                let h=post_task.take().unwrap();
+                let _post_result=h.await?; // retain pending regardless of acknowledgement/error
+                last_reconcile=Instant::now()-Duration::from_millis(500);
+            }
+            if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
+                let h=reconcile_task.take().unwrap();
+                match h.await?{
+                    Ok(next)=>{s=next;refreshed=Instant::now()-Duration::from_secs(60);startup_verified=false;last_reconcile=Instant::now();}
+                    Err(_)=>{last_reconcile=Instant::now();}
+                }
+            }
+            if post_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
-                if reconcile(&reader,p,&mut s,&store).await.is_ok(){refreshed=Instant::now()-Duration::from_secs(60);startup_verified=false;}
+                let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
+                reconcile_task=Some(tokio::task::spawn_local(async move{
+                    reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
+                }));
             }
         }else if s.integrity_halted{
             state="integrity_halted";
@@ -576,7 +597,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }else{
                         // POST acknowledgement is never counted as a fill.
                         // Even an ambiguous POST result retains the pending id.
-                        let _=reader.post_ioc(&prepared).await;state="submitted_reconcile_required";
+                        let post_reader=reader.clone();
+                        post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                        state="submitted_reconcile_required";
                     }
                     available=None;startup_verified=false;refreshed=Instant::now()-Duration::from_secs(60);
                 }
@@ -610,6 +633,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
             v["account_preflight_verified"]=json!(startup_verified);
             v["accounting_in_flight"]=json!(accounting.is_some());
+            v["post_submission_in_flight"]=json!(post_task.is_some());
+            v["post_verification_in_flight"]=json!(reconcile_task.is_some());
+            v["exit_signal_monitor_active"]=json!(true);
+            v["exit_signal_observed_while_pending"]=json!(s.owned!=0&&ipc.latest.borrow().signals(t)[0].is_some_and(|sig|
+                matches!(s.config.action(sig,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort)));
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
             v["pre_order_durable_ack_required"]=json!(true);
