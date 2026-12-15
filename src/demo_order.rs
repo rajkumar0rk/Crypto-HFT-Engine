@@ -92,8 +92,11 @@ impl Product{
             json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"market_order",
                 "reduce_only":true,"client_order_id":i.id})
         }else{
-            json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"limit_order",
-                "limit_price":decimal(limit),"time_in_force":"ioc","reduce_only":false,"client_order_id":i.id})
+            // Demo entry uses market execution. Keep the reference limit
+            // calculation above for conservative stop/reservation estimates,
+            // but do not send a limit price or IOC time-in-force.
+            json!({"product_id":self.id,"size":i.size,"side":if buy{"buy"}else{"sell"},"order_type":"market_order",
+                "reduce_only":false,"client_order_id":i.id})
         };
         let mut stop=None;
         let mut reserve_micro=0;
