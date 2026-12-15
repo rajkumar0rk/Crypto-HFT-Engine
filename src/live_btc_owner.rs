@@ -629,6 +629,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
         }
+        // Evaluate the owned-position exit rule on every owner-loop turn,
+        // including while POST or terminal/position verification is in flight.
+        let exit_signal_observed=s.owned!=0&&ipc.latest.borrow().signals(journal::utc_ns()?)[0].is_some_and(|sig|
+            matches!(s.config.action(sig,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
         if last_status.elapsed()>=Duration::from_secs(1){
             let t=journal::utc_ns()?;let mut v=report(&s,t,ipc.latest.borrow().signals(t)[0].is_some(),state,available);
             v["account_preflight_verified"]=json!(startup_verified);
@@ -636,8 +640,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["post_submission_in_flight"]=json!(post_task.is_some());
             v["post_verification_in_flight"]=json!(reconcile_task.is_some());
             v["exit_signal_monitor_active"]=json!(true);
-            v["exit_signal_observed_while_pending"]=json!(s.owned!=0&&ipc.latest.borrow().signals(t)[0].is_some_and(|sig|
-                matches!(s.config.action(sig,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort)));
+            v["exit_signal_observed_while_pending"]=json!(s.pending.is_some()&&exit_signal_observed);
+            v["exit_signal_monitor_evaluated_each_loop"]=json!(true);
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
             v["pre_order_durable_ack_required"]=json!(true);
