@@ -205,8 +205,10 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
             let actual=i.before+if i.side==Direction::Buy{i.size}else{-i.size};
             self.owned[idx(a)]=actual;
             let oid=self.calls as u64;
+            // Market exits have no limit price; mock fill evidence must still carry a positive execution price.
+            let fill_price_micro=if p.limit_micro>0{p.limit_micro}else if i.product_id==12{50_000_000_000}else{2_000_000_000};
             self.terminal=Some(Evidence{order:OrderEvidence{id:i.id.clone(),product_id:i.product_id,side:i.side,size:i.size,filled:i.size,reduce_only:i.reduce_only,terminal:Terminal::Filled},
-                exchange_order_id:oid,fills:vec![FillReceipt{id:format!("fill-{oid}"),lots:i.size,price_e8:p.limit_micro*100,commission_e8:10_000_000,created_at:"mock".into()}],
+                exchange_order_id:oid,fills:vec![FillReceipt{id:format!("fill-{oid}"),lots:i.size,price_e8:fill_price_micro*100,commission_e8:10_000_000,created_at:"mock".into()}],
                 actual_lots:actual,protection_verified:actual!=0,isolated_verified:true,available_e8:10_000_000_000,observed_ns:self.now,order_diagnostics:None});
             Ok(if self.unknown{Submission::Unknown}else{Submission::Acknowledged{exchange_order_id:oid}})
         }

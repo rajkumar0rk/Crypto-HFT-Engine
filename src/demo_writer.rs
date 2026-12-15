@@ -20,10 +20,15 @@ pub(crate) fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
     let i=&p.intent;
     if pid==0||i.product_id!=pid||lane.product_id!=pid||lane.halted||lane.pending.as_ref()!=Some(i)||
        i.before!=lane.owned||i.before.unsigned_abs()>LOTS as u32||!valid_id(&i.id)||
-       i.size<=0||i.size>LOTS||p.limit_micro<=0||p.valid_until_ns<now||
+       i.size<=0||i.size>LOTS||(!i.reduce_only&&p.limit_micro<=0)||(i.reduce_only&&p.limit_micro!=0)||p.valid_until_ns<now||
        p.valid_until_ns-now>crate::leadlag::MAX_AGE_NS{return Err("unverified or expired Demo intent".into());}
-    let mut expected=json!({"product_id":pid,"size":i.size,"side":if i.side==Direction::Buy{"buy"}else{"sell"},
-        "order_type":"limit_order","limit_price":decimal(p.limit_micro),"time_in_force":"ioc","reduce_only":i.reduce_only,"client_order_id":i.id});
+    let mut expected=if i.reduce_only{
+        json!({"product_id":pid,"size":i.size,"side":if i.side==Direction::Buy{"buy"}else{"sell"},
+            "order_type":"market_order","reduce_only":true,"client_order_id":i.id})
+    }else{
+        json!({"product_id":pid,"size":i.size,"side":if i.side==Direction::Buy{"buy"}else{"sell"},
+            "order_type":"limit_order","limit_price":decimal(p.limit_micro),"time_in_force":"ioc","reduce_only":false,"client_order_id":i.id})
+    };
     if i.reduce_only{
         if p.stop_micro.is_some()||p.reserve_micro!=0||!((i.before>0&&i.side==Direction::Sell&&i.size==i.before)||(i.before<0&&i.side==Direction::Buy&&i.size==-i.before)){
             return Err("invalid reduce-only intent".into())
