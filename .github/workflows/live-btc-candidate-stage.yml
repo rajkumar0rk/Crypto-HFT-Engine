@@ -1,4 +1,4 @@
-name: Stage BTC production candidate (no activation)
+name: Deploy BTC production binary (no restart)
 on:
   push:
     branches: [main]
@@ -40,7 +40,7 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" > package/COMMIT
           (cd package && sha256sum live-btc-execution COMMIT > SHA256SUMS)
           tar -czf btc-candidate.tar.gz -C package live-btc-execution COMMIT SHA256SUMS
-      - name: Stage non-executable candidate on VPS; do not replace service
+      - name: Install updated binary on VPS without restarting service
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -97,12 +97,26 @@ jobs:
           install -m 0600 "$tmp/COMMIT" "$tmp/SHA256SUMS" "$dest/"
           (cd "$dest" && sha256sum -c SHA256SUMS)
           test ! -x "$dest/live-btc-execution"
-          test "$binary_hash" = "$(sha256sum "$root/bin/live-btc-execution")"
+
+          # Back up and atomically replace the executable path. Do not restart.
+          backup="$root/backup-before-manual-restart-$run"
+          mkdir -m 0700 "$backup"
+          cp -a "$root/bin/live-btc-execution" "$backup/live-btc-execution"
+          install -m 0755 "$tmp/live-btc-execution" "$root/bin/live-btc-execution.new"
+          expected_hash=$(sha256sum "$tmp/live-btc-execution" | cut -d' ' -f1)
+          test "$(sha256sum "$root/bin/live-btc-execution.new" | cut -d' ' -f1)" = "$expected_hash"
+          mv -f "$root/bin/live-btc-execution.new" "$root/bin/live-btc-execution"
+
+          # Confirm the running process and all adjacent services were untouched.
           test "$pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
           test "$demo_pid" = "$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
           test "$collector_pid" = "$(systemctl --user show crypto-hft-engine-collector.service -p MainPID --value)"
+          test "$(sha256sum "$root/bin/live-btc-execution" | cut -d' ' -f1)" = "$expected_hash"
           verify_running_snapshot
-          printf 'PRODUCTION_CANDIDATE_STAGED_NO_ACTIVATION %s\n' "$commit"
+          systemctl --user is-active --quiet "$unit"
+          systemctl --user is-active --quiet crypto-hft-engine-demo-execution.service
+          systemctl --user is-active --quiet crypto-hft-engine-collector.service
+          printf 'BINARY_DEPLOYED_RESTART_PENDING %s\\n' "$commit"
           REMOTE
 
-# Deployment trigger: stage the tested BTC candidate on VPS without activating order writes.
+# Deployment trigger: install the tested BTC binary without restarting its service.
