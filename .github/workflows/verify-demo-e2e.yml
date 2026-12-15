@@ -1,5 +1,6 @@
 name: Read-only Demo end-to-end diagnostics
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ['.github/workflows/verify-demo-e2e.yml']
@@ -24,8 +25,8 @@ jobs:
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
@@ -36,7 +37,7 @@ jobs:
           systemctl --user is-active crypto-hft-engine-demo-market-monitor.service || true
           pid="$(systemctl --user show crypto-hft-engine-demo-execution.service --property=MainPID --value)"
           echo "MAINPID=$pid"
-          if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then tr '\0' ' ' < "/proc/$pid/cmdline"; echo; fi
+          if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then tr '\\0' ' ' < "/proc/$pid/cmdline"; echo; fi
           for f in data/demo-execution-status.json data/demo-account-verification.json data/demo-private-health.json data/demo-public-market.json data/demo-latency-shadow.json; do
             if [[ -f "$root/$f" ]]; then echo "REPORT_BEGIN:$f"; cat "$root/$f"; echo; echo "REPORT_END:$f"; else echo "REPORT_MISSING:$f"; fi
           done
