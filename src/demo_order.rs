@@ -182,7 +182,7 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
         for (a,p) in [(Asset::Btc,50_000_000_000),(Asset::Eth,2_000_000_000)]{
             for side in [Direction::Buy,Direction::Sell]{
                 let q=quote(p);let x=prod(a).prepare(&i(side,0,false),q,1,100_000_000).unwrap();
-                assert_eq!(x.body["size"],5);assert_eq!(x.body["bracket_stop_trigger_method"],"mark_price");assert_eq!(x.body["time_in_force"],"ioc");
+                assert_eq!(x.body["size"],5);assert_eq!(x.body["bracket_stop_trigger_method"],"mark_price");assert_eq!(x.body["order_type"],"market_order");assert!(x.body.get("time_in_force").is_none());assert!(x.body.get("limit_price").is_none());
                 assert!(x.stop_micro.is_some());
             }
         }
@@ -201,7 +201,7 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
                 let intent=i(side,0,false);
                 let (fallback,source)=p.prepare_signal(&intent,s,None,t,SHARED_CAPITAL_MICRO).unwrap();
                 assert_eq!(source,SignalPriceSource::ProductionSignalBbo);
-                assert_eq!(fallback.body["time_in_force"],"ioc");
+                assert_eq!(fallback.body["order_type"],"market_order");assert!(fallback.body.get("time_in_force").is_none());assert!(fallback.body.get("limit_price").is_none());
                 assert!(fallback.stop_micro.is_some());
                 d.quote.bid_size=1;d.quote.ask_size=1;
                 assert!(p.prepare(&intent,d,t,SHARED_CAPITAL_MICRO).is_none());
