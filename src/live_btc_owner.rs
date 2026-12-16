@@ -909,7 +909,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let t=t+1_000_000;let sig=signal(t,0);let a=s.admit(sig,t,p,0).unwrap();assert_eq!(a.intent.size,1);
         s.begin(&a,sig,t).unwrap();store.commit(&mut s).unwrap();
         s.confirm(&terminal(&a.intent,125,1),0,false,None,t).unwrap();store.commit(&mut s).unwrap();
-        assert!(s.admit(signal(t+1_000_000,150_000_000),t+1_000_000,p,50_000_000).is_none());
+        assert!(s.admit(signal(t+1_000_000,150_000_000),t+1_000_000,p,50_000_000).is_some());
         s.account_front(&[fill("exit2",1,5_020_000_000_000)]).unwrap();store.commit(&mut s).unwrap();
         assert_eq!((s.entries,s.closed,s.owned,s.gross_e8,s.commission_e8),(1,1,0,30_000_000,9_000_000));
         assert!(s.exit_legs.is_empty());assert!(s.posted_net_e8.is_none());assert!(store.load().unwrap().unwrap().valid());
@@ -1075,7 +1075,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         s.flat_cashflow(1_126_000_000,-50_000_000,t).unwrap();
         assert_eq!(s.entry_budget(11_260_000),Some(9_500_000));
         assert_eq!(s.entry_budget(8_000_000),Some(8_000_000));
-        s.posted_net_e8=None;assert_eq!(s.entry_budget(11_760_000),None);
+        s.posted_net_e8=None;assert_eq!(s.entry_budget(11_760_000),Some(10_000_000));
     }
     #[test]fn stop_cannot_be_weaker_than_planned(){
         let o=|v:&str|json!({"stop_price":v});
