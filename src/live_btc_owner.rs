@@ -292,11 +292,11 @@ impl Store{
 }
 fn wallet_receipt_key(r:&Value)->Option<String>{
     if let Some(id)=u(&r["id"]).filter(|id|*id>0){return Some(format!("id:{id}"))}
+    // Delta India may omit numeric id on wallet receipts and return its UUID.
+    // Keep the token opaque but bounded and restricted to safe identifier chars.
     let uuid=r["uuid"].as_str()?;
-    // Delta India commission rows can expose the receipt as UUID rather than
-    // numeric id. Accept only a canonical 36-character UUID as stable identity.
-    if uuid.len()!=36||!uuid.bytes().enumerate().all(|(i,b)|
-        if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_hexdigit()}){return None}
+    if uuid.is_empty()||uuid.len()>128||!uuid.bytes().all(|b|
+        b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')){return None}
     Some(format!("uuid:{uuid}"))
 }
 fn posted_cashflows(rows:&[Value],pid:u64)->R<i128>{
@@ -1194,14 +1194,16 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     }
     #[test]fn posted_cashflow_and_daily_loss_are_fail_closed(){
         let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
-        let uuid="550e8400-e29b-41d4-a716-446655440000";
+        let uuid="550e8400e29b41d4a716446655440000";
         let rows=vec![json!({"uuid":uuid,"asset_id":14,"product_id":27,"transaction_type":"commission","amount":"-0.1"}),json!({"id":2,"asset_id":14,"product_id":27,"transaction_type":"cashflow","amount":"-0.9"})];
-        assert_eq!(wallet_receipt_key(&rows[0]).as_deref(),Some("uuid:550e8400-e29b-41d4-a716-446655440000"));
+        assert_eq!(wallet_receipt_key(&rows[0]).as_deref(),Some("uuid:550e8400e29b41d4a716446655440000"));
         let n=posted_cashflows(&rows,27).unwrap();assert_eq!(n,-100_000_000);
         assert!(s.flat_cashflow(1_000_000_000,n,t).is_err());s.flat_cashflow(900_000_000,n,t).unwrap();assert!(s.day_halted);
         assert!(posted_cashflows(&[json!({"id":3,"asset_id":14,"product_id":27,"transaction_type":"deposit","amount":"1"})],27).is_err());
         assert!(posted_cashflows(&[rows[0].clone(),rows[0].clone()],27).is_err());
-        let mut invalid=rows[0].clone();invalid["uuid"]=json!("not-a-uuid");invalid.as_object_mut().unwrap().remove("id");
+        let mut invalid=rows[0].clone();invalid["uuid"]=json!("bad/uuid");invalid.as_object_mut().unwrap().remove("id");
         assert!(wallet_receipt_key(&invalid).is_none());
+        invalid["uuid"]=json!("");assert!(wallet_receipt_key(&invalid).is_none());
+        invalid["uuid"]=json!("x".repeat(129));assert!(wallet_receipt_key(&invalid).is_none());
     }
 }
