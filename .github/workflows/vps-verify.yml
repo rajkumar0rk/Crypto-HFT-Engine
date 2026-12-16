@@ -70,6 +70,44 @@ jobs:
           assert flags==["HFT_LIVE_WRITE=YES"]
           assert 0 <= age_ms < 10000, f"runtime snapshot stale: {age_ms:.0f}ms"
           PY
+          echo "DASHBOARD_ROUTE_DIAGNOSTICS_BEGIN"
+          python3 - "$root" <<'PY'
+          import json,sys,time,urllib.request
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          try:
+              local=json.loads((root/"public/live-btc.json").read_text())
+              local_age=time.time()*1000-float(local["updated_ms"])
+              print("LOCAL_LIVE_FILE",json.dumps({k:local.get(k) for k in ("mode","asset","state","updated_ms","orders_enabled")}))
+              print("LOCAL_LIVE_FILE_AGE_MS",round(local_age))
+          except Exception as e:
+              local=None;local_age=None
+              print("LOCAL_LIVE_FILE_ERROR",type(e).__name__,str(e)[:160])
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:18765/leadlag.json",timeout=3) as r:
+                  doc=json.load(r)
+              panel=doc.get("live_btc")
+              print("DASHBOARD_LEADLAG_ROUTE_HTTP=200")
+              print("DASHBOARD_PANEL",json.dumps(panel))
+              if panel is None:
+                  print("DASHBOARD_PANEL_REJECTION=server omitted live_btc (missing/invalid file, mode or asset)")
+              else:
+                  age=time.time()*1000-float(panel.get("updated_ms",0))
+                  print("DASHBOARD_PANEL_AGE_MS",round(age))
+                  print("DASHBOARD_PANEL_VALID_FOR_BROWSER",str(panel.get("asset")=="BTC" and panel.get("mode") in ("live_btc_preflight","live_btc_execution") and 0<=age<=40000).lower())
+                  if local is not None:
+                      print("DASHBOARD_PANEL_MATCHES_LOCAL",str(panel.get("updated_ms")==local.get("updated_ms") and panel.get("mode")==local.get("mode")).lower())
+          except Exception as e:
+              print("DASHBOARD_LEADLAG_ROUTE_ERROR",type(e).__name__,str(e)[:200])
+          try:
+              with urllib.request.urlopen("http://127.0.0.1:18765/",timeout=3) as r:
+                  html=r.read(200000).decode("utf-8","replace")
+              print("DASHBOARD_HTML_HAS_PERCENTAGE_PANEL",str("Percentage gap comparison" in html).lower())
+              print("DASHBOARD_HTML_HAS_LIVE_RENDERER",str("renderBtcLive" in html).lower())
+          except Exception as e:
+              print("DASHBOARD_HTML_ROUTE_ERROR",type(e).__name__,str(e)[:160])
+          PY
+          echo "DASHBOARD_ROUTE_DIAGNOSTICS_END"
           echo "RECENT_LIVE_BTC_DIAGNOSTIC_LOGS_BEGIN"
           journalctl --user -u "$unit" -n 160 --no-pager -o cat | grep -Ei 'error|fail|timeout|wallet|position|preflight|cashflow|verification|account|restart' | tail -50 || true
           echo "RECENT_LIVE_BTC_DIAGNOSTIC_LOGS_END"
