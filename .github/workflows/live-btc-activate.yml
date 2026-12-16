@@ -41,7 +41,7 @@ jobs:
           collector=crypto-hft-engine-collector.service
           binary="$root/bin/live-btc-execution"
           snapshot="$root/public/live-btc.json"
-          commit=149e02653cf07ed43078d04ad0ec2e634f33b697
+          commit=9d225ab3d126f48ffad24b6e3e44850fa3c47670
           candidate="$root/staged-live-btc/$commit"
           test -f "$candidate/live-btc-execution"
           test "$(cat "$candidate/COMMIT")" = "$commit"
