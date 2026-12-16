@@ -126,7 +126,7 @@ impl Runtime{
         let t=1_775_000_000_000_000_000;
         let none=PaperEvidence{terms:None,funding:None,mark:None};
         r.ingest_raw(0,t,br#"{"type":"ob_l1","sy":"ETHUSD","bp":"2000","ap":"2000","bs":"5","as":"5","ts":1775000000000000}"#,t,[none;2]);
-        r.ingest_raw(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2003","a":"2003","B":"1","A":"1","T":1775000000000,"u":1}}"#,t,[none;2]);
+        r.ingest_raw(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2004","a":"2004","B":"1","A":"1","T":1775000000000,"u":1}}"#,t,[none;2]);
         assert_eq!(r.candidate(Asset::Eth,t),Some((Action::OpenLong,Action::OpenLong)));
         assert_eq!(r.candidate(Asset::Btc,t),None);
         assert_eq!(r.paper[1].entries,0);
