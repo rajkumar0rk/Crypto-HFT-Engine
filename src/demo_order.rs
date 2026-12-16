@@ -43,7 +43,7 @@ impl SignalPriceSource{
 }
 impl Product{
     pub fn prepare(self,i:&Intent,d:DemoQuote,now:u64,available_micro:i64)->Option<Prepared>{
-        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true,true,LOTS,SHARED_CAPITAL_MICRO,10)
+        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true,true,true,LOTS,SHARED_CAPITAL_MICRO,10)
     }
     /// Build a bounded IOC directly from the accepted production signal.
     /// A fresh Demo BBO/mark is optional, not a separate permission. In its
@@ -58,7 +58,7 @@ impl Product{
                 (d.quote,d.mark_micro,d.mark_at,SignalPriceSource::DemoBbo),
             _=>{let q=s.delta;let midpoint=q.bid+(q.ask-q.bid)/2;(q,midpoint,q.exchange_ns,SignalPriceSource::ProductionSignalBbo)}
         };
-        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false,true,LOTS,SHARED_CAPITAL_MICRO,10)?;
+        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false,true,true,LOTS,SHARED_CAPITAL_MICRO,10)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(s.delta.exchange_ns).saturating_add(MAX_AGE_NS));
         if p.valid_until_ns<=now{return None}
         Some((p,source))
@@ -70,11 +70,11 @@ impl Product{
         // Do not repeat timestamp/freshness or book-depth admission checks here.
         if !(1..=crate::leadlag_execution::LOTS).contains(&lots)||self.asset!=Asset::Btc||s.asset!=Asset::Btc{return None}
         let q=s.delta;
-        let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,false,false,lots,capital_micro,leverage)?;
+        let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,false,false,false,lots,capital_micro,leverage)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(q.exchange_ns).saturating_add(MAX_AGE_NS));
         Some(p)
     }
-    fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool,validate_freshness:bool,lots:i32,capital_micro:i64,leverage:u32)->Option<Prepared>{
+    fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool,validate_freshness:bool,check_budget:bool,lots:i32,capital_micro:i64,leverage:u32)->Option<Prepared>{
         let tick=self.tick_micro as i128;
         let freshness_invalid=validate_freshness&&(
             q.received_ns>now||now.saturating_sub(q.exchange_ns)>MAX_AGE_NS||
@@ -111,8 +111,8 @@ impl Product{
             let fee_ppm=(self.fee_gst_ppm as i128*2).max(2000);
             let lev=leverage as i128;
             let required=(notional+lev-1)/lev+(notional*fee_ppm+999999)/1000000;
-            if required>capital_micro as i128||required>available_micro as i128{return None}
-            reserve_micro=required as i64;
+            if check_budget&&(required>capital_micro as i128||required>available_micro as i128){return None}
+            reserve_micro=i64::try_from(required).ok()?;
             // Conservative provisional estimate, not exchange liquidation.
             // 0.5% extra cushion; verify exchange-reported liquidation after fill.
             let r=if buy{limit.max(reference_micro as i128)}else{limit.min(reference_micro as i128)};
@@ -168,7 +168,7 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
         let prepared=p.prepare_live_btc(&intent,s,1,10_000_000).unwrap();
         assert_eq!(prepared.body["size"],1);assert!(prepared.reserve_micro<10_000_000);
         assert!(prepared.stop_micro.is_some());assert!(p.prepare(&intent,d,1,100_000_000).is_none());
-        assert!(p.prepare_live_btc(&intent,s,1,1_000_000).is_none());
+        assert!(p.prepare_live_btc(&intent,s,1,1_000_000).is_some());
         intent.size=5;assert!(p.prepare_live_btc(&intent,s,1,10_000_000).is_none());
         assert!(prod(Asset::Eth).prepare_live_btc(&intent,s,1,10_000_000).is_none());
     }
