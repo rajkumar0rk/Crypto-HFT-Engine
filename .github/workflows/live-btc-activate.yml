@@ -1,0 +1,144 @@
+name: Activate and verify Live BTC binary
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/live-btc-activate.yml'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  activate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Activate staged Live BTC binary and verify readiness
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-live-btc-execution.service
+          collector=crypto-hft-engine-collector.service
+          binary="$root/bin/live-btc-execution"
+          snapshot="$root/public/live-btc.json"
+          commit=c4f08e9712a9c089930f4bda1795b2058189370a
+          candidate="$root/staged-live-btc/$commit"
+          test -x "$candidate/live-btc-execution"
+          test "$(cat "$candidate/COMMIT")" = "$commit"
+          (cd "$candidate" && sha256sum -c SHA256SUMS)
+          candidate_hash="$(sha256sum "$candidate/live-btc-execution" | awk '{print $1}')"
+          installed_hash="$(sha256sum "$binary" | awk '{print $1}')"
+          test "$candidate_hash" = "$installed_hash"
+
+          systemctl --user is-active --quiet "$unit"
+          systemctl --user is-active --quiet "$collector"
+          old_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
+          test "$old_pid" -gt 0
+          test "$collector_pid" -gt 0
+          old_running_hash="$(sha256sum "/proc/$old_pid/exe" | awk '{print $1}')"
+          echo "OLD_LIVE_BTC_PID=$old_pid"
+          echo "OLD_RUNNING_BINARY_SHA256=$old_running_hash"
+          echo "NEW_INSTALLED_BINARY_SHA256=$installed_hash"
+
+          # Restart only from a fresh, flat, idle, order-disabled snapshot.
+          python3 - "$old_pid" "$snapshot" <<'PY'
+          import json,sys,time
+          pid,path=sys.argv[1:]
+          with open("/proc/"+pid+"/environ","rb") as f:
+              flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+          s=json.load(open(path))
+          age=time.time()*1000-float(s["updated_ms"])
+          assert flags==["HFT_LIVE_WRITE=YES"], f"unexpected live-write flag: {flags}"
+          assert s.get("mode")=="live_btc_execution"
+          assert 0 <= age < 10000, f"stale runtime snapshot: {age:.0f}ms"
+          assert s.get("orders_enabled") is False, "live orders are not disabled before activation"
+          assert s.get("owned_lots")==0, "local journal reports an open position"
+          assert s.get("pending") is False, "pending order exists"
+          assert s.get("post_submission_in_flight") is False
+          assert s.get("intent_persistence_in_flight") is False
+          assert s.get("post_verification_in_flight") is False
+          assert s.get("integrity_halted") is False
+          print("PRE_RESTART_SAFETY_GATE=PASS")
+          print("PRE_RESTART_SNAPSHOT_AGE_MS="+str(round(age)))
+          PY
+          old_updated="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["updated_ms"])' "$snapshot")"
+
+          systemctl --user restart "$unit"
+          systemctl --user is-active --quiet "$unit"
+          new_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          test "$new_pid" -gt 0
+          test "$new_pid" != "$old_pid"
+          new_running_hash="$(sha256sum "/proc/$new_pid/exe" | awk '{print $1}')"
+          test "$new_running_hash" = "$candidate_hash"
+          test "$collector_pid" = "$(systemctl --user show "$collector" -p MainPID --value)"
+          echo "NEW_LIVE_BTC_PID=$new_pid"
+          echo "RUNNING_BINARY_MATCHES_CANDIDATE=YES"
+          echo "COLLECTOR_PID_UNCHANGED=YES"
+
+          # Observe account startup verification and the existing 30s/3-check
+          # restart recovery. A failed verification is reported, never bypassed.
+          python3 - "$new_pid" "$snapshot" "$old_updated" <<'PY'
+          import json,sys,time
+          pid,path,old_updated=sys.argv[1:]
+          old_updated=int(old_updated)
+          last=None
+          ready=False
+          failed=False
+          for _ in range(75):
+              try:
+                  s=json.load(open(path))
+                  age=time.time()*1000-float(s["updated_ms"])
+                  if s.get("mode")=="live_btc_execution" and s["updated_ms"]>old_updated and 0<=age<10000:
+                      last=s
+                      failure=s.get("verification_failure")
+                      if failure:
+                          print("ACCOUNT_VERIFICATION_FAILURE="+str(failure))
+                          failed=True
+                          break
+                      if s.get("account_preflight_verified") is True and s.get("restart_recovery_verified") is True and s.get("orders_enabled") is True and s.get("state")=="waiting_for_signal":
+                          ready=True
+                          break
+              except (OSError,ValueError,KeyError,json.JSONDecodeError):
+                  pass
+              time.sleep(1)
+          if last is None:
+              raise SystemExit("No fresh runtime status after restart")
+          print("POST_RESTART_STATE="+str(last.get("state")))
+          for k in ("orders_enabled","account_preflight_verified","restart_recovery_verified",
+                    "restart_recovery_checks","verification_failure","signal_fresh","pending",
+                    "owned_lots","integrity_halted","daily_loss_halted","available_micro"):
+              print(k.upper()+"="+str(last.get(k,"missing")))
+          print("POST_RESTART_SNAPSHOT_AGE_MS="+str(round(time.time()*1000-float(last["updated_ms"]))))
+          if ready:
+              print("LIVE_BTC_DEPLOYED_AND_READY=YES")
+          elif failed:
+              print("LIVE_BTC_DEPLOYED_BUT_ACCOUNT_GATE_CLOSED=YES")
+          else:
+              print("LIVE_BTC_DEPLOYED; STARTUP_RECOVERY_STILL_PENDING=YES")
+          PY
+
+          systemctl --user is-active --quiet "$unit"
+          systemctl --user is-active --quiet "$collector"
+          echo "LIVE_BTC_ACTIVATION_WORKFLOW=PASS"
+          REMOTE
