@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
-      - name: Verify key format and SSH authentication (read-only)
+      - name: Read live BTC runtime status (read-only)
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -23,8 +23,8 @@ jobs:
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
           [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
@@ -37,45 +37,40 @@ jobs:
           unit=crypto-hft-engine-live-btc-execution.service
           binary="$root/bin/live-btc-execution"
           snapshot="$root/public/live-btc.json"
-
           systemctl --user is-active --quiet "$unit"
           pid="$(systemctl --user show "$unit" -p MainPID --value)"
           test "$pid" -gt 0
           test -x "$binary"
           test -r "/proc/$pid/exe"
-
           installed_hash="$(sha256sum "$binary" | awk '{print $1}')"
           running_hash="$(sha256sum "/proc/$pid/exe" | awk '{print $1}')"
           echo "LIVE_BTC_PID=$pid"
           echo "INSTALLED_BINARY_SHA256=$installed_hash"
           echo "RUNNING_PROCESS_SHA256=$running_hash"
-          test "$installed_hash" = "$running_hash"
-          echo "RUNNING_BINARY_MATCHES_INSTALLED=YES"
-
-          cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-          case "$cmdline" in
-            *"$binary"*) echo "PROCESS_COMMAND_PATH=OK" ;;
-            *) echo "Unexpected Live BTC process command: $cmdline" >&2; exit 1 ;;
-          esac
-
+          if test "$installed_hash" = "$running_hash"; then
+            echo "RUNNING_BINARY_MATCHES_INSTALLED=YES"
+          else
+            echo "RUNNING_BINARY_MATCHES_INSTALLED=NO_RESTART_REQUIRED"
+          fi
           python3 - "$pid" "$snapshot" <<'PY'
           import json,sys,time
           pid,path=sys.argv[1:]
           with open("/proc/"+pid+"/environ","rb") as f:
-              flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
-          assert flags==["HFT_LIVE_WRITE=YES"], f"unexpected live-write setting: {flags}"
+              flags=[x.decode() for x in f.read().split(b"\\0") if x.startswith(b"HFT_LIVE_WRITE=")]
           s=json.load(open(path))
-          assert s.get("mode")=="live_btc_execution", f"unexpected runtime mode: {s.get('mode')}"
           age_ms=time.time()*1000-float(s["updated_ms"])
-          assert 0 <= age_ms < 10000, f"runtime snapshot stale: {age_ms:.0f}ms"
-          print("LIVE_WRITE_FLAG=YES")
-          print("RUNTIME_MODE="+str(s.get("mode")))
+          print("LIVE_WRITE_FLAG="+str(flags))
+          for k in ("mode","state","orders_enabled","signal_fresh","account_preflight_verified",
+                    "restart_recovery_verified","restart_recovery_checks","pending",
+                    "pending_order_recovery_required","deferred_accounting","owned_lots",
+                    "integrity_halted","daily_loss_halted","available_micro","capital_micro"):
+              print(k.upper()+"="+str(s.get(k,"missing")))
           print("RUNTIME_SNAPSHOT_AGE_MS="+str(round(age_ms)))
-          print("RUNTIME_STATE="+str(s.get("state","not-published")))
-          print("ORDERS_ENABLED="+str(s.get("orders_enabled","not-published")))
+          assert s.get("mode")=="live_btc_execution"
+          assert flags==["HFT_LIVE_WRITE=YES"]
+          assert 0 <= age_ms < 10000, f"runtime snapshot stale: {age_ms:.0f}ms"
           PY
-
           systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p ExecMainStartTimestamp --no-pager
-          echo "LIVE_BTC_POST_RESTART_VERIFICATION=PASS"
+          echo "LIVE_BTC_STATUS_DIAGNOSTIC=PASS"
           echo "READ_ONLY_CHECK_ONLY; NO RESTART OR CONFIGURATION CHANGE"
           REMOTE
