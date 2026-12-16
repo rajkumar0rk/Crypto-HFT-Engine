@@ -301,9 +301,13 @@ fn posted_cashflows(rows:&[Value],pid:u64)->R<i128>{
         sum=sum.checked_add(signed(&r["amount"]).ok_or("invalid cashflow precision")?).ok_or("cashflow overflow")?;
     }Ok(sum)
 }
+fn verification_error(stage:&str,e:Box<dyn std::error::Error>)->Box<dyn std::error::Error>{
+    std::io::Error::other(format!("{stage}: {e}")).into()
+}
 async fn actual(r:&Reader,p:Product)->R<i32>{
-    let a=demo_reconcile::position(&r.get("/v2/positions",&format!("?product_id={}",p.id),false).await?)?;
-    Ok(a)
+    let response=r.get("/v2/positions",&format!("?product_id={}",p.id),false).await
+        .map_err(|e|verification_error("position_read",e))?;
+    demo_reconcile::position(&response).map_err(|e|verification_error("position_decode",e))
 }
 fn stop_price_micro(v:&Value)->Option<i64>{
     let raw=v.as_str()?;let (whole,frac)=raw.split_once('.').unwrap_or((raw,""));
@@ -318,8 +322,18 @@ fn stop_at_least_as_protective(o:&Value,owned:i32,expected:Option<i64>)->bool{
     }
 }
 async fn protection(r:&Reader,p:Product,account:u64,a:i32,expected:Option<i64>)->R<Option<u64>>{
-    let (pos,orders)=tokio::try_join!(r.get("/v2/positions/margined","",false),r.get("/v2/orders","?state=open,pending&page_size=100",false))?;
-    let verified=demo_reconcile::protection(&pos,&orders,p,account,a)?;
+    // Only BTC evidence is relevant to this single-product owner. Keep within
+    // Delta's documented 50-row page limit and avoid unrelated account orders.
+    let positions_q=format!("?product_ids={}",p.id);
+    let orders_q=format!("?product_ids={}&state=open,pending&page_size=50",p.id);
+    let (pos,orders)=tokio::try_join!(
+        r.get("/v2/positions/margined",&positions_q,false)
+            .map_err(|e|verification_error("btc_margined_positions_read",e)),
+        r.get("/v2/orders",&orders_q,false)
+            .map_err(|e|verification_error("btc_active_orders_read",e))
+    )?;
+    let verified=demo_reconcile::protection(&pos,&orders,p,account,a)
+        .map_err(|e|verification_error("btc_risk_evidence_validation",e))?;
     if verified&&stop_at_least_as_protective(&orders["result"][0],a,expected){Ok(Some(u(&orders["result"][0]["id"]).filter(|x|*x>0).ok_or("missing stop identity")?))}else{Ok(None)}
 }
 async fn receipt_fills(r:&Reader,p:Product,i:&Intent,e:&demo_reconcile::TerminalReceipt,start_ns:u64)->R<Vec<demo_reconcile::FillReceipt>>{
@@ -441,20 +455,29 @@ async fn apply_deferred_accounting(s:&mut State,store:&std::sync::Arc<Store>,d:&
 #[derive(Clone,Copy)]
 struct CashflowSnapshot{seq:u64,wallet:i128,available:i64,posted:i128,now:u64}
 async fn cashflow_snapshot(r:&Reader,s:&State)->R<CashflowSnapshot>{
-    let w=r.get("/v2/wallet/balances","",false).await?;
-    let (wallet,available)=wallet_balance_config(&w,s.account,s.config)?;
-    let now=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=100",s.epoch_ns/1000,now/1000);
-    let rows=r.all("/v2/wallet/transactions",&q).await?;
-    let posted=posted_cashflows(&rows,s.pid)?;
+    let w=r.get("/v2/wallet/balances","",false).await
+        .map_err(|e|verification_error("wallet_balance_read",e))?;
+    let (wallet,available)=wallet_balance_config(&w,s.account,s.config)
+        .map_err(|e|verification_error("wallet_balance_validation",e))?;
+    let now=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=50",s.epoch_ns/1000,now/1000);
+    let rows=r.all("/v2/wallet/transactions",&q).await
+        .map_err(|e|verification_error("wallet_transactions_read_or_pagination",e))?;
+    let posted=posted_cashflows(&rows,s.pid)
+        .map_err(|e|verification_error("wallet_transactions_validation",e))?;
     Ok(CashflowSnapshot{seq:s.seq,wallet,available,posted,now})
 }
 async fn cashflow(r:&Reader,s:&mut State,store:&std::sync::Arc<Store>)->R<i64>{
-    let w=r.get("/v2/wallet/balances","",false).await?;
-    let (wallet,avail)=wallet_balance_config(&w,s.account,s.config)?;
-    let end=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=100",s.epoch_ns/1000,end/1000);
-    let rows=r.all("/v2/wallet/transactions",&q).await?;
-    let posted=posted_cashflows(&rows,s.pid)?;
-    let mut next=s.clone();next.flat_cashflow(wallet,posted,end)?;
+    let w=r.get("/v2/wallet/balances","",false).await
+        .map_err(|e|verification_error("wallet_balance_read",e))?;
+    let (wallet,avail)=wallet_balance_config(&w,s.account,s.config)
+        .map_err(|e|verification_error("wallet_balance_validation",e))?;
+    let end=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=50",s.epoch_ns/1000,end/1000);
+    let rows=r.all("/v2/wallet/transactions",&q).await
+        .map_err(|e|verification_error("wallet_transactions_read_or_pagination",e))?;
+    let posted=posted_cashflows(&rows,s.pid)
+        .map_err(|e|verification_error("wallet_transactions_validation",e))?;
+    let mut next=s.clone();next.flat_cashflow(wallet,posted,end)
+        .map_err(|e|verification_error("wallet_cashflow_reconciliation",e))?;
     if next.flat_wallet_e8!=s.flat_wallet_e8||next.posted_net_e8!=s.posted_net_e8||next.day!=s.day||next.day_halted!=s.day_halted{
         store.commit_worker(&mut next).await?;*s=next;
     }Ok(avail)
@@ -525,6 +548,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut accounting:Option<(Deferred,tokio::task::JoinHandle<R<Vec<demo_reconcile::FillReceipt>>>)>=None;
     let mut cashflow_task:Option<tokio::task::JoinHandle<R<CashflowSnapshot>>>=None;
     let mut last_cashflow=Instant::now()-Duration::from_secs(60);
+    let mut verification_failure:Option<String>=None;
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
@@ -632,24 +656,46 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         else{
             if (!startup_verified||!recovery.complete)&&refreshed.elapsed()>=Duration::from_secs(5){
                 refreshed=Instant::now();
+                verification_failure=None;
                 let evidence=async{
-                    let a=actual(&reader,p).await?;
+                    let a=actual(&reader,p).await.map_err(|e|{
+                        verification_failure=Some(e.to_string());e
+                    })?;
                     if a!=s.owned{
-                        if a==0&&s.owned!=0{recover_native_stop(&reader,p,&mut s,&store).await?;return Ok(None)}
-                        if a!=0&&a.signum()==s.owned.signum()&&a.unsigned_abs()<s.owned.unsigned_abs(){recover_partial_native_stop(&reader,p,&mut s,&store,a).await?;return Ok(None)}
-                        return Err::<Option<i64>,Box<dyn std::error::Error>>("unmatched live position; receipt recovery required".into())
+                        if a==0&&s.owned!=0{
+                            recover_native_stop(&reader,p,&mut s,&store).await.map_err(|e|{
+                                verification_failure=Some(format!("native_stop_recovery: {e}"));e
+                            })?;
+                            return Ok(None)
+                        }
+                        if a!=0&&a.signum()==s.owned.signum()&&a.unsigned_abs()<s.owned.unsigned_abs(){
+                            recover_partial_native_stop(&reader,p,&mut s,&store,a).await.map_err(|e|{
+                                verification_failure=Some(format!("partial_stop_recovery: {e}"));e
+                            })?;
+                            return Ok(None)
+                        }
+                        verification_failure=Some("position_journal_mismatch: exchange position differs from local owned position".into());
+                        return Err::<Option<i64>,Box<dyn std::error::Error>>("position_journal_mismatch".into())
                     }
-                    let protected=protection(&reader,p,account,a,s.expected_stop_micro).await?;
+                    let protected=protection(&reader,p,account,a,s.expected_stop_micro).await.map_err(|e|{
+                        verification_failure=Some(e.to_string());e
+                    })?;
                     if a!=0&&protected.is_some()&&s.stop_id!=protected{
                         let mut next=s.clone();next.stop_id=protected;next.stop_verified=true;store.commit_worker(&mut next).await?;s=next;
                     }
                     if a!=0&&protected.is_none(){
                         let mut next=s.clone();next.integrity_halted=true;next.stop_verified=false;store.commit_worker(&mut next).await?;s=next;
+                        verification_failure=Some("live_stop_not_verified".into());
                         return Err("live stop unverified".into())
                     }
-                    if a==0{Ok(Some(cashflow(&reader,&mut s,&store).await?))}else{Ok(None)}
+                    if a==0{
+                        cashflow(&reader,&mut s,&store).await.map(Some).map_err(|e|{
+                            verification_failure=Some(e.to_string());e
+                        })
+                    }else{Ok(None)}
                 }.await;
                 if let Ok(v)=evidence{
+                    verification_failure=None;
                     available=v;startup_verified=true;
                     recovery.observe(Instant::now(),s.owned==0&&s.pending.is_none()&&s.deferred.is_empty()&&!s.integrity_halted&&s.posted_net_e8.is_some()&&v.is_some());
                 }else{recovery.observe(Instant::now(),false);}
@@ -748,6 +794,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
+            v["verification_failure"]=json!(verification_failure);
             v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
