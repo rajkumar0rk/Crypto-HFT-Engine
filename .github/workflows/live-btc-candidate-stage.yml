@@ -117,3 +117,4 @@ jobs:
           REMOTE
 
 # Deployment trigger: validate FIFO-safe Live BTC immediate local admission; keep service running until manual restart.
+# Trigger a fresh checksummed no-restart stage for the percentage-gap release.
