@@ -77,3 +77,5 @@ jobs:
           echo "LIVE_BTC_STATUS_DIAGNOSTIC=PASS"
           echo "READ_ONLY_CHECK_ONLY; NO RESTART OR CONFIGURATION CHANGE"
           REMOTE
+
+# One-time diagnostic trigger: verify current Live BTC snapshot and process without restart.
