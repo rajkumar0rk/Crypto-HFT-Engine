@@ -290,18 +290,19 @@ impl Store{
         *s=committed;Ok(())
     }
 }
+fn wallet_receipt_key(r:&Value)->Option<String>{
+    if let Some(id)=u(&r["id"]).filter(|id|*id>0){return Some(format!("id:{id}"))}
+    let uuid=r["uuid"].as_str()?;
+    // Delta India commission rows can expose the receipt as UUID rather than
+    // numeric id. Accept only a canonical 36-character UUID as stable identity.
+    if uuid.len()!=36||!uuid.bytes().enumerate().all(|(i,b)|
+        if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_hexdigit()}){return None}
+    Some(format!("uuid:{uuid}"))
+}
 fn posted_cashflows(rows:&[Value],pid:u64)->R<i128>{
     let mut ids=std::collections::HashSet::new();let mut sum=0i128;
     for r in rows{
-        let id=u(&r["id"]).filter(|x|*x>0).ok_or_else(||{
-            let kind=if r["id"].is_null(){"null"}else if r["id"].is_number(){"number"}else if r["id"].is_string(){"string"}else if r["id"].is_object(){"object"}else if r["id"].is_array(){"array"}else{"boolean"};
-            let ty=r["transaction_type"].as_str().unwrap_or("missing");
-            let asset=u(&r["asset_id"]).map(|x|x.to_string()).unwrap_or_else(||"missing".into());
-            let product=u(&r["product_id"]).map(|x|x.to_string()).unwrap_or_else(||"missing".into());
-            let zero=r["id"].as_u64()==Some(0)||r["id"].as_str()==Some("0");
-            let keys=r.as_object().map(|o|o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_else(||"non_object".into());
-            std::io::Error::other(format!("missing wallet receipt id (type={ty}, id_kind={kind}, id_zero={zero}, asset_id={asset}, product_id={product}, fields={keys})"))
-        })?;
+        let id=wallet_receipt_key(r).ok_or("missing or invalid wallet receipt id/uuid")?;
         if !ids.insert(id)||u(&r["asset_id"])!=Some(14)||u(&r["product_id"])!=Some(pid)||
             !matches!(r["transaction_type"].as_str(),Some("cashflow"|"commission"|"funding"|"commission_rebate"|"liquidation_fee")){
             return Err("unsupported or non-trading wallet cashflow".into())
@@ -1193,10 +1194,14 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     }
     #[test]fn posted_cashflow_and_daily_loss_are_fail_closed(){
         let t=1_775_000_000_000_000_000u64;let mut s=State::new(42,27,1_000_000_000,t).unwrap();
-        let rows=vec![json!({"id":1,"asset_id":14,"product_id":27,"transaction_type":"commission","amount":"-0.1"}),json!({"id":2,"asset_id":14,"product_id":27,"transaction_type":"cashflow","amount":"-0.9"})];
+        let uuid="550e8400-e29b-41d4-a716-446655440000";
+        let rows=vec![json!({"uuid":uuid,"asset_id":14,"product_id":27,"transaction_type":"commission","amount":"-0.1"}),json!({"id":2,"asset_id":14,"product_id":27,"transaction_type":"cashflow","amount":"-0.9"})];
+        assert_eq!(wallet_receipt_key(&rows[0]).as_deref(),Some("uuid:550e8400-e29b-41d4-a716-446655440000"));
         let n=posted_cashflows(&rows,27).unwrap();assert_eq!(n,-100_000_000);
         assert!(s.flat_cashflow(1_000_000_000,n,t).is_err());s.flat_cashflow(900_000_000,n,t).unwrap();assert!(s.day_halted);
         assert!(posted_cashflows(&[json!({"id":3,"asset_id":14,"product_id":27,"transaction_type":"deposit","amount":"1"})],27).is_err());
         assert!(posted_cashflows(&[rows[0].clone(),rows[0].clone()],27).is_err());
+        let mut invalid=rows[0].clone();invalid["uuid"]=json!("not-a-uuid");invalid.as_object_mut().unwrap().remove("id");
+        assert!(wallet_receipt_key(&invalid).is_none());
     }
 }
