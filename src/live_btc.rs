@@ -208,7 +208,7 @@ fn submission_shape_config(p:&Prepared,now:u64,c:LiveConfig)->bool{
             p.body.get("limit_price").is_none()&&p.body.get("time_in_force").is_none()&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
-        if p.body["time_in_force"]!="ioc"||p.body["order_type"]!="limit_order"||positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro){return false}
+        if p.body["order_type"]!="market_order"||p.body.get("time_in_force").is_some()||p.body.get("limit_price").is_some(){return false}
         i.before==0&&i.size==c.lots&&p.reserve_micro>0&&p.reserve_micro<=c.capital_micro&&
         p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
         positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
@@ -308,7 +308,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(a.body["size"],1);assert_eq!(a.body["reduce_only"],false);
         #[cfg(feature="live-orders")]{
             assert!(submission_shape(&a,t));
-            for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("market_order")),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
+            for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("limit_order")),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
                 let mut bad=a.clone();bad.body[key]=value;assert!(!submission_shape(&bad,t),"{key}");
             }
             assert!(!submission_shape(&a,a.valid_until_ns));
