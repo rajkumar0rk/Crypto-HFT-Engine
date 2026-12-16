@@ -198,11 +198,10 @@ impl Reader{
 #[cfg(test)]
 fn submission_shape(p:&Prepared,now:u64)->bool{submission_shape_config(p,now,LiveConfig::default())}
 #[cfg(feature="live-orders")]
-fn submission_shape_config(p:&Prepared,now:u64,c:LiveConfig)->bool{
+fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
     let i=&p.intent;let buy=i.side==Direction::Buy;
     if i.product_id==0||i.size<=0||i.size>c.lots||p.body["size"]!=i.size||p.body["product_id"]!=i.product_id||
-        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
-        now>=p.valid_until_ns{return false}
+        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id{return false}
     if i.reduce_only{
         i.before==if buy{-i.size}else{i.size}&&p.limit_micro==0&&p.body["order_type"]=="market_order"&&
             p.body.get("limit_price").is_none()&&p.body.get("time_in_force").is_none()&&p.reserve_micro==0&&p.stop_micro.is_none()&&
@@ -311,7 +310,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
             for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("limit_order")),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
                 let mut bad=a.clone();bad.body[key]=value;assert!(!submission_shape(&bad,t),"{key}");
             }
-            assert!(!submission_shape(&a,a.valid_until_ns));
+            let mut expired=a.clone();expired.valid_until_ns=0;
+            assert!(submission_shape(&expired,a.valid_until_ns));
         }
         assert!(a.limit_micro-a.stop_micro.unwrap()<=1_000_000_000);
         assert!(plan(p,s,t,CAPITAL_MICRO,0,true,"live-test").is_none());

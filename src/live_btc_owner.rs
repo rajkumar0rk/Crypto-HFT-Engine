@@ -82,30 +82,15 @@ impl State{
         let remaining=(self.config.capital_micro as i128*100).checked_add(net)?/100;
         Some(available.min(remaining.clamp(0,self.config.capital_micro as i128) as i64))
     }
-    fn admit(&self,s:Signal,now:u64,p:Product,available:i64)->Option<Prepared>{
-        if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns||
-            (self.owned==0&&(self.day_halted||day(now)!=self.day)){return None}
+    // After a signal, only local duplicate protection can reject admission.
+    // The account allocation is fixed by configuration; no refreshed wallet
+    // balance or daily-loss calculation is consulted on this hot path.
+    fn admit(&self,s:Signal,now:u64,p:Product,_available:i64)->Option<Prepared>{
+        if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
-        // Profits do not increase the allocation; realized losses reduce it.
-        // Excess account collateral is not an additional strategy budget.
-        let budget=if self.owned==0{self.entry_budget(available)?}else{available};
-        live_btc::plan_config(p,s,now,available.min(budget),self.owned,false,&id,self.config)
-    }
-    // Reuse an already validated immutable payload when the exact same
-    // fresh market input is still present. Changed inputs retain the original
-    // full price/stop/intent equivalence check; no risk gate is relaxed.
-    fn prepared_still_valid(&self,prepared:&Prepared,original:Signal,current:Option<Signal>,now:u64,p:Product,available:i64)->bool{
-        if now>=prepared.valid_until_ns{return false}
-        let Some(v)=current else{return false};
-        if Signal::new(v.asset,v.binance,v.delta,now).is_none(){return false}
-        let Some(budget)=(if self.owned==0{self.entry_budget(available)}else{Some(available)})else{return false};
-        if v==original{
-            // The local state/budget cannot change across the synchronous
-            // journal commit. Still ensure reservation and deadline hold.
-            return prepared.intent.before==self.owned&&prepared.reserve_micro<=available.min(budget);
-        }
-        live_btc::plan_config(p,v,now,available.min(budget),self.owned,false,&prepared.intent.id,self.config)
-            .is_some_and(|q|q.intent==prepared.intent&&q.limit_micro==prepared.limit_micro&&q.stop_micro==prepared.stop_micro)
+        // Keep owned local state only for strategy action selection (open vs
+        // reduce-only close); do not fetch or re-check exchange position here.
+        live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)
     }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned==0||s.observed_ns<=self.last_signal_ns{return None}
@@ -114,8 +99,8 @@ impl State{
         p.prepare_live_btc_config(&intent,s,now,0,self.config.capital_micro,self.config.leverage,self.config.lots)
     }
     fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
-        if self.pending.is_some()||p.intent.before!=self.owned||p.intent.product_id!=self.pid||p.intent.size<=0||p.intent.size!=(if p.intent.reduce_only{self.owned.abs()}else{self.config.lots})||
-           now>=p.valid_until_ns||s.observed_ns<=self.last_signal_ns{return Err("invalid live intent".into())}
+        if self.pending.is_some()||p.intent.product_id!=self.pid||p.intent.size<=0||p.intent.size>self.config.lots||
+           s.observed_ns<=self.last_signal_ns{return Err("duplicate or malformed live intent".into())}
         if p.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone()});self.last_signal_ns=s.observed_ns;Ok(())
     }
@@ -499,7 +484,7 @@ fn exit_position(s:&State)->i32{
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
     json!({"mode":"live_btc_execution","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":state,"updated_ms":now/1_000_000,
        "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_micro":s.config.entry_gap_micro,"exit_gap_micro":s.config.exit_gap_micro,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
-       "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.posted_net_e8.is_some()&&day(now)==s.day)),
+       "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
@@ -732,29 +717,21 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }
                 }
             }
-            else if s.owned==0&&s.day_halted{state="daily_loss_halted";}
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
-                if let Some(prepared)=s.admit(signal,t,p,available.unwrap_or(0)){
-                    let mut next=s.clone();next.begin(&prepared,signal,t)?;
-                    // Revalidate immediately before submission; do not wait for
-                    // disk before giving the exchange POST priority.
-                    let t=journal::utc_ns()?;
-                    let current=ipc.latest.borrow().signals(t)[0];
-                    if !s.prepared_still_valid(&prepared,signal,current,t,p,available.unwrap_or(0)){
-                        state="signal_expired_before_send";
-                    }else{
-                        s=next.clone();
-                        let post_reader=reader.clone();
-                        post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
-                        let journal_store=store.clone();let mut journal_state=next;
-                        journal_task=Some(tokio::task::spawn_local(async move{
-                            journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                        }));
-                        state="submitted_reconcile_required";
-                    }
-                    // Keep the locally verified account budget and readiness.
-                    // The next entry does not wait for another account REST cycle.
+                if let Some(prepared)=s.admit(signal,t,p,s.config.capital_micro){
+                    let mut next=s.clone();
+                    next.begin(&prepared,signal,t)?;
+                    // No second IPC read, signal revalidation, or planned-order
+                    // equivalence check between admission and exchange POST.
+                    s=next.clone();
+                    let post_reader=reader.clone();
+                    post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                    let journal_store=store.clone();let mut journal_state=next;
+                    journal_task=Some(tokio::task::spawn_local(async move{
+                        journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                    }));
+                    state="submitted_reconcile_required";
                 }
             }
         }
@@ -804,7 +781,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
             v["verification_failure"]=json!(verification_failure);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none());
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
         }
@@ -925,19 +902,23 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let allocation=s.config.capital_micro;
         assert_eq!(s.entry_budget(allocation),Some(allocation));
     }
-    #[test]fn unchanged_market_reuses_validated_payload_but_changed_or_stale_market_is_checked(){
+    #[test]fn live_admission_keeps_only_local_duplicate_and_pending_guards(){
         let t=1_775_000_000_000_000_000u64;
-        let s=State::new(42,27,2_000_000_000,t).unwrap();
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
         let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
         let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t};
         let signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
-        let prepared=s.admit(signal,t,p,10_000_000).unwrap();
-        assert!(s.prepared_still_valid(&prepared,signal,Some(signal),t+1,p,10_000_000));
-        assert!(!s.prepared_still_valid(&prepared,signal,None,t+1,p,10_000_000));
-        assert!(!s.prepared_still_valid(&prepared,signal,Some(signal),prepared.valid_until_ns,p,10_000_000));
-        assert!(!s.prepared_still_valid(&prepared,signal,Some(signal),t+1,p,0));
-        let hold=Signal::new(Asset::Btc,q,q,t).unwrap();
-        assert!(!s.prepared_still_valid(&prepared,signal,Some(hold),t+1,p,10_000_000));
+        // Zero cached available balance does not create an admission-time wallet-budget gate.
+        let mut prepared=s.admit(signal,t,p,0).unwrap();
+        assert_eq!(prepared.intent.size,s.config.lots);
+        // An expired prepared timestamp is not revalidated between signal and POST.
+        prepared.valid_until_ns=t;
+        s.begin(&prepared,signal,t+1).unwrap();
+        assert!(s.pending.is_some());
+        // Pending and repeated-signal checks remain local.
+        assert!(s.admit(signal,t+2,p,0).is_none());
+        s.pending=None;
+        assert!(s.admit(signal,t+2,p,0).is_none());
     }
     #[test]fn multi_lot_partial_fills_survive_restart_and_count_one_trade(){
         let t=1_775_000_000_000_000_000u64;
