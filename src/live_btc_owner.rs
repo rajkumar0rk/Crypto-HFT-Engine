@@ -327,10 +327,10 @@ async fn protection(r:&Reader,p:Product,account:u64,a:i32,expected:Option<i64>)-
     let positions_q=format!("?product_ids={}",p.id);
     let orders_q=format!("?product_ids={}&state=open,pending&page_size=50",p.id);
     let (pos,orders)=tokio::try_join!(
-        r.get("/v2/positions/margined",&positions_q,false)
-            .map_err(|e|verification_error("btc_margined_positions_read",e)),
-        r.get("/v2/orders",&orders_q,false)
-            .map_err(|e|verification_error("btc_active_orders_read",e))
+        async { r.get("/v2/positions/margined",&positions_q,false).await
+            .map_err(|e|verification_error("btc_margined_positions_read",e)) },
+        async { r.get("/v2/orders",&orders_q,false).await
+            .map_err(|e|verification_error("btc_active_orders_read",e)) }
     )?;
     let verified=demo_reconcile::protection(&pos,&orders,p,account,a)
         .map_err(|e|verification_error("btc_risk_evidence_validation",e))?;
