@@ -1,3 +1,4 @@
+# Explicitly run the guarded Live BTC stop/start activation via this commit.
 name: Activate and verify Live BTC binary
 on:
   push:
