@@ -2,7 +2,7 @@ name: Deploy BTC production binary (no restart)
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/live-btc-candidate-stage.yml', 'src/live_btc_owner.rs']
+    paths: ['.github/workflows/live-btc-candidate-stage.yml', 'src/live_btc_owner.rs', 'src/demo_order.rs']
   workflow_dispatch:
 permissions:
   contents: read
