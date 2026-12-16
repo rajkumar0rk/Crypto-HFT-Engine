@@ -909,9 +909,17 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let t=t+1_000_000;let sig=signal(t,0);let a=s.admit(sig,t,p,0).unwrap();assert_eq!(a.intent.size,1);
         s.begin(&a,sig,t).unwrap();store.commit(&mut s).unwrap();
         s.confirm(&terminal(&a.intent,125,1),0,false,None,t).unwrap();store.commit(&mut s).unwrap();
-        assert!(s.admit(signal(t+1_000_000,150_000_000),t+1_000_000,p,50_000_000).is_some());
+        let t=t+1_000_000;let next_signal=signal(t,150_000_000);
+        let next=s.admit(next_signal,t,p,50_000_000).unwrap();assert_eq!(next.intent.size,3);
+        s.begin(&next,next_signal,t).unwrap();
+        assert!(s.admit(signal(t+1,150_000_000),t+1,p,50_000_000).is_none());
+        s.confirm(&terminal(&next.intent,126,3),3,false,Some(458),t+1).unwrap();store.commit(&mut s).unwrap();
+        // The next position can be confirmed before the previous trade's fee
+        // history is processed; FIFO receipt accounting must still pair legs.
         s.account_front(&[fill("exit2",1,5_020_000_000_000)]).unwrap();store.commit(&mut s).unwrap();
-        assert_eq!((s.entries,s.closed,s.owned,s.gross_e8,s.commission_e8),(1,1,0,30_000_000,9_000_000));
+        assert!(s.entry.is_none());assert_eq!(s.owned,3);
+        s.account_front(&[fill("entry2",3,5_030_000_000_000)]).unwrap();store.commit(&mut s).unwrap();
+        assert_eq!((s.entries,s.closed,s.owned,s.gross_e8,s.commission_e8),(2,1,3,30_000_000,9_000_000));
         assert!(s.exit_legs.is_empty());assert!(s.posted_net_e8.is_none());assert!(store.load().unwrap().unwrap().valid());
         drop(store);fs::remove_dir_all(dir).unwrap();
     }
