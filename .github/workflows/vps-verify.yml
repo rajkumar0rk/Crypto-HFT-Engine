@@ -117,3 +117,5 @@ jobs:
           REMOTE
 
 # One-time diagnostic trigger: verify Live BTC after the guarded activation attempt; read-only only.
+
+# One-time diagnostic trigger: verify Live BTC after user-reported manual restart; read-only only.
