@@ -23,8 +23,8 @@ jobs:
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
-          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
           [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
@@ -56,7 +56,7 @@ jobs:
           import json,sys,time
           pid,path=sys.argv[1:]
           with open("/proc/"+pid+"/environ","rb") as f:
-              flags=[x.decode() for x in f.read().split(b"\\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+              flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
           s=json.load(open(path))
           age_ms=time.time()*1000-float(s["updated_ms"])
           print("LIVE_WRITE_FLAG="+str(flags))
