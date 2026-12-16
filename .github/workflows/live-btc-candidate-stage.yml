@@ -116,4 +116,4 @@ jobs:
           printf 'BINARY_DEPLOYED_RESTART_PENDING %s\\n' "$commit"
           REMOTE
 
-# Deployment trigger: stage the latest verified Live BTC market-order fix without restarting its service.
+# Deployment trigger: stage Live BTC local-only entry admission and background cashflow refresh without restarting its service.
