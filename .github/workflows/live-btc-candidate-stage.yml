@@ -116,4 +116,4 @@ jobs:
           printf 'BINARY_DEPLOYED_RESTART_PENDING %s\\n' "$commit"
           REMOTE
 
-# Deployment trigger: stage tested Live BTC local-entry path with startup-only recovery checks and no service restart.
+# Deployment trigger: validate FIFO-safe Live BTC immediate local admission; keep service running until manual restart.
