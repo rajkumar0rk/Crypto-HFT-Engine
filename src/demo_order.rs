@@ -43,7 +43,7 @@ impl SignalPriceSource{
 }
 impl Product{
     pub fn prepare(self,i:&Intent,d:DemoQuote,now:u64,available_micro:i64)->Option<Prepared>{
-        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true,LOTS,SHARED_CAPITAL_MICRO,10)
+        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true,true,LOTS,SHARED_CAPITAL_MICRO,10)
     }
     /// Build a bounded IOC directly from the accepted production signal.
     /// A fresh Demo BBO/mark is optional, not a separate permission. In its
@@ -58,7 +58,7 @@ impl Product{
                 (d.quote,d.mark_micro,d.mark_at,SignalPriceSource::DemoBbo),
             _=>{let q=s.delta;let midpoint=q.bid+(q.ask-q.bid)/2;(q,midpoint,q.exchange_ns,SignalPriceSource::ProductionSignalBbo)}
         };
-        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false,LOTS,SHARED_CAPITAL_MICRO,10)?;
+        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false,true,LOTS,SHARED_CAPITAL_MICRO,10)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(s.delta.exchange_ns).saturating_add(MAX_AGE_NS));
         if p.valid_until_ns<=now{return None}
         Some((p,source))
@@ -66,17 +66,22 @@ impl Product{
     /// Production BTC only; use the same bounded IOC and bracket math but never inherit the Demo five-lot/100 USD limits.
     pub fn prepare_live_btc(self,i:&Intent,s:Signal,now:u64,available_micro:i64)->Option<Prepared>{self.prepare_live_btc_config(i,s,now,available_micro,10_000_000,10,1)}
     pub fn prepare_live_btc_config(self,i:&Intent,s:Signal,now:u64,available_micro:i64,capital_micro:i64,leverage:u32,lots:i32)->Option<Prepared>{
-        if !(1..=crate::leadlag_execution::LOTS).contains(&lots)||self.asset!=Asset::Btc||s.asset!=Asset::Btc||Signal::new(s.asset,s.binance,s.delta,now).is_none(){return None}
+        // The owner passes a signal already validated by the local IPC receiver.
+        // Do not repeat timestamp/freshness or book-depth admission checks here.
+        if !(1..=crate::leadlag_execution::LOTS).contains(&lots)||self.asset!=Asset::Btc||s.asset!=Asset::Btc{return None}
         let q=s.delta;
-        let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,!i.reduce_only||lots==1,lots,capital_micro,leverage)?;
+        let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,false,false,lots,capital_micro,leverage)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(q.exchange_ns).saturating_add(MAX_AGE_NS));
         (p.valid_until_ns>now).then_some(p)
     }
-    fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool,lots:i32,capital_micro:i64,leverage:u32)->Option<Prepared>{
+    fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool,validate_freshness:bool,lots:i32,capital_micro:i64,leverage:u32)->Option<Prepared>{
         let tick=self.tick_micro as i128;
+        let freshness_invalid=validate_freshness&&(
+            q.received_ns>now||now.saturating_sub(q.exchange_ns)>MAX_AGE_NS||
+            reference_at>now||now.saturating_sub(reference_at)>MAX_AGE_NS);
         if !(1..=10).contains(&leverage)||self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>lots||
-           q.bid<=0||q.ask<q.bid||q.exchange_ns>q.received_ns||q.received_ns>now||now-q.exchange_ns>MAX_AGE_NS||
-           reference_micro<=0||reference_at>now||now-reference_at>MAX_AGE_NS||
+           q.bid<=0||q.ask<q.bid||q.exchange_ns>q.received_ns||freshness_invalid||
+           reference_micro<=0||
            self.maintenance_ppm==0||self.maintenance_ppm>=100_000||self.fee_gst_ppm>100_000{return None}
         let buy=i.side==Direction::Buy;
         let depth=if buy{q.ask_size}else{q.bid_size};
@@ -166,6 +171,21 @@ pub fn terminal_evidence(v:&Value)->Option<OrderEvidence>{
         assert!(p.prepare_live_btc(&intent,s,1,1_000_000).is_none());
         intent.size=5;assert!(p.prepare_live_btc(&intent,s,1,10_000_000).is_none());
         assert!(prod(Asset::Eth).prepare_live_btc(&intent,s,1,10_000_000).is_none());
+    }
+    #[test]fn live_btc_uses_prevalidated_signal_without_freshness_or_depth_recheck(){
+        let p=prod(Asset::Btc);
+        let t=1u64;
+        let mut delta=quote(50_000_000_000).quote;
+        let mut binance=quote(50_200_000_000).quote;
+        // The initial IPC signal is valid, even with very small displayed depth.
+        delta.bid_size=1;delta.ask_size=1;
+        binance.bid_size=1;binance.ask_size=1;
+        let signal=Signal::new(Asset::Btc,binance,delta,t).unwrap();
+        let mut intent=i(Direction::Buy,0,false);intent.size=1;
+        // The owner must not re-run signal-age or depth admission after accepting it.
+        let prepared=p.prepare_live_btc(&intent,signal,t+MAX_AGE_NS+1,10_000_000).unwrap();
+        assert!(prepared.valid_until_ns<t+MAX_AGE_NS+1);
+        assert!(prepared.stop_micro.is_some());
     }
     #[test]fn shared_wallet_cannot_double_spend(){
         let mut w=SharedWallet::default();
