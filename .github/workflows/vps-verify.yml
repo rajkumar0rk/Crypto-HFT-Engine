@@ -11,26 +11,26 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
-      - name: Check deployment secret presence
+      - name: Verify key format and SSH authentication (read-only)
         env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_HOST: \${{ secrets.VPS_HOST }}
+          VPS_USER: \${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: \${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: \${{ secrets.VPS_KNOWN_HOSTS }}
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
-          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
           [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
           ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          ssh "\${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
           set -euo pipefail
           test "$(hostname -s)" = delta-demo-trading
           root="$HOME/.local/share/crypto-hft-engine"
@@ -52,7 +52,7 @@ jobs:
           test "$installed_hash" = "$running_hash"
           echo "RUNNING_BINARY_MATCHES_INSTALLED=YES"
 
-          cmdline="$(tr '\\0' ' ' < "/proc/$pid/cmdline")"
+          cmdline="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
           case "$cmdline" in
             *"$binary"*) echo "PROCESS_COMMAND_PATH=OK" ;;
             *) echo "Unexpected Live BTC process command: $cmdline" >&2; exit 1 ;;
@@ -62,7 +62,7 @@ jobs:
           import json,sys,time
           pid,path=sys.argv[1:]
           with open("/proc/"+pid+"/environ","rb") as f:
-              flags=[x.decode() for x in f.read().split(b"\\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+              flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
           assert flags==["HFT_LIVE_WRITE=YES"], f"unexpected live-write setting: {flags}"
           s=json.load(open(path))
           assert s.get("mode")=="live_btc_execution", f"unexpected runtime mode: {s.get('mode')}"
