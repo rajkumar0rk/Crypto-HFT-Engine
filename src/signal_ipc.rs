@@ -24,8 +24,8 @@ impl Publisher{
     fn publish(&mut self,payload:Payload,now:u64,changed:bool){
         let i=match payload{Payload::Production(_)=>0,Payload::Demo(_)=>1};
         let demo_due=due(self.last_ns[i],now,changed,DEMO_REFRESH_NS);
-        // Preserve the production-live publisher's prior 20ms cadence and
-        // wire format; the faster path is for the Demo receiver only.
+        // Production-live refresh falls back to 5ms; signal-action changes
+        // are still published immediately.
         let live_due=i==0&&due(self.live_last_ns,now,changed,LIVE_REFRESH_NS);
         if !demo_due&&!live_due{return}
         let Ok(sent_ns)=crate::journal::utc_ns()else{return};
@@ -87,6 +87,11 @@ impl Latest{
     }
     pub fn ages_ms(&self,now:u64)->[Option<u64>;2]{
         self.ages_ns(now).map(|x|x.map(|n|n/1_000_000))
+    }
+    // Publisher and receiver timestamps use the same host clock. This pair
+    // lets the live owner split datagram handoff from owner-loop pickup delay.
+    pub fn production_timestamps_ns(&self)->Option<(u64,u64)>{
+        (self.prod_ns>0&&self.prod_rx_ns>=self.prod_ns).then_some((self.prod_ns,self.prod_rx_ns))
     }
     // Same-host wall-clock timestamp difference: includes serialization,
     // datagram scheduling and decode, not exchange/network round-trip time.
