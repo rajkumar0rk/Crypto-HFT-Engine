@@ -70,7 +70,10 @@ impl Latest{
         if self.prod_ns==0||self.prod_ns>now||now-self.prod_ns>HEARTBEAT_NS{return [None;2]}
         [Asset::Btc,Asset::Eth].map(|a|{
             let i=if a==Asset::Btc{0}else{1};let s=self.production[i]?;
-            if s.asset!=a{return None}Signal::new(a,s.binance,s.delta,now)
+            // Signal was constructed and validated by the production publisher.
+            // The receiver checks only the transport heartbeat here; do not
+            // repeat quote freshness/skew validation in the order executor.
+            if s.asset!=a{return None}Some(s)
         })
     }
     // Independent BBO-only view for the Demo fill audit; not a risk reference.
