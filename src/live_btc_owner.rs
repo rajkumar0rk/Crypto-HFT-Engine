@@ -92,6 +92,19 @@ impl State{
         // reduce-only close); do not fetch or re-check exchange position here.
         live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)
     }
+    // Hot-path admission: perform the local duplicate guard once, build the
+    // order from the already accepted signal, and reserve it in memory before
+    // starting the exchange POST. No account read, journal wait or second
+    // admission pass is performed here.
+    fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
+        if self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
+        let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
+        let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
+        if prepared.intent.reduce_only{self.exit_requested=true;}
+        self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone()});
+        self.last_signal_ns=s.observed_ns;
+        Some(prepared)
+    }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned==0||s.observed_ns<=self.last_signal_ns{return None}
         let intent=Intent{id:format!("lb-{:016x}",self.seq.checked_add(1)?),product_id:p.id,size:self.owned.abs(),
@@ -549,20 +562,6 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         // Wallet cashflow is sampled in the background only while flat. A
         // completed snapshot is applied only to the exact state sequence it
         // observed; it never delays a signal or order POST.
-        if cashflow_task.as_ref().is_some_and(|h|h.is_finished()){
-            let h=cashflow_task.take().unwrap();
-            if let Ok(Ok(snapshot))=h.await{
-                if snapshot.seq==s.seq&&s.pending.is_none()&&s.owned==0{
-                    let mut next=s.clone();
-                    let before=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted);
-                    next.flat_cashflow(snapshot.wallet,snapshot.posted,snapshot.now)?;
-                    if before!=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted){
-                        store.commit_worker(&mut next).await?;s=next;
-                    }
-                    available=Some(snapshot.available);
-                }
-            }
-        }
         if cashflow_task.is_none()&&startup_verified&&s.pending.is_none()&&s.owned==0&&last_cashflow.elapsed()>=Duration::from_secs(5){
             last_cashflow=Instant::now();let reader=reader.clone();let state=s.clone();
             cashflow_task=Some(tokio::task::spawn_local(async move{cashflow_snapshot(&reader,&state).await}));
@@ -719,11 +718,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             else if let Some(signal)=sig{
                 let t=journal::utc_ns()?;
-                if let Some(prepared)=s.admit(signal,t,p,s.config.capital_micro){
-                    let mut next=s.clone();
-                    next.begin(&prepared,signal,t)?;
-                    // No second IPC read, signal revalidation, or planned-order
-                    // equivalence check between admission and exchange POST.
+                let mut next=s.clone();
+                if let Some(prepared)=next.admit_and_begin(signal,t,p){
+                    // The local duplicate guard and in-memory pending reservation
+                    // are complete. Launch the exchange POST immediately; disk
+                    // journaling runs concurrently and cannot precede the POST.
                     s=next.clone();
                     let post_reader=reader.clone();
                     post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
@@ -732,6 +731,23 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
                     }));
                     state="submitted_reconcile_required";
+                }
+            }
+        }
+        // Apply completed cashflow snapshots only after the current signal has
+        // had its chance to launch an order. A slow local journal worker must
+        // never sit in front of the signal-to-POST hot path.
+        if cashflow_task.as_ref().is_some_and(|h|h.is_finished()){
+            let h=cashflow_task.take().unwrap();
+            if let Ok(Ok(snapshot))=h.await{
+                if snapshot.seq==s.seq&&s.pending.is_none()&&s.owned==0{
+                    let mut next=s.clone();
+                    let before=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted);
+                    next.flat_cashflow(snapshot.wallet,snapshot.posted,snapshot.now)?;
+                    if before!=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted){
+                        store.commit_worker(&mut next).await?;s=next;
+                    }
+                    available=Some(snapshot.available);
                 }
             }
         }
@@ -902,23 +918,21 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let allocation=s.config.capital_micro;
         assert_eq!(s.entry_budget(allocation),Some(allocation));
     }
-    #[test]fn live_admission_keeps_only_local_duplicate_and_pending_guards(){
+    #[test]fn live_hot_path_reserves_pending_with_one_local_duplicate_guard(){
         let t=1_775_000_000_000_000_000u64;
         let mut s=State::new(42,27,1_000_000_000,t).unwrap();
         let p=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
         let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t};
         let signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
-        // Zero cached available balance does not create an admission-time wallet-budget gate.
-        let mut prepared=s.admit(signal,t,p,0).unwrap();
+        // The runtime path builds the intent and reserves local pending state
+        // in one pass; no second begin()/admission validation is required.
+        let prepared=s.admit_and_begin(signal,t,p).unwrap();
         assert_eq!(prepared.intent.size,s.config.lots);
-        // An expired prepared timestamp is not revalidated between signal and POST.
-        prepared.valid_until_ns=t;
-        s.begin(&prepared,signal,t+1).unwrap();
-        assert!(s.pending.is_some());
+        assert_eq!(s.pending.as_ref().unwrap().intent,prepared.intent);
         // Pending and repeated-signal checks remain local.
-        assert!(s.admit(signal,t+2,p,0).is_none());
+        assert!(s.admit_and_begin(signal,t+2,p).is_none());
         s.pending=None;
-        assert!(s.admit(signal,t+2,p,0).is_none());
+        assert!(s.admit_and_begin(signal,t+2,p).is_none());
     }
     #[test]fn multi_lot_partial_fills_survive_restart_and_count_one_trade(){
         let t=1_775_000_000_000_000_000u64;
