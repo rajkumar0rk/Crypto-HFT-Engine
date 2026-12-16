@@ -78,13 +78,13 @@ impl State{
         Ok(())
     }
     fn entry_budget(&self,available:i64)->Option<i64>{
-        let net=self.posted_net_e8?;
+        let net=self.posted_net_e8.unwrap_or(0);
         let remaining=(self.config.capital_micro as i128*100).checked_add(net)?/100;
         Some(available.min(remaining.clamp(0,self.config.capital_micro as i128) as i64))
     }
     fn admit(&self,s:Signal,now:u64,p:Product,available:i64)->Option<Prepared>{
         if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns||
-            (self.owned==0&&(self.day_halted||!self.deferred.is_empty()||self.posted_net_e8.is_none()||day(now)!=self.day)){return None}
+            (self.owned==0&&(self.day_halted||day(now)!=self.day)){return None}
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         // Profits do not increase the allocation; realized losses reduce it.
         // Excess account collateral is not an additional strategy budget.
@@ -229,7 +229,7 @@ impl State{
         *self=n;Ok(())
     }
     fn flat_cashflow(&mut self,wallet:i128,posted:i128,now:u64)->R<()>{
-        if self.pending.is_some()||self.owned!=0||!self.deferred.is_empty()||wallet<0||wallet-self.initial_wallet_e8!=posted{return Err("wallet cashflow mismatch".into())}
+        if self.pending.is_some()||self.owned!=0||wallet<0||wallet-self.initial_wallet_e8!=posted{return Err("wallet cashflow mismatch".into())}
         let previous_flat=self.posted_net_e8.is_some()&&wallet==self.flat_wallet_e8;
         self.flat_wallet_e8=wallet;self.posted_net_e8=Some(posted);
         // Carry a previous day's open position loss into the current day
@@ -438,6 +438,16 @@ async fn apply_deferred_accounting(s:&mut State,store:&std::sync::Arc<Store>,d:&
         front.started_ns!=d.started_ns||front.confirmed_ns!=d.confirmed_ns{return Ok(false)}
     let mut next=s.clone();next.account_front(fills)?;store.commit_worker(&mut next).await?;*s=next;Ok(true)
 }
+#[derive(Clone,Copy)]
+struct CashflowSnapshot{seq:u64,wallet:i128,available:i64,posted:i128,now:u64}
+async fn cashflow_snapshot(r:&Reader,s:&State)->R<CashflowSnapshot>{
+    let w=r.get("/v2/wallet/balances","",false).await?;
+    let (wallet,available)=wallet_balance_config(&w,s.account,s.config)?;
+    let now=journal::utc_ns()?;let q=format!("?asset_ids=14&start_time={}&end_time={}&page_size=100",s.epoch_ns/1000,now/1000);
+    let rows=r.all("/v2/wallet/transactions",&q).await?;
+    let posted=posted_cashflows(&rows,s.pid)?;
+    Ok(CashflowSnapshot{seq:s.seq,wallet,available,posted,now})
+}
 async fn cashflow(r:&Reader,s:&mut State,store:&std::sync::Arc<Store>)->R<i64>{
     let w=r.get("/v2/wallet/balances","",false).await?;
     let (wallet,avail)=wallet_balance_config(&w,s.account,s.config)?;
@@ -513,9 +523,32 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_accounting=Instant::now()-Duration::from_secs(60);
     let accounting_notify=std::sync::Arc::new(tokio::sync::Notify::new());
     let mut accounting:Option<(Deferred,tokio::task::JoinHandle<R<Vec<demo_reconcile::FillReceipt>>>)>=None;
+    let mut cashflow_task:Option<tokio::task::JoinHandle<R<CashflowSnapshot>>>=None;
+    let mut last_cashflow=Instant::now()-Duration::from_secs(60);
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
+        // Wallet cashflow is sampled in the background only while flat. A
+        // completed snapshot is applied only to the exact state sequence it
+        // observed; it never delays a signal or order POST.
+        if cashflow_task.as_ref().is_some_and(|h|h.is_finished()){
+            let h=cashflow_task.take().unwrap();
+            if let Ok(Ok(snapshot))=h.await{
+                if snapshot.seq==s.seq&&s.pending.is_none()&&s.owned==0{
+                    let mut next=s.clone();
+                    let before=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted);
+                    next.flat_cashflow(snapshot.wallet,snapshot.posted,snapshot.now)?;
+                    if before!=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted){
+                        store.commit_worker(&mut next).await?;s=next;
+                    }
+                    available=Some(snapshot.available);
+                }
+            }
+        }
+        if cashflow_task.is_none()&&startup_verified&&s.pending.is_none()&&s.owned==0&&last_cashflow.elapsed()>=Duration::from_secs(5){
+            last_cashflow=Instant::now();let reader=reader.clone();let state=s.clone();
+            cashflow_task=Some(tokio::task::spawn_local(async move{cashflow_snapshot(&reader,&state).await}));
+        }
         // Evaluate against the owned position, or the intended direction of an
         // unresolved entry. Persist the exit request before reconciliation can
         // clear pending state and the market signal can disappear.
@@ -547,7 +580,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=reconcile_task.take().unwrap();
                 match h.await?{
-                    Ok(next)=>{s=next;refreshed=Instant::now()-Duration::from_secs(60);startup_verified=false;last_reconcile=Instant::now();}
+                    Ok(next)=>{s=next;startup_verified=true;refreshed=Instant::now();last_reconcile=Instant::now();}
                     Err(_)=>{last_reconcile=Instant::now();}
                 }
             }
@@ -597,8 +630,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
         }
         else{
-            if refreshed.elapsed()>=Duration::from_secs(5){
-                refreshed=Instant::now();available=None;startup_verified=false;
+            if !startup_verified&&refreshed.elapsed()>=Duration::from_secs(5){
+                refreshed=Instant::now();
                 let evidence=async{
                     let a=actual(&reader,p).await?;
                     if a!=s.owned{
@@ -665,7 +698,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         }));
                         state="submitted_reconcile_required";
                     }
-                    available=None;startup_verified=false;refreshed=Instant::now()-Duration::from_secs(60);
+                    // Keep the locally verified account budget and readiness.
+                    // The next entry does not wait for another account REST cycle.
                 }
             }
         }
@@ -714,7 +748,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.deferred.is_empty()&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&(s.owned!=0||(!s.day_halted&&s.entry_budget(available.unwrap_or(0)).is_some_and(|x|x>0)&&day(t)==s.day)));
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
         }
