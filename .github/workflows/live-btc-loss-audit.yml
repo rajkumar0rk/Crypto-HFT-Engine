@@ -64,6 +64,10 @@ jobs:
               if v is None or isinstance(v,bool): raise ValueError("missing integer")
               return int(v)
           def fmt(v): return format(v.normalize(),"f")
+          def timestamp_us(v):
+              if isinstance(v,(int,float)) or (isinstance(v,str) and v.isdigit()): return int(v)
+              from datetime import datetime
+              return int(datetime.fromisoformat(str(v).replace("Z","+00:00")).timestamp()*1000000)
           root=Path(sys.argv[1]); jdir=root/"data/live-btc/orders"
           assert os.environ.get("HFT_LIVE_WRITE")=="NO"
           key=os.environ["HFT_LIVE_API_KEY"]; secret=os.environ["HFT_LIVE_API_SECRET"].encode()
@@ -143,7 +147,7 @@ jobs:
               limit=D(o["limit_price"]) if o.get("limit_price") not in (None,"") else None
               improve=None if limit is None else ((limit-vwap) if side=="buy" else (vwap-limit))*qty*contract
               events.append({"oid":oid,"side":side,"reduce":bool(o.get("reduce_only")) or o["audit_stop"],
-                  "stop":o["audit_stop"],"qty":qty,"vwap":vwap,"fee":fee,"created":I(o["created_at"]),
+                  "stop":o["audit_stop"],"qty":qty,"vwap":vwap,"fee":fee,"created":timestamp_us(o["created_at"]),
                   "state":o.get("state"),"limit":limit,"improve":improve,"tif":o.get("time_in_force"),"fills":ff})
           events.sort(key=lambda x:x["created"])
           print("FILLED_ORDERS",len(events),flush=True)
