@@ -116,4 +116,4 @@ jobs:
           echo "READ_ONLY_CHECK_ONLY; NO RESTART OR CONFIGURATION CHANGE"
           REMOTE
 
-# One-time diagnostic trigger: verify current Live BTC snapshot and process without restart.
+# One-time diagnostic trigger: verify Live BTC after the guarded activation attempt; read-only only.
