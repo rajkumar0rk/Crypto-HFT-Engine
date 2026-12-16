@@ -1,0 +1,211 @@
+name: Live BTC loss audit (read-only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-btc-loss-audit.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: hft-live-readonly-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 6
+    steps:
+      - name: Read Live journal and exchange evidence (GET only)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- ${GITHUB_RUN_ID}" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          [[ "$1" =~ ^[0-9]+$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-live-btc-execution.service
+          envfile="$HOME/.config/crypto-hft-engine/live-btc.env"
+          systemctl --user is-active --quiet "$unit"
+          before_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          test "$before_pid" -gt 0
+          before_hash="$(sha256sum "/proc/$before_pid/exe" | awk '{print $1}')"
+          tmp="$(mktemp -d "$HOME/.hft-live-loss-audit-XXXXXX")"
+          trap 'rm -rf "$tmp"' EXIT
+          cat > "$tmp/audit.py" <<'PY'
+          import hashlib,hmac,json,os,sys,time
+          from collections import defaultdict
+          from decimal import Decimal
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from urllib.request import Request,build_opener,ProxyHandler,HTTPRedirectHandler
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs): return None
+          opener=build_opener(ProxyHandler({}),NoRedirect())
+          def D(v):
+              x=Decimal(str(v))
+              if not x.is_finite(): raise ValueError("non-finite decimal")
+              return x
+          def I(v):
+              if v is None or isinstance(v,bool): raise ValueError("missing integer")
+              return int(v)
+          def fmt(v): return format(v.normalize(),"f")
+          root=Path(sys.argv[1]); jdir=root/"data/live-btc/orders"
+          assert os.environ.get("HFT_LIVE_WRITE")=="NO"
+          key=os.environ["HFT_LIVE_API_KEY"]; secret=os.environ["HFT_LIVE_API_SECRET"].encode()
+          account=I(os.environ["HFT_LIVE_ACCOUNT_ID"])
+          files=sorted(jdir.glob("*.state.json"))
+          assert files and len(files)<100000,"live journal unavailable"
+          states=[]
+          for n,p in enumerate(files,1):
+              assert p.is_file() and not p.is_symlink() and p.name==f"{n:020d}.state.json"
+              s=json.loads(p.read_text()); assert s.get("seq")==n
+              if states:
+                  assert s["account"]==states[0]["account"] and s["pid"]==states[0]["pid"] and s["epoch_ns"]==states[0]["epoch_ns"]
+              states.append(s)
+          st=states[-1]; assert I(st["account"])==account
+          pid=I(st["pid"]); start=max(0,I(st["epoch_ns"])//1000-1000000); end=time.time_ns()//1000
+          print("JOURNAL",json.dumps({k:st.get(k) for k in ("seq","entries","closed","owned","gross_e8","commission_e8","posted_net_e8","last_trade")},separators=(",",":")),flush=True)
+          try:
+              snap=json.loads((root/"public/live-btc.json").read_text())
+              print("DASHBOARD",json.dumps({k:snap.get(k) for k in ("actual_entries","actual_closed","actual_net_micro","owned_lots","pending","deferred_accounting","stop_verified")},separators=(",",":")),flush=True)
+          except Exception: pass
+          def api(path,params=None,public=False):
+              pairs=list((params or {}).items()); out=[]
+              for page in range(16):
+                  q="?"+urlencode(pairs) if pairs else ""; ts=str(int(time.time()))
+                  h={"Accept":"application/json","User-Agent":"crypto-hft-live-loss-audit"}
+                  if not public:
+                      sig=hmac.new(secret,("GET"+ts+path+q).encode(),hashlib.sha256).hexdigest()
+                      h.update({"api-key":key,"timestamp":ts,"signature":sig})
+                  req=Request("https://api.india.delta.exchange"+path+q,headers=h,method="GET")
+                  with opener.open(req,timeout=8) as r:
+                      raw=r.read(1048577); assert r.status==200 and len(raw)<=1048576
+                  doc=json.loads(raw); assert doc.get("success") is True and "result" in doc
+                  result=doc["result"]
+                  if not isinstance(result,list):
+                      assert page==0; return result
+                  out.extend(result)
+                  after=doc.get("meta",{}).get("after")
+                  if after in (None,""): return out
+                  assert isinstance(after,str) and len(after)<=1024
+                  pairs=[(k,v) for k,v in pairs if k!="after"]+[("after",after)]
+              raise ValueError("pagination incomplete")
+          product=api("/v2/products/BTCUSD",public=True)
+          assert I(product["id"])==pid and product["symbol"]=="BTCUSD"
+          contract=D(product["contract_value"])
+          assert I(api("/v2/profile")["id"])==account
+          q={"product_ids":pid,"start_time":start,"end_time":end,"page_size":50}
+          fills=api("/v2/fills",q); orders=api("/v2/orders/history",q)
+          tx=api("/v2/wallet/transactions",{"asset_ids":14,"start_time":start,"end_time":end,"page_size":50})
+          print("API_ROWS",json.dumps({"fills":len(fills),"orders":len(orders),"wallet_transactions":len(tx)}),flush=True)
+          relevant={}
+          for o in orders:
+              if I(o.get("user_id"))!=account or I(o.get("product_id"))!=pid or o.get("product_symbol")!="BTCUSD": continue
+              cid=o.get("client_order_id") or ""
+              own=isinstance(cid,str) and cid.startswith("lb-")
+              stop=o.get("stop_order_type")=="stop_loss_order" and o.get("reduce_only") is True
+              if own or stop:
+                  oid=I(o["id"])
+                  if oid in relevant: raise ValueError("duplicate order id in history")
+                  relevant[oid]={**o,"audit_stop":not own}
+          grouped=defaultdict(list)
+          for f in fills:
+              oid=I(f.get("order_id"))
+              if oid not in relevant: continue
+              o=relevant[oid]
+              if I(f["product_id"])!=pid or f.get("product_symbol")!="BTCUSD" or f.get("side")!=o.get("side") or f.get("fill_type")!="normal" or f.get("settling_asset_symbol")!="USD":
+                  raise ValueError("fill identity/type mismatch")
+              grouped[oid].append({"lots":I(f["size"]),"price":D(f["price"]),"fee":D(f["commission"]),"time":str(f.get("created_at",""))})
+          events=[]
+          for oid,o in relevant.items():
+              ff=grouped.get(oid,[]); qty=sum(x["lots"] for x in ff)
+              exp=I(o["size"])-I(o["unfilled_size"])
+              if qty!=exp: print("FILL_ORDER_MISMATCH",oid,"api_fills",qty,"order_filled",exp,flush=True)
+              if qty==0: continue
+              if qty!=exp: continue
+              vwap=sum((x["price"]*x["lots"] for x in ff),Decimal(0))/qty
+              fee=sum((x["fee"] for x in ff),Decimal(0)); side=o["side"]
+              limit=D(o["limit_price"]) if o.get("limit_price") not in (None,"") else None
+              improve=None if limit is None else ((limit-vwap) if side=="buy" else (vwap-limit))*qty*contract
+              events.append({"oid":oid,"side":side,"reduce":bool(o.get("reduce_only")) or o["audit_stop"],
+                  "stop":o["audit_stop"],"qty":qty,"vwap":vwap,"fee":fee,"created":I(o["created_at"]),
+                  "state":o.get("state"),"limit":limit,"improve":improve,"tif":o.get("time_in_force"),"fills":ff})
+          events.sort(key=lambda x:x["created"])
+          print("FILLED_ORDERS",len(events),flush=True)
+          for n,e in enumerate(events,1):
+              print("ORDER",json.dumps({"label":f"O{n}","role":"stop" if e["stop"] else "strategy",
+                  "side":e["side"],"reduce_only":e["reduce"],"lots":e["qty"],"vwap":fmt(e["vwap"]),
+                  "commission_usd":fmt(e["fee"]),"limit_price":None if e["limit"] is None else fmt(e["limit"]),
+                  "price_improvement_usd":None if e["improve"] is None else fmt(e["improve"]),
+                  "state":e["state"],"time_in_force":e["tif"],"fills":len(e["fills"]),"fill_times":[x["time"] for x in e["fills"]]},
+                  separators=(",",":")),flush=True)
+          trades=[]; current=None; warnings=[]
+          for e in events:
+              if not e["reduce"]:
+                  if current is not None: warnings.append("new entry before prior trade closed"); continue
+                  current={"entry":e,"exits":[],"qty":0}
+              elif current is None:
+                  warnings.append("exit without matching entry")
+              elif e["side"]==current["entry"]["side"]:
+                  warnings.append("exit side does not oppose entry")
+              else:
+                  current["exits"].append(e); current["qty"]+=e["qty"]
+                  if current["qty"]>current["entry"]["qty"]:
+                      warnings.append("exit quantity exceeds entry"); current=None
+                  elif current["qty"]==current["entry"]["qty"]:
+                      en=current["entry"]; qty=en["qty"]
+                      exv=sum((x["vwap"]*x["qty"] for x in current["exits"]),Decimal(0))/qty
+                      gross=(exv-en["vwap"])*qty*contract*(1 if en["side"]=="buy" else -1)
+                      fees=en["fee"]+sum((x["fee"] for x in current["exits"]),Decimal(0))
+                      trades.append({"direction":"LONG" if en["side"]=="buy" else "SHORT","lots":qty,
+                          "entry_vwap":fmt(en["vwap"]),"exit_vwap":fmt(exv),
+                          "exit_type":"protective_stop" if any(x["stop"] for x in current["exits"]) else "strategy_exit",
+                          "gross_usd":fmt(gross),"fill_commission_usd":fmt(fees),"net_before_funding_tax_usd":fmt(gross-fees)})
+                      current=None
+          for n,t in enumerate(trades,1): print("TRADE",n,json.dumps(t,separators=(",",":")),flush=True)
+          if current: print("UNMATCHED_TRADE",json.dumps({"entry_lots":current["entry"]["qty"],"exit_lots":current["qty"]}),flush=True)
+          if warnings: print("PAIRING_WARNINGS",json.dumps(warnings),flush=True)
+          types=defaultdict(Decimal); counts=defaultdict(int); other=0
+          for x in tx:
+              if I(x.get("asset_id"))!=14 or I(x.get("product_id"))!=pid: other+=1; continue
+              typ=x.get("transaction_type")
+              if typ not in {"cashflow","commission","funding","commission_rebate","liquidation_fee"}: raise ValueError("unsupported wallet transaction type")
+              types[typ]+=D(x["amount"]); counts[typ]+=1
+          total=sum(types.values(),Decimal(0))
+          for typ in sorted(types): print("WALLET_TYPE",typ,"count",counts[typ],"amount_usd",fmt(types[typ]),flush=True)
+          print("WALLET_OTHER_PRODUCT_ROWS",other,flush=True)
+          print("WALLET_POSTED_NET_USD",fmt(total),flush=True)
+          posted=st.get("posted_net_e8")
+          print("WALLET_JOURNAL_MATCH", "unknown" if posted is None else str(total==Decimal(I(posted))/100000000).lower(),flush=True)
+          print("MATCHED_TRADES",len(trades),"JOURNAL_CLOSED",st.get("closed"),flush=True)
+          print("MATCHED_GROSS_USD",fmt(sum((D(t["gross_usd"]) for t in trades),Decimal(0))),flush=True)
+          print("MATCHED_FEES_USD",fmt(sum((D(t["fill_commission_usd"]) for t in trades),Decimal(0))),flush=True)
+          print("MATCHED_NET_BEFORE_FUNDING_TAX_USD",fmt(sum((D(t["net_before_funding_tax_usd"]) for t in trades),Decimal(0))),flush=True)
+          print("AUDIT_NOTE=NET_BEFORE_FUNDING_TAX_EXCLUDES_SEPARATE_WALLET_FUNDING_OR_CASHFLOW; SIGNAL_GAP_HISTORY_NOT_PERSISTED_IN_TRADE_LEDGER",flush=True)
+          print("LIVE_BTC_LOSS_AUDIT_READ_ONLY_COMPLETE",flush=True)
+          PY
+          systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \
+            --property="EnvironmentFile=$envfile" \
+            --property=NoNewPrivileges=yes \
+            /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py" "$root"
+          test "$before_pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
+          after_hash="$(sha256sum "/proc/$before_pid/exe" | awk '{print $1}')"
+          test "$before_hash" = "$after_hash"
+          echo "LIVE_SERVICE_UNCHANGED=YES"
+          echo "NO_LIVE_ORDERS_OR_CONFIG_CHANGES=YES"
+          REMOTE
