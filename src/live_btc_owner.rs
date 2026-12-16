@@ -300,7 +300,7 @@ fn posted_cashflows(rows:&[Value],pid:u64)->R<i128>{
             let product=u(&r["product_id"]).map(|x|x.to_string()).unwrap_or_else(||"missing".into());
             let zero=r["id"].as_u64()==Some(0)||r["id"].as_str()==Some("0");
             let keys=r.as_object().map(|o|o.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_else(||"non_object".into());
-            format!("missing wallet receipt id (type={ty}, id_kind={kind}, id_zero={zero}, asset_id={asset}, product_id={product}, fields={keys})")
+            std::io::Error::other(format!("missing wallet receipt id (type={ty}, id_kind={kind}, id_zero={zero}, asset_id={asset}, product_id={product}, fields={keys})"))
         })?;
         if !ids.insert(id)||u(&r["asset_id"])!=Some(14)||u(&r["product_id"])!=Some(pid)||
             !matches!(r["transaction_type"].as_str(),Some("cashflow"|"commission"|"funding"|"commission_rebate"|"liquidation_fee")){
