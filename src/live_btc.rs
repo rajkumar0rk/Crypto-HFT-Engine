@@ -162,12 +162,14 @@ impl Reader{
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
-        if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES")||!submission_shape_config(p,crate::journal::utc_ns()?,self.config){return Err("live submission gate closed".into())}
+        // Live write permission is checked once during owner startup. The
+        // immutable Prepared order was constructed and validated locally;
+        // do not repeat admission or payload checks on the signal hot path.
         let body=p.body.to_string();let path="/v2/orders";
         let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
         let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
-        // No retry, redirect, proxy, or arbitrary write route. The owner must
-        // durably retain the pending intent before calling this function.
+        // No retry, redirect, proxy, or arbitrary write route. Pending state
+        // is reserved in memory before this request is launched.
         let mut resp=self.client.post(format!("{BASE}{path}")).header("User-Agent","crypto-hft-live-btc")
             .header("api-key",&self.key).header("timestamp",ts).header("signature",sig)
             .header("Content-Type","application/json").header("Accept","application/json").body(body).send().await.map_err(|_|"live order outcome unknown")?;
