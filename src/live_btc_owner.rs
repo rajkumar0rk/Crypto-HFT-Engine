@@ -85,6 +85,7 @@ impl State{
     // After a signal, only local duplicate protection can reject admission.
     // The account allocation is fixed by configuration; no refreshed wallet
     // balance or daily-loss calculation is consulted on this hot path.
+    #[cfg(test)]
     fn admit(&self,s:Signal,now:u64,p:Product,_available:i64)->Option<Prepared>{
         if self.integrity_halted||self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
@@ -734,19 +735,17 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
         }
-        // Apply completed cashflow snapshots only after the current signal has
-        // had its chance to launch an order. A slow local journal worker must
-        // never sit in front of the signal-to-POST hot path.
+        // Cashflow reads are background-only. Apply a completed flat snapshot
+        // to memory without waiting for disk: the next normal journal transition
+        // persists it, and startup can reconstruct it from exchange history.
+        // This prevents a wallet refresh/journal write from blocking a later signal.
         if cashflow_task.as_ref().is_some_and(|h|h.is_finished()){
             let h=cashflow_task.take().unwrap();
             if let Ok(Ok(snapshot))=h.await{
                 if snapshot.seq==s.seq&&s.pending.is_none()&&s.owned==0{
                     let mut next=s.clone();
-                    let before=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted);
                     next.flat_cashflow(snapshot.wallet,snapshot.posted,snapshot.now)?;
-                    if before!=(next.flat_wallet_e8,next.posted_net_e8,next.day,next.day_halted){
-                        store.commit_worker(&mut next).await?;s=next;
-                    }
+                    s=next;
                     available=Some(snapshot.available);
                 }
             }
