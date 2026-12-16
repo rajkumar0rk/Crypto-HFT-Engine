@@ -316,7 +316,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         }
         assert!(a.limit_micro-a.stop_micro.unwrap()<=1_000_000_000);
         assert!(plan(p,s,t,CAPITAL_MICRO,0,true,"live-test").is_none());
-        assert!(plan(p,s,t,1,0,false,"live-test").is_none());
+        assert!(plan(p,s,t,1,0,false,"live-test").is_some()); // cached availability is not a pre-entry gate
         // The IPC receiver already validated this signal; the hot-path planner does not recheck its age.
         assert!(plan(p,s,t+crate::leadlag::MAX_AGE_NS+1,CAPITAL_MICRO,0,false,"live-test").is_some());
         let x=Signal::new(Asset::Btc,q,q,t).unwrap();
