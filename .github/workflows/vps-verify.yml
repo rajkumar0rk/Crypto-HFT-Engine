@@ -61,7 +61,7 @@ jobs:
           age_ms=time.time()*1000-float(s["updated_ms"])
           print("LIVE_WRITE_FLAG="+str(flags))
           for k in ("mode","state","orders_enabled","signal_fresh","account_preflight_verified",
-                    "restart_recovery_verified","restart_recovery_checks","pending",
+                    "restart_recovery_verified","restart_recovery_checks","verification_failure","pending",
                     "pending_order_recovery_required","deferred_accounting","owned_lots",
                     "integrity_halted","daily_loss_halted","available_micro","capital_micro"):
               print(k.upper()+"="+str(s.get(k,"missing")))
