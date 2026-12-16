@@ -84,9 +84,8 @@ jobs:
           PY
           }
           verify_running_snapshot
-          demo_pid=$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)
           collector_pid=$(systemctl --user show crypto-hft-engine-collector.service -p MainPID --value)
-          test "$demo_pid" -gt 0 && test "$collector_pid" -gt 0
+          test "$collector_pid" -gt 0
           tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
           (cd "$tmp" && sha256sum -c SHA256SUMS)
           test "$(cat "$tmp/COMMIT")" = "$commit"
@@ -109,12 +108,10 @@ jobs:
 
           # Confirm the running process and all adjacent services were untouched.
           test "$pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
-          test "$demo_pid" = "$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
           test "$collector_pid" = "$(systemctl --user show crypto-hft-engine-collector.service -p MainPID --value)"
           test "$(sha256sum "$root/bin/live-btc-execution" | cut -d' ' -f1)" = "$expected_hash"
           verify_running_snapshot
           systemctl --user is-active --quiet "$unit"
-          systemctl --user is-active --quiet crypto-hft-engine-demo-execution.service
           systemctl --user is-active --quiet crypto-hft-engine-collector.service
           printf 'BINARY_DEPLOYED_RESTART_PENDING %s\\n' "$commit"
           REMOTE
