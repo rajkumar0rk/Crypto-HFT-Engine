@@ -1,5 +1,5 @@
 name: Restart Demo execution service (Demo only)
-# Explicit restart request for the installed Demo market-entry build.
+# Explicit restart request for the installed Demo percentage-gap build.
 on:
   push:
     branches: [main]
