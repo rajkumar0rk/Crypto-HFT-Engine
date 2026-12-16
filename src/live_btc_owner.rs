@@ -866,7 +866,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let t=1_775_000_000_000_000_000u64;
         let mut s=State::new(42,27,2_000_000_000,t).unwrap();
         s.posted_net_e8=None;
-        assert_eq!(s.entry_budget(CAPITAL_MICRO),Some(CAPITAL_MICRO));
+        let allocation=s.config.capital_micro;
+        assert_eq!(s.entry_budget(allocation),Some(allocation));
     }
     #[test]fn unchanged_market_reuses_validated_payload_but_changed_or_stale_market_is_checked(){
         let t=1_775_000_000_000_000_000u64;
