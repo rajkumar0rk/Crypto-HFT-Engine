@@ -72,7 +72,7 @@ impl Product{
         let q=s.delta;
         let mut p=self.prepare_reference(i,q,q.mid(),q.exchange_ns,now,available_micro,false,false,lots,capital_micro,leverage)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(q.exchange_ns).saturating_add(MAX_AGE_NS));
-        (p.valid_until_ns>now).then_some(p)
+        Some(p)
     }
     fn prepare_reference(self,i:&Intent,q:Quote,reference_micro:i64,reference_at:u64,now:u64,available_micro:i64,require_depth:bool,validate_freshness:bool,lots:i32,capital_micro:i64,leverage:u32)->Option<Prepared>{
         let tick=self.tick_micro as i128;
