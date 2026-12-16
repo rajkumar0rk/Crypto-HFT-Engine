@@ -70,6 +70,9 @@ jobs:
           assert flags==["HFT_LIVE_WRITE=YES"]
           assert 0 <= age_ms < 10000, f"runtime snapshot stale: {age_ms:.0f}ms"
           PY
+          echo "RECENT_LIVE_BTC_DIAGNOSTIC_LOGS_BEGIN"
+          journalctl --user -u "$unit" -n 160 --no-pager -o cat | grep -Ei 'error|fail|timeout|wallet|position|preflight|cashflow|verification|account|restart' | tail -50 || true
+          echo "RECENT_LIVE_BTC_DIAGNOSTIC_LOGS_END"
           systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p ExecMainStartTimestamp --no-pager
           echo "LIVE_BTC_STATUS_DIAGNOSTIC=PASS"
           echo "READ_ONLY_CHECK_ONLY; NO RESTART OR CONFIGURATION CHANGE"
