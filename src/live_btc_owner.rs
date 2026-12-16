@@ -630,7 +630,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
         }
         else{
-            if !startup_verified&&refreshed.elapsed()>=Duration::from_secs(5){
+            if (!startup_verified||!recovery.complete)&&refreshed.elapsed()>=Duration::from_secs(5){
                 refreshed=Instant::now();
                 let evidence=async{
                     let a=actual(&reader,p).await?;
