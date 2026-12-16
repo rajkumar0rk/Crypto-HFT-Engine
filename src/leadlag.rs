@@ -229,7 +229,7 @@ impl Observer{
     #[test]fn raw_eth_and_gap_are_independent(){
         let mut o=Observer::default();let t=1_775_000_000_000_000_000u64;
         o.observe(0,t,br#"{"type":"ob_l1","sy":"ETHUSD","bp":"2000","ap":"2000","bs":"5","as":"5","ts":1775000000000000}"#,t);
-        o.observe(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2003","a":"2003","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":1}}"#,t);
+        o.observe(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2003.334","a":"2003.334","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":1}}"#,t);
         let report=o.report(t);
         assert_eq!(report["assets"][0]["fresh"],false);
         assert_eq!(report["assets"][1]["fresh"],true);
