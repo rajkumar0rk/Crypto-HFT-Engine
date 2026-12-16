@@ -16,18 +16,22 @@ impl Signal{
         if !valid(b,now)||!valid(d,now)||b.exchange_ns.abs_diff(d.exchange_ns)>MAX_SKEW_NS{return None}
         Some(Self{asset,binance:b,delta:d,observed_ns:b.received_ns.max(d.received_ns)})
     }
-    // Precompute threshold predicates exactly: ETH entry=1/800, exit=1/3200.
-    // Inputs are integer micro-USD; avoid floating point boundary drift.
+    // Shared Demo rule: 0.1667% entry; 0.041675% exit (exactly one quarter).
+    // Cross-multiplication keeps both boundaries exact without floating point.
     pub fn evaluate(self)->Rules{
         let l=self.binance.bid as i128-self.delta.ask as i128;
         let s=self.binance.ask as i128-self.delta.bid as i128;
-        let (el,es,xl,xs)=match self.asset{
-            Asset::Btc=>(l>=100_000_000,s<=-100_000_000,s<=25_000_000,l>=-25_000_000),
-            Asset::Eth=>(l*800>=self.delta.ask as i128,s*800<=-(self.delta.bid as i128),
-                         s*3200<=self.delta.bid as i128,l*3200>=-(self.delta.ask as i128)),
-        };
-        Rules{flat:if el{Action::OpenLong}else if es{Action::OpenShort}else{Action::Hold},
-              long:if xl{Action::CloseLong}else{Action::Hold},short:if xs{Action::CloseShort}else{Action::Hold}}
+        let ask=self.delta.ask as i128;
+        let bid=self.delta.bid as i128;
+        const ENTRY_GAP_PPM:i128=1667;
+        const EXIT_GAP_QUARTER_PPM:i128=1667;
+        Rules{
+            flat:if l*1_000_000>=ask*ENTRY_GAP_PPM{Action::OpenLong}
+                 else if s*1_000_000<=-bid*ENTRY_GAP_PPM{Action::OpenShort}
+                 else{Action::Hold},
+            long:if s*4_000_000<=bid*EXIT_GAP_QUARTER_PPM{Action::CloseLong}else{Action::Hold},
+            short:if l*4_000_000>=-ask*EXIT_GAP_QUARTER_PPM{Action::CloseShort}else{Action::Hold}
+        }
     }
     /// Independent percentage-gap paper research. Entry ppm and exact quarter exit.
     pub(crate) fn evaluate_percent_paper(self,gap_ppm:u32)->Rules{
@@ -101,16 +105,21 @@ pub fn benchmark(n:u64){
             }
         }
     }
-    #[test]fn eth_exact_entry_and_exit(){
-        let d=q(2_000_000_000,2_000_000_000,1);
-        let s=Signal::new(Asset::Eth,q(2_002_500_000,2_002_500_000,1),d,1).unwrap();
-        assert_eq!(s.evaluate().flat,Action::OpenLong);
-        let s=Signal::new(Asset::Eth,q(2_002_499_999,2_002_499_999,1),d,1).unwrap();
-        assert_eq!(s.evaluate().flat,Action::Hold);
-        let s=Signal::new(Asset::Eth,q(1_999_375_000,1_999_375_000,1),d,1).unwrap();
-        assert_eq!(s.evaluate().short,Action::CloseShort);
-        let s=Signal::new(Asset::Eth,q(1_997_500_000,1_997_500_000,1),d,1).unwrap();
-        assert_eq!(s.evaluate().flat,Action::OpenShort);
+    #[test]fn shared_percentage_gaps_exact_for_btc_and_eth(){
+        for (asset,price) in [(Asset::Btc,50_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
+            let d=q(price,price,1);
+            let entry=price*1667/1_000_000;
+            let exit=price*1667/4_000_000;
+            let rules=|offset:i64|Signal::new(asset,q(price+offset,price+offset,1),d,1).unwrap().evaluate();
+            assert_eq!(rules(entry).flat,Action::OpenLong);
+            assert_eq!(rules(entry-1).flat,Action::Hold);
+            assert_eq!(rules(-entry).flat,Action::OpenShort);
+            assert_eq!(rules(-entry+1).flat,Action::Hold);
+            assert_eq!(rules(exit).long,Action::CloseLong);
+            assert_eq!(rules(exit+1).long,Action::Hold);
+            assert_eq!(rules(-exit).short,Action::CloseShort);
+            assert_eq!(rules(-exit-1).short,Action::Hold);
+        }
     }
     #[test]fn stale_future_skew_and_crossed_rejected(){
         let d=q(100,101,1);
