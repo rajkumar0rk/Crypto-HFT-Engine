@@ -208,7 +208,7 @@ fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
         if p.body["order_type"]!="market_order"||p.body.get("time_in_force").is_some()||p.body.get("limit_price").is_some(){return false}
-        i.before==0&&i.size==c.lots&&p.reserve_micro>0&&p.reserve_micro<=c.capital_micro&&
+        i.before==0&&i.size==c.lots&&p.reserve_micro>0&&
         p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
         positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
     }
@@ -266,7 +266,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let s=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let a=plan_config(p,s,t,50_000_000,0,false,"multi",c).unwrap();assert_eq!(a.intent.size,5);
         assert!(a.reserve_micro>25_000_000);
-        assert!(plan_config(p,s,t,10_000_000,0,false,"multi",c).is_none());
+        let low_available=plan_config(p,s,t,10_000_000,0,false,"multi",c).unwrap();
+        assert!(low_available.reserve_micro>10_000_000); // availability no longer gates Live admission
         let s=Signal::new(Asset::Btc,q,q,t).unwrap();
         for owned in [-3,2]{let a=plan_config(p,s,t,0,owned,false,"exit",c).unwrap();assert_eq!(a.intent.size,owned.abs());assert!(a.intent.reduce_only);
             #[cfg(feature="live-orders")]assert!(submission_shape_config(&a,t,c));
