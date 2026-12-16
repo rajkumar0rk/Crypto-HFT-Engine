@@ -6,7 +6,7 @@ use serde::{Serialize,Deserialize};
 use std::{io,path::{Path,PathBuf},os::unix::{net::UnixDatagram,fs::{PermissionsExt,FileTypeExt}},fs::{self,File,OpenOptions}};
 const MAX_PACKET:usize=4096;
 pub const DEMO_REFRESH_NS:u64=2_000_000;
-const LIVE_REFRESH_NS:u64=20_000_000;
+const LIVE_REFRESH_NS:u64=5_000_000;
 fn due(last:u64,now:u64,changed:bool,interval:u64)->bool{
     changed||last==0||now<last||now-last>=interval
 }
@@ -129,11 +129,12 @@ impl Receiver{
 impl Drop for Receiver{fn drop(&mut self){self.task.abort();let _=fs::remove_file(&self.path);}}
 #[cfg(test)]mod tests{
     use super::*;
-    #[test]fn demo_cadence_is_independent_and_live_cadence_unchanged(){
+    #[test]fn demo_cadence_is_independent_and_live_refresh_is_five_ms(){
         let t=10_000_000_000;
         assert!(!due(t,t+DEMO_REFRESH_NS-1,false,DEMO_REFRESH_NS));
         assert!(due(t,t+DEMO_REFRESH_NS,false,DEMO_REFRESH_NS));
-        assert!(!due(t,t+DEMO_REFRESH_NS,false,LIVE_REFRESH_NS));
+        assert!(!due(t,t+LIVE_REFRESH_NS-1,false,LIVE_REFRESH_NS));
+        assert!(due(t,t+LIVE_REFRESH_NS,false,LIVE_REFRESH_NS));
         assert!(due(t,t+1,true,LIVE_REFRESH_NS));
         assert!(due(t,t-1,false,DEMO_REFRESH_NS));
         let mut latest=Latest::default();
