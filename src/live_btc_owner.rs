@@ -5,6 +5,55 @@ use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
+
+#[derive(Clone,Copy,Default)]
+struct HotPathMetrics{
+    signal_age_ns:Option<u64>,
+    ipc_handoff_ns:Option<u64>,
+    ipc_receive_to_owner_ns:Option<u64>,
+    local_admission_ns:Option<u64>,
+    owner_to_post_launch_ns:Option<u64>,
+    post_task_schedule_ns:Option<u64>,
+    post_ioc_elapsed_ns:Option<u64>,
+    post_success:Option<bool>,
+}
+impl HotPathMetrics{
+    fn for_signal(signal:Signal,now:u64,ipc:Option<(u64,u64)>)->Self{
+        let (handoff,owner_delay)=ipc.map_or((None,None),|(sent,received)|{
+            (Some(received.saturating_sub(sent)),Some(now.saturating_sub(received)))
+        });
+        Self{
+            signal_age_ns:Some(now.saturating_sub(signal.observed_ns)),
+            ipc_handoff_ns:handoff,
+            ipc_receive_to_owner_ns:owner_delay,
+            ..Self::default()
+        }
+    }
+    fn report(self)->Value{
+        let us=|v:Option<u64>|v.map(|n|n/1_000);
+        json!({
+            "unit":"microseconds",
+            "signal_age_at_owner":us(self.signal_age_ns),
+            "ipc_publish_to_receive":us(self.ipc_handoff_ns),
+            "ipc_receive_to_owner":us(self.ipc_receive_to_owner_ns),
+            "local_admission_and_pending_reservation":us(self.local_admission_ns),
+            "owner_to_post_launch":us(self.owner_to_post_launch_ns),
+            "post_task_schedule_delay":us(self.post_task_schedule_ns),
+            "post_ioc_total":us(self.post_ioc_elapsed_ns),
+            "post_succeeded":self.post_success
+        })
+    }
+}
+fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared)->tokio::task::JoinHandle<(R<Value>,u64,u64)>{
+    let spawned=Instant::now();
+    tokio::task::spawn_local(async move{
+        let schedule_ns=spawned.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let started=Instant::now();
+        let result=reader.post_ioc(&prepared).await;
+        let elapsed_ns=started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        (result,schedule_ns,elapsed_ns)
+    })
+}
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
 fn day(now:u64)->u64{now.saturating_add(IST_NS)/DAY_NS}
@@ -546,7 +595,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     // POST and terminal/position verification are independent local tasks.
     // The owner loop keeps sampling exit signals while either task is in flight.
-    let mut post_task:Option<tokio::task::JoinHandle<R<Value>>>=None;
+    let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,u64,u64)>>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut exit_latch_pending=false;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
@@ -559,6 +608,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut status_task:Option<tokio::task::JoinHandle<std::io::Result<()>>>=None;
     let mut last_cashflow=Instant::now()-Duration::from_secs(60);
     let mut verification_failure:Option<String>=None;
+    let mut hot_path=HotPathMetrics::default();
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
@@ -585,7 +635,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             // the POST task returns, always reconcile the durable client id.
             if post_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=post_task.take().unwrap();
-                let _post_result=h.await?; // retain pending regardless of acknowledgement/error
+                let (post_result,schedule_ns,elapsed_ns)=h.await?;
+                hot_path.post_task_schedule_ns=Some(schedule_ns);
+                hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
+                hot_path.post_success=Some(post_result.is_ok());
                 last_reconcile=Instant::now()-Duration::from_millis(500);
             }
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
@@ -636,8 +689,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 // Give the exchange POST the first scheduling opportunity;
                                 // persist the exact same pending intent concurrently.
                                 s=next.clone();
-                                let post_reader=reader.clone();
-                                post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                                post_task=Some(spawn_timed_post(reader.clone(),prepared));
                                 let journal_store=store.clone();let mut journal_state=next;
                                 journal_task=Some(tokio::task::spawn_local(async move{
                                     journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
@@ -708,8 +760,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             state="queued_exit_signal_expired";
                         }else{
                             s=next.clone();
-                            let post_reader=reader.clone();
-                            post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                            post_task=Some(spawn_timed_post(reader.clone(),prepared));
                             let journal_store=store.clone();let mut journal_state=next;
                             journal_task=Some(tokio::task::spawn_local(async move{
                                 journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
@@ -720,15 +771,20 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
             else if let Some(signal)=sig{
+                let owner_to_post_started=Instant::now();
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
-                if let Some(prepared)=next.admit_and_begin(signal,t,p){
-                    // The local duplicate guard and in-memory pending reservation
-                    // are complete. Launch the exchange POST immediately; disk
-                    // journaling runs concurrently and cannot precede the POST.
+                let admission_started=Instant::now();
+                let prepared=next.admit_and_begin(signal,t,p);
+                let admission_ns=admission_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                if let Some(prepared)=prepared{
+                    // Local duplicate guard + RAM reservation are complete.
+                    // Launch the POST first; journaling remains concurrent.
+                    hot_path=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                    hot_path.local_admission_ns=Some(admission_ns);
                     s=next.clone();
-                    let post_reader=reader.clone();
-                    post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                    post_task=Some(spawn_timed_post(reader.clone(),prepared));
+                    hot_path.owner_to_post_launch_ns=Some(owner_to_post_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
                     // Poll the POST future before starting any lower-priority work.
                     tokio::task::yield_now().await;
                     let journal_store=store.clone();let mut journal_state=next;
@@ -795,6 +851,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["state_journal_disk_worker"]=json!(true);
             v["pre_order_durable_ack_required"]=json!(false);
             v["order_submit_priority"]=json!("exchange_post_first_parallel_journal");
+            v["execution_latency"]=hot_path.report();
             v["ram_first_enabled"]=json!(true);
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
