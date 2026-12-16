@@ -1,6 +1,6 @@
 //! Production BTC readiness. Writes require an explicit separate build feature
 //! and runtime arm. Never shares Demo keys.
-use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal},leadlag_execution::{Direction,Intent}};
+use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal,ENTRY_GAP_PPM,EXIT_GAP_QUARTER_PPM},leadlag_execution::{Direction,Intent}};
 use serde_json::{Value,json};
 use std::time::Duration;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
@@ -10,8 +10,6 @@ pub const LOTS:i32=1;
 // Shared receipt and risk validators currently support at most five lots.
 pub const MAX_LIVE_LOTS:i32=crate::leadlag_execution::LOTS;
 pub const LEVERAGE:u32=10;
-pub const ENTRY_GAP_PPM:i128=1667;
-pub const EXIT_GAP_QUARTER_PPM:i128=1667;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
