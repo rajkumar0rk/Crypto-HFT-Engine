@@ -3,6 +3,8 @@ use crate::{Quote,Side,Venue};
 use std::time::Instant;
 pub const MAX_AGE_NS:u64=2_000_000_000;
 pub const MAX_SKEW_NS:u64=1_000_000_000;
+pub const ENTRY_GAP_PPM:i128=1667;
+pub const EXIT_GAP_QUARTER_PPM:i128=1667;
 pub const PAPER_GAPS_PPM:[u32;4]=[1667,1250,2000,2222];
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub enum Asset{Btc,Eth}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Action{Hold,OpenLong,OpenShort,CloseLong,CloseShort}
@@ -23,8 +25,6 @@ impl Signal{
         let s=self.binance.ask as i128-self.delta.bid as i128;
         let ask=self.delta.ask as i128;
         let bid=self.delta.bid as i128;
-        const ENTRY_GAP_PPM:i128=1667;
-        const EXIT_GAP_QUARTER_PPM:i128=1667;
         Rules{
             flat:if l*1_000_000>=ask*ENTRY_GAP_PPM{Action::OpenLong}
                  else if s*1_000_000<=-bid*ENTRY_GAP_PPM{Action::OpenShort}
@@ -108,8 +108,8 @@ pub fn benchmark(n:u64){
     #[test]fn shared_percentage_gaps_exact_for_btc_and_eth(){
         for (asset,price) in [(Asset::Btc,50_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
             let d=q(price,price,1);
-            let entry=price*1667/1_000_000;
-            let exit=price*1667/4_000_000;
+            let entry=price*ENTRY_GAP_PPM as i64/1_000_000;
+            let exit=price*EXIT_GAP_QUARTER_PPM as i64/4_000_000;
             let rules=|offset:i64|Signal::new(asset,q(price+offset,price+offset,1),d,1).unwrap().evaluate();
             assert_eq!(rules(entry).flat,Action::OpenLong);
             assert_eq!(rules(entry-1).flat,Action::Hold);
