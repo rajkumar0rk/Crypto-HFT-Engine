@@ -9,7 +9,7 @@ permissions: {}
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 4
     steps:
       - name: Check deployment secret presence
         env:
@@ -19,36 +19,63 @@ jobs:
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
         shell: bash
         run: |
-          missing=0
-          for name in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
-            if [[ -n "${!name}" ]]; then
-              echo "$name: present"
-            else
-              echo "::error::$name is missing"
-              missing=1
-            fi
-          done
-          exit "$missing"
-      - name: Verify key format and SSH authentication (read-only)
-        env:
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-        shell: bash
-        run: |
-          set -eu
+          set -euo pipefail
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
-          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || { echo "::error::Invalid SSH username format"; exit 1; }
-          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo "::error::Invalid SSH host format"; exit 1; }
-          ssh-keygen -y -P '' -f "$d/key" >/dev/null 2>&1 || { echo "::error::SSH private key is invalid or passphrase protected"; exit 1; }
-          echo "SSH private key format: valid"
-          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null || { echo "::error::Known hosts entry does not match VPS_HOST"; exit 1; }
-          echo "Known hosts entry: present"
-          ssh -F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=12 -o ConnectionAttempts=1 -o ClearAllForwardings=yes -o ForwardAgent=no -o RequestTTY=no -l "$VPS_USER" "$VPS_HOST" true
-          echo "SSH authentication and host identity: verified"
-          echo "No deployment, service changes or remote file writes requested."
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-live-btc-execution.service
+          binary="$root/bin/live-btc-execution"
+          snapshot="$root/public/live-btc.json"
+
+          systemctl --user is-active --quiet "$unit"
+          pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          test "$pid" -gt 0
+          test -x "$binary"
+          test -r "/proc/$pid/exe"
+
+          installed_hash="$(sha256sum "$binary" | awk '{print $1}')"
+          running_hash="$(sha256sum "/proc/$pid/exe" | awk '{print $1}')"
+          echo "LIVE_BTC_PID=$pid"
+          echo "INSTALLED_BINARY_SHA256=$installed_hash"
+          echo "RUNNING_PROCESS_SHA256=$running_hash"
+          test "$installed_hash" = "$running_hash"
+          echo "RUNNING_BINARY_MATCHES_INSTALLED=YES"
+
+          cmdline="$(tr '\\0' ' ' < "/proc/$pid/cmdline")"
+          case "$cmdline" in
+            *"$binary"*) echo "PROCESS_COMMAND_PATH=OK" ;;
+            *) echo "Unexpected Live BTC process command: $cmdline" >&2; exit 1 ;;
+          esac
+
+          python3 - "$pid" "$snapshot" <<'PY'
+          import json,sys,time
+          pid,path=sys.argv[1:]
+          with open("/proc/"+pid+"/environ","rb") as f:
+              flags=[x.decode() for x in f.read().split(b"\\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+          assert flags==["HFT_LIVE_WRITE=YES"], f"unexpected live-write setting: {flags}"
+          s=json.load(open(path))
+          assert s.get("mode")=="live_btc_execution", f"unexpected runtime mode: {s.get('mode')}"
+          age_ms=time.time()*1000-float(s["updated_ms"])
+          assert 0 <= age_ms < 10000, f"runtime snapshot stale: {age_ms:.0f}ms"
+          print("LIVE_WRITE_FLAG=YES")
+          print("RUNTIME_MODE="+str(s.get("mode")))
+          print("RUNTIME_SNAPSHOT_AGE_MS="+str(round(age_ms)))
+          print("RUNTIME_STATE="+str(s.get("state","not-published")))
+          print("ORDERS_ENABLED="+str(s.get("orders_enabled","not-published")))
+          PY
+
+          systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p ExecMainStartTimestamp --no-pager
+          echo "LIVE_BTC_POST_RESTART_VERIFICATION=PASS"
+          echo "READ_ONLY_CHECK_ONLY; NO RESTART OR CONFIGURATION CHANGE"
+          REMOTE
