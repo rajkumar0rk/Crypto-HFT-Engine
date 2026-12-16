@@ -555,6 +555,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let accounting_notify=std::sync::Arc::new(tokio::sync::Notify::new());
     let mut accounting:Option<(Deferred,tokio::task::JoinHandle<R<Vec<demo_reconcile::FillReceipt>>>)>=None;
     let mut cashflow_task:Option<tokio::task::JoinHandle<R<CashflowSnapshot>>>=None;
+    // Status-file I/O must never hold up the signal owner loop.
+    let mut status_task:Option<tokio::task::JoinHandle<std::io::Result<()>>>=None;
     let mut last_cashflow=Instant::now()-Duration::from_secs(60);
     let mut verification_failure:Option<String>=None;
     loop{
@@ -727,6 +729,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     s=next.clone();
                     let post_reader=reader.clone();
                     post_task=Some(tokio::task::spawn_local(async move{post_reader.post_ioc(&prepared).await}));
+                    // Poll the POST future before starting any lower-priority work.
+                    tokio::task::yield_now().await;
                     let journal_store=store.clone();let mut journal_state=next;
                     journal_task=Some(tokio::task::spawn_local(async move{
                         journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
@@ -798,7 +802,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["verification_failure"]=json!(verification_failure);
             v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none());
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
-            status::atomic_write(&out,&v.to_string())?;last_status=Instant::now();
+            if status_task.as_ref().is_some_and(|h|h.is_finished()){
+                let h=status_task.take().unwrap();
+                h.await??;
+            }
+            if status_task.is_none(){
+                let path=out.clone();let body=v.to_string();
+                status_task=Some(tokio::task::spawn_blocking(move||status::atomic_write(&path,&body)));
+            }
+            last_status=Instant::now();
         }
         tokio::select!{_=events.changed()=>{},_=accounting_notify.notified()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}
     }
