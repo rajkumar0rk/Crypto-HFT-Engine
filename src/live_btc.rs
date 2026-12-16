@@ -10,22 +10,21 @@ pub const LOTS:i32=1;
 // Shared receipt and risk validators currently support at most five lots.
 pub const MAX_LIVE_LOTS:i32=crate::leadlag_execution::LOTS;
 pub const LEVERAGE:u32=10;
+pub const ENTRY_GAP_PPM:i128=1667;
+pub const EXIT_GAP_QUARTER_PPM:i128=1667;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
+#[serde(default)]
 pub struct LiveConfig {
-    pub capital_micro:i64,pub leverage:u32,pub lots:i32,
-    pub entry_gap_micro:i64,pub exit_gap_micro:i64,pub daily_loss_micro:i64,
+    pub capital_micro:i64,pub leverage:u32,pub lots:i32,pub daily_loss_micro:i64,
 }
 impl Default for LiveConfig {
-    fn default()->Self{Self{capital_micro:CAPITAL_MICRO,leverage:LEVERAGE,lots:LOTS,
-        entry_gap_micro:100_000_000,exit_gap_micro:25_000_000,daily_loss_micro:1_000_000}}
+    fn default()->Self{Self{capital_micro:CAPITAL_MICRO,leverage:LEVERAGE,lots:LOTS,daily_loss_micro:1_000_000}}
 }
 impl LiveConfig {
     pub fn valid(self)->bool{
         (1_000_000..=1_000_000_000).contains(&self.capital_micro)&&
         (1..=10).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
-        (1_000_000..=10_000_000_000).contains(&self.entry_gap_micro)&&
-        self.exit_gap_micro>=0&&self.exit_gap_micro<self.entry_gap_micro&&
         self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
     }
     pub fn from_env()->R<Self>{
@@ -40,8 +39,8 @@ impl LiveConfig {
         if let Some(v)=get("HFT_LIVE_CAPITAL_USD")?{c.capital_micro=fixed(v)?;}
         if let Some(v)=get("HFT_LIVE_LEVERAGE")?{c.leverage=v.parse().map_err(|_|"invalid leverage")?;}
         if let Some(v)=get("HFT_LIVE_LOTS")?{c.lots=v.parse().map_err(|_|"invalid lots")?;}
-        if let Some(v)=get("HFT_LIVE_ENTRY_GAP")?{c.entry_gap_micro=fixed(v)?;}
-        if let Some(v)=get("HFT_LIVE_EXIT_GAP")?{c.exit_gap_micro=fixed(v)?;}
+        // Legacy absolute-dollar entry/exit gap variables are intentionally not read.
+        // Live thresholds are fixed at 0.1667% entry and 0.041675% exit.
         if let Some(v)=get("HFT_LIVE_DAILY_LOSS_USD")?{c.daily_loss_micro=fixed(v)?;}
         if get("HFT_LIVE_MARGIN_MODE")?.is_some_and(|v|v!="isolated"){return Err("isolated margin required".into())}
         if !c.valid(){return Err("unsupported live configuration".into())}Ok(c)
@@ -50,10 +49,13 @@ impl LiveConfig {
     pub fn action(self,s:Signal,owned:i32)->Action{
         let l=s.binance.bid as i128-s.delta.ask as i128;
         let sh=s.binance.ask as i128-s.delta.bid as i128;
-        let en=self.entry_gap_micro as i128;let ex=self.exit_gap_micro as i128;
+        let ask=s.delta.ask as i128;
+        let bid=s.delta.bid as i128;
         match owned{
-            0 if l>=en=>Action::OpenLong,0 if sh<=-en=>Action::OpenShort,
-            n if n>0&&sh<=ex=>Action::CloseLong,n if n<0&&l>=-ex=>Action::CloseShort,
+            0 if l*1_000_000>=ask*ENTRY_GAP_PPM=>Action::OpenLong,
+            0 if sh*1_000_000<=-bid*ENTRY_GAP_PPM=>Action::OpenShort,
+            n if n>0&&sh*4_000_000<=bid*EXIT_GAP_QUARTER_PPM=>Action::CloseLong,
+            n if n<0&&l*4_000_000>=-ask*EXIT_GAP_QUARTER_PPM=>Action::CloseShort,
             _=>Action::Hold,
         }
     }
@@ -250,7 +252,7 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
-    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_micro":c.entry_gap_micro,"exit_gap_micro":c.exit_gap_micro,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
+    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_ppm":ENTRY_GAP_PPM,"entry_gap_pct":0.1667,"exit_gap_quarter_ppm":EXIT_GAP_QUARTER_PPM,"exit_gap_pct":0.041675,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -258,8 +260,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let read=|items:&[(&str,&str)]|LiveConfig::parse(|key|Ok(items.iter().find(|(k,_)|*k==key).map(|(_,v)|v.to_string())));
         assert_eq!(read(&[]).unwrap(),LiveConfig::default());
         let c=read(&[("HFT_LIVE_CAPITAL_USD","20.50"),("HFT_LIVE_LEVERAGE","5"),("HFT_LIVE_ENTRY_GAP","150"),("HFT_LIVE_EXIT_GAP","30"),("HFT_LIVE_DAILY_LOSS_USD","2")]).unwrap();
-        assert_eq!((c.capital_micro,c.leverage,c.entry_gap_micro,c.exit_gap_micro,c.daily_loss_micro),(20_500_000,5,150_000_000,30_000_000,2_000_000));
-        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_EXIT_GAP","100"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
+        assert_eq!((c.capital_micro,c.leverage,c.lots,c.daily_loss_micro),(20_500_000,5,LOTS,2_000_000));
+        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
     }
     #[test]fn configurable_lots_budget_and_reduce_only_size(){
         let t=1_000_000_000;let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1};
@@ -275,11 +277,32 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
             #[cfg(feature="live-orders")]assert!(submission_shape_config(&a,t,c));
         }
     }
-    #[test]fn configured_action_preserves_default_boundaries(){
+    #[test]fn live_btc_percentage_gaps_are_exact(){
         let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
-        for gap in [-150,-100,-25,0,25,100,150]{
-            let d=50_000_000_000i64;let s=Signal::new(Asset::Btc,q(d+gap*1_000_000,d+gap*1_000_000),q(d,d),1).unwrap();
-            for owned in [-1,0,1]{let side=match owned{-1=>Some(crate::Side::Short),1=>Some(crate::Side::Long),_=>None};assert_eq!(LiveConfig::default().action(s,owned),s.evaluate().for_position(side));}
+        let price=50_000_000_000i64;
+        let delta=q(price,price);
+        let entry=price*1667/1_000_000;
+        let exit=price*1667/4_000_000;
+        let signal=|offset|Signal::new(Asset::Btc,q(price+offset,price+offset),delta,1).unwrap();
+        let c=LiveConfig::default();
+        assert_eq!(c.action(signal(entry),0),Action::OpenLong);
+        assert_eq!(c.action(signal(entry-1),0),Action::Hold);
+        assert_eq!(c.action(signal(-entry),0),Action::OpenShort);
+        assert_eq!(c.action(signal(-entry+1),0),Action::Hold);
+        assert_eq!(c.action(signal(exit),1),Action::CloseLong);
+        assert_eq!(c.action(signal(exit+1),1),Action::Hold);
+        assert_eq!(c.action(signal(-exit),-1),Action::CloseShort);
+        assert_eq!(c.action(signal(-exit-1),-1),Action::Hold);
+    }
+    #[test]fn live_and_shared_demo_rules_match_for_btc(){
+        let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
+        let price=50_000_000_000i64;
+        for offset in [-90_000_000,-83_350_000,-83_349_999,-20_837_500,-20_837_499,0,20_837_500,20_837_501,83_349_999,83_350_000,90_000_000]{
+            let s=Signal::new(Asset::Btc,q(price+offset,price+offset),q(price,price),1).unwrap();
+            for owned in [-1,0,1]{
+                let side=match owned{-1=>Some(crate::Side::Short),1=>Some(crate::Side::Long),_=>None};
+                assert_eq!(LiveConfig::default().action(s,owned),s.evaluate().for_position(side));
+            }
         }
     }
     fn ok(v:Value)->Value{json!({"success":true,"result":v})}
