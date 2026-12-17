@@ -33,6 +33,10 @@ jobs:
           set -euo pipefail
           test "$(hostname -s)" = delta-demo-trading
           root="$HOME/.local/share/crypto-hft-engine"
+          echo "COLLECTOR_SYSTEMD_PROPERTIES"
+          systemctl --user show crypto-hft-engine-collector.service -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts -p ExecStart --no-pager || true
+          echo "COLLECTOR_RECENT_JOURNAL"
+          journalctl --user -u crypto-hft-engine-collector.service --since "-10 min" --no-pager -n 100 || true
           for name in collector worker dashboard live-btc-execution demo-execution demo-market-monitor; do
             unit="crypto-hft-engine-$name.service"
             state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
