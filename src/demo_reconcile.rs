@@ -55,6 +55,10 @@ fn order(v:&Value,i:&Intent,account:u64,asset:Asset)->R<(OrderEvidence,u64)>{
     let o=result(v)?;
     if o.get("user_id").and_then(u)!=Some(account)||o.get("product_symbol").and_then(Value::as_str)!=Some(symbol(asset)){return Err("foreign order evidence".into())}
     let e=terminal_evidence(o).ok_or("order not terminal")?;
+    if i.reduce_only&&o.get("stop_order_type").and_then(Value::as_str).is_none()&&
+        (o.get("order_type").and_then(Value::as_str)!=Some("market_order")||o.get("time_in_force").and_then(Value::as_str)!=Some("ioc")){
+        return Err("reduce-only market exit is not explicitly IOC".into())
+    }
     if e.id!=i.id||e.product_id!=i.product_id||e.side!=i.side||e.size!=i.size||e.reduce_only!=i.reduce_only{return Err("order identity mismatch".into())}
     Ok((e,o.get("id").and_then(u).filter(|v|*v>0).ok_or("missing exchange order id")?))
 }
