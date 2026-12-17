@@ -89,7 +89,7 @@ impl Lane{
     use crate::Quote;
     fn signal()->Signal{
         let q=|bid,ask|Quote{bid,ask,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:1,received_ns:1,sequence:1};
-        Signal::new(Asset::Btc,q(50_101_000_000,50_102_000_000),q(50_000_000_000,50_001_000_000),1).unwrap()
+        Signal::new(Asset::Btc,q(50_113_000_000,50_114_000_000),q(50_000_000_000,50_001_000_000),1).unwrap()
     }
     fn pending()->Lane{let mut l=Lane::new(12).unwrap();l.pending=l.plan(signal(),Asset::Btc,"test-1",0);l}
     fn evidence(filled:i32)->OrderEvidence{OrderEvidence{id:"test-1".into(),product_id:12,side:Direction::Buy,size:5,filled,reduce_only:false,terminal:if filled==5{Terminal::Filled}else{Terminal::Cancelled}}}
