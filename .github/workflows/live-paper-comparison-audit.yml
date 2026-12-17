@@ -78,7 +78,7 @@ jobs:
                   row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
                   print("PERCENT_VARIANT_ASSET",json.dumps(row,separators=(",",":")))
           paper_trades=[]
-          for gap in (1667,):
+          for gap in (2222,):
               directory=native.parent/f"native-paper-{gap}"
               assert (directory/"active").is_file(), f"{gap} ppm paper lane inactive"
               daily={}
@@ -88,7 +88,7 @@ jobs:
                   if trade is None:
                       continue
                   asset=("BTC","ETH")[record["asset"]]
-                  if gap==1667:
+                  if gap==2222:
                       paper_trades.append({"asset":asset,"side":trade.get("side"),"entry_signal_id":trade.get("entry_signal_id"),
                           "exit_signal_id":trade.get("exit_signal_id"),"entry_at_ns":trade.get("entry_at"),"exit_at_ns":trade.get("exit_at"),
                           "entry_price":trade.get("entry"),"exit_price":trade.get("exit"),
@@ -154,7 +154,7 @@ jobs:
                   "live_exit_match":bool(trade.get("exit_signal_id") and trade.get("exit_signal_id") in exit_ids),
                   "paper_net_usd":trade.get("net_usd"),
                   "live_order_ids":[x.get("exchange_order_id") for x in ([live["execution_trace"].get("entry")] if live else []) + ((live or {}).get("execution_trace",{}).get("exit") or []) if x and x.get("exchange_order_id")]})
-          print("SIGNAL_CORRELATION",json.dumps({"gap_ppm":1667,"paper_closed_trades":len(paper_trades),
+          print("SIGNAL_CORRELATION",json.dumps({"gap_ppm":2222,"paper_closed_trades":len(paper_trades),
               "paper_trades_without_signal_id_legacy":paper_without_ids,
               "paper_trades_with_signal_id":len(paper_trades)-paper_without_ids,
               "live_trades_with_signal_id":len(live_by_entry),
