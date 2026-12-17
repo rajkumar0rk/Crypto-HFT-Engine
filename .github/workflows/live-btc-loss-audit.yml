@@ -149,6 +149,8 @@ jobs:
               improve=None if limit is None else ((limit-vwap) if side=="buy" else (vwap-limit))*qty*contract
               events.append({"oid":oid,"side":side,"reduce":bool(o.get("reduce_only")) or o["audit_stop"],
                   "stop":o["audit_stop"],"qty":qty,"vwap":vwap,"fee":fee,"created":timestamp_us(o["created_at"]),
+                  "exchange_created_at":o.get("created_at"),"exchange_updated_at":o.get("updated_at"),
+                  "exchange_filled_at":o.get("filled_at"),"exchange_cancelled_at":o.get("cancelled_at"),
                   "state":o.get("state"),"limit":limit,"improve":improve,"tif":o.get("time_in_force"),"fills":ff})
           events.sort(key=lambda x:x["created"])
           print("FILLED_ORDERS",len(events),flush=True)
@@ -157,7 +159,10 @@ jobs:
                   "side":e["side"],"reduce_only":e["reduce"],"lots":e["qty"],"vwap":fmt(e["vwap"]),
                   "commission_usd":fmt(e["fee"]),"limit_price":None if e["limit"] is None else fmt(e["limit"]),
                   "price_improvement_usd":None if e["improve"] is None else fmt(e["improve"]),
-                  "state":e["state"],"time_in_force":e["tif"],"fills":len(e["fills"]),"fill_times":[x["time"] for x in e["fills"]]},
+                  "exchange_order_id":e["oid"],"exchange_created_at":e["exchange_created_at"],
+                  "exchange_updated_at":e["exchange_updated_at"],"exchange_filled_at":e["exchange_filled_at"],
+                  "exchange_cancelled_at":e["exchange_cancelled_at"],"state":e["state"],"time_in_force":e["tif"],
+                  "fills":len(e["fills"]),"fill_times":[x["time"] for x in e["fills"]]},
                   separators=(",",":")),flush=True)
           trades=[]; current=None; warnings=[]
           for e in events:
