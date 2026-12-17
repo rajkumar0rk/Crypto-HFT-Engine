@@ -199,13 +199,13 @@ jobs:
               code,v=get("/v2/wallet/transactions","?page_size=50");rows=v.get("result") or []
               print("WALLET_TX_SCHEMA",json.dumps({"http":code,"success":v.get("success") is True,"count":len(rows),"has_more":bool((v.get("meta") or {}).get("after")),"rows":[{"keys":sorted(r.keys()),"type":r.get("transaction_type"),"amount":r.get("amount"),"asset":r.get("asset_symbol"),"created_at":r.get("created_at"),"product_match":r.get("product_id") in state["products"]} for r in rows[:25]]}))
               for asset,pid in zip(("BTC","ETH"),ids):
-              code,v=get("/v2/positions","?product_id="+str(pid));pos=v.get("result") or {}
-              print("CURRENT_POSITION",asset,json.dumps({"http":code,"success":v.get("success") is True,"size":pos.get("size")}))
-              code,v=get("/v2/positions/margined","?product_ids="+str(pid));rows=v.get("result") or []
-              print("CURRENT_MARGIN",asset,json.dumps({"http":code,"count":len(rows),"rows":[{"size":x.get("size"),"margin_mode":x.get("margin_mode"),"account_match":str(x.get("user_id"))==str(account),"product_match":str(x.get("product_id"))==str(pid)} for x in rows]}))
-              code,v=get("/v2/orders","?product_ids="+str(pid)+"&state=open,pending&page_size=50");rows=v.get("result") or []
-              print("CURRENT_ACTIVE_ORDERS",asset,json.dumps({"http":code,"count":len(rows),"rows":[{"size":x.get("size"),"state":x.get("state"),"reduce_only":x.get("reduce_only"),"stop_order_type":x.get("stop_order_type"),"account_match":str(x.get("user_id"))==str(account),"product_match":str(x.get("product_id"))==str(pid)} for x in rows]}))
-          for asset,lane in zip(("BTC","ETH"),state["state"]["demo"]):
+                  code,v=get("/v2/positions","?product_id="+str(pid));pos=v.get("result") or {}
+                  print("CURRENT_POSITION",asset,json.dumps({"http":code,"success":v.get("success") is True,"size":pos.get("size")}))
+                  code,v=get("/v2/positions/margined","?product_ids="+str(pid));rows=v.get("result") or []
+                  print("CURRENT_MARGIN",asset,json.dumps({"http":code,"count":len(rows),"rows":[{"size":x.get("size"),"margin_mode":x.get("margin_mode"),"account_match":str(x.get("user_id"))==str(account),"product_match":str(x.get("product_id"))==str(pid)} for x in rows]}))
+                  code,v=get("/v2/orders","?product_ids="+str(pid)+"&state=open,pending&page_size=50");rows=v.get("result") or []
+                  print("CURRENT_ACTIVE_ORDERS",asset,json.dumps({"http":code,"count":len(rows),"rows":[{"size":x.get("size"),"state":x.get("state"),"reduce_only":x.get("reduce_only"),"stop_order_type":x.get("stop_order_type"),"account_match":str(x.get("user_id"))==str(account),"product_match":str(x.get("product_id"))==str(pid)} for x in rows]}))
+              for asset,lane in zip(("BTC","ETH"),state["state"]["demo"]):
                   i=lane.get("pending")
                   if not i:continue
                   oid=i["id"];pid=i["product_id"]
