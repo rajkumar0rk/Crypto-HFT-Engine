@@ -32,7 +32,7 @@ jobs:
           cargo build --release --features live-orders --bin live-btc-execution
           mkdir package
           install -m 0600 target/release/live-btc-execution package/live-btc-execution
-          printf '%s\\n' "$GITHUB_SHA" > package/COMMIT
+          printf '%s\n' "$GITHUB_SHA" > package/COMMIT
           (cd package && sha256sum live-btc-execution COMMIT > SHA256SUMS)
           tar -czf live-btc-stopped-stage.tar.gz -C package .
       - name: Replace installed Live binary only while service is confirmed stopped
@@ -47,8 +47,8 @@ jobs:
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
-          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
           ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
@@ -133,7 +133,7 @@ jobs:
           install -m 0700 "$tmp/live-btc-execution" "$binary.new"
           test "$(sha256sum "$binary.new" | awk '{print $1}')" = "$new_hash"
           mv -f "$binary.new" "$binary"
-          printf '%s\\n' "$commit" > "$root/LIVE_BTC_DEPLOYED_COMMIT.tmp"
+          printf '%s\n' "$commit" > "$root/LIVE_BTC_DEPLOYED_COMMIT.tmp"
           mv -f "$root/LIVE_BTC_DEPLOYED_COMMIT.tmp" "$root/LIVE_BTC_DEPLOYED_COMMIT"
           test "$(systemctl --user show "$unit" -p ActiveState --value)" = inactive
           test "$(systemctl --user show "$unit" -p MainPID --value)" = 0
