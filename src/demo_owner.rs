@@ -1,7 +1,7 @@
 //! M9 bounded single-owner lifecycle. Production signal pairs and separate
 //! Demo executable BBO/mark are inputs. Network calls never run on the shared
 //! collector's hot path. No service or CLI activates this writer.
-use crate::{leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_store::DurableRuntime,
+use crate::{leadlag::{Action,Asset,Signal,MAX_AGE_NS,DEMO_ENTRY_GAP_PPM,DEMO_EXIT_GAP_QUARTER_PPM},leadlag_store::DurableRuntime,
     leadlag_runtime::DemoEvidence,demo_order::DemoQuote,demo_recovery::Reader,
     demo_writer::{DemoWriter,Submission},leadlag_execution::Outcome};
 use std::path::Path;
@@ -115,7 +115,7 @@ impl Owner{
 }
 fn idle_eligible(state:&DurableRuntime,markets:[Option<Market>;2],now:u64)->bool{
     state.runtime().demo.iter().all(|l|l.owned==0&&l.pending.is_none()&&!l.halted)&&
-        !markets.iter().enumerate().any(|(i,m)|m.is_some_and(|m|usable(m,ASSETS[i],now)&&m.signal.evaluate().flat!=Action::Hold))
+        !markets.iter().enumerate().any(|(i,m)|m.is_some_and(|m|usable(m,ASSETS[i],now)&&m.signal.evaluate_with_gaps(DEMO_ENTRY_GAP_PPM,DEMO_EXIT_GAP_QUARTER_PPM).flat!=Action::Hold))
 }
 async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:impl FnOnce()->[Option<Market>;2],id:&str,clock:impl Fn()->std::io::Result<u64>)->R<Cycle>{
         state.invalidate_recovery();
