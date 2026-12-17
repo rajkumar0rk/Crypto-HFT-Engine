@@ -44,15 +44,56 @@ impl HotPathMetrics{
         })
     }
 }
-fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared)->tokio::task::JoinHandle<(R<Value>,u64,u64)>{
+fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared)->tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>{
     let spawned=Instant::now();
     tokio::task::spawn_local(async move{
         let schedule_ns=spawned.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let post_started_ns=journal::utc_ns().unwrap_or_default();
         let started=Instant::now();
         let result=reader.post_ioc(&prepared).await;
         let elapsed_ns=started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        (result,schedule_ns,elapsed_ns)
+        let post_completed_ns=journal::utc_ns().unwrap_or(post_started_ns);
+        (result,schedule_ns,elapsed_ns,post_started_ns,post_completed_ns)
     })
+}
+#[derive(Clone,Debug,Default,Serialize,Deserialize)]
+struct ExecutionTrace{
+    #[serde(default)] schema:String,
+    #[serde(default)] source:String,
+    #[serde(default)] signal_id:Option<String>,
+    #[serde(default)] signal_observed_ns:Option<u64>,
+    #[serde(default)] admitted_ns:Option<u64>,
+    #[serde(default)] post_started_ns:Option<u64>,
+    #[serde(default)] post_completed_ns:Option<u64>,
+    #[serde(default)] exchange_ack_ns:Option<u64>,
+    #[serde(default)] terminal_ns:Option<u64>,
+    #[serde(default)] exchange_order_id:Option<u64>,
+    #[serde(default)] client_order_id:Option<String>,
+}
+impl ExecutionTrace{
+    fn strategy(signal:Signal,admitted_ns:u64,source:&str)->Self{
+        Self{schema:"leadlag-execution-trace-v1".into(),source:source.into(),
+            signal_id:Some(signal.trace_id()),signal_observed_ns:Some(signal.observed_ns),
+            admitted_ns:Some(admitted_ns),..Self::default()}
+    }
+    fn protective_stop(exchange_order_id:u64,at_ns:u64)->Self{
+        Self{schema:"leadlag-execution-trace-v1".into(),source:"exchange_protective_stop".into(),
+            signal_id:Some(format!("llb1-btc-stop-{exchange_order_id}")),
+            signal_observed_ns:Some(at_ns),admitted_ns:Some(at_ns),
+            exchange_order_id:Some(exchange_order_id),terminal_ns:Some(at_ns),..Self::default()}
+    }
+}
+#[derive(Clone,Debug,Serialize,Deserialize)]
+struct FillStamp{
+    fill_id:String,
+    created_at:String,
+    timestamp_ns:Option<u64>,
+    lots:i32,
+    price_e8:i64,
+}
+fn fill_stamps(fills:&[demo_reconcile::FillReceipt])->Vec<FillStamp>{
+    fills.iter().map(|f|FillStamp{fill_id:f.id.clone(),created_at:f.created_at.clone(),
+        timestamp_ns:crate::leadlag_trace::parse_timestamp_ns(&f.created_at),lots:f.lots,price_e8:f.price_e8}).collect()
 }
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
@@ -80,9 +121,15 @@ fn wallet_balance_config(v:&Value,account:u64,c:LiveConfig)->R<(i128,i64)>{
     Ok((b,avail.min(c.capital_micro)))
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
-struct Pending{intent:Intent,started_ns:u64,body:Value}
+struct Pending{
+    intent:Intent,started_ns:u64,body:Value,
+    #[serde(default)] trace:ExecutionTrace,
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
-struct Deferred{intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64}
+struct Deferred{
+    intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64,
+    #[serde(default)] trace:ExecutionTrace,
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
     #[serde(default)] config:LiveConfig,
@@ -101,6 +148,10 @@ struct State{
     #[serde(default)] deferred:Vec<Deferred>,
     // Preserve every partial exit receipt until the original entry is fully closed.
     #[serde(default)] exit_legs:Vec<Leg>,
+    #[serde(default)] entry_execution_trace:Option<ExecutionTrace>,
+    #[serde(default)] entry_fill_stamps:Vec<FillStamp>,
+    #[serde(default)] exit_execution_traces:Vec<ExecutionTrace>,
+    #[serde(default)] exit_fill_stamps:Vec<FillStamp>,
 }
 impl State{
     #[cfg(test)]
@@ -109,7 +160,8 @@ impl State{
         if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![]})
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
+            entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![]})
     }
     fn valid(&self)->bool{
         self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&
@@ -151,7 +203,8 @@ impl State{
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
         if prepared.intent.reduce_only{self.exit_requested=true;}
-        self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone()});
+        self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
+            trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
         Some(prepared)
     }
@@ -165,7 +218,8 @@ impl State{
         if self.pending.is_some()||p.intent.product_id!=self.pid||p.intent.size<=0||p.intent.size>self.config.lots||
            s.observed_ns<=self.last_signal_ns{return Err("duplicate or malformed live intent".into())}
         if p.intent.reduce_only{self.exit_requested=true;}
-        self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone()});self.last_signal_ns=s.observed_ns;Ok(())
+        self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone(),
+            trace:ExecutionTrace::strategy(s,now,"strategy_signal")});self.last_signal_ns=s.observed_ns;Ok(())
     }
     // Execution ownership depends on terminal IOC and independent position,
     // not availability of fee history. Zero fills still require a complete
@@ -180,7 +234,10 @@ impl State{
             if !zero_verified{return Err("zero fill not verified".into())}
         }else{
             if self.deferred.len()>=self.config.lots as usize+1{return Err("deferred accounting queue full".into())}
-            self.deferred.push(Deferred{intent:p.intent.clone(),receipt:e.clone(),started_ns:p.started_ns,confirmed_ns:now});
+            let mut trace=p.trace.clone();
+            trace.terminal_ns=Some(now);trace.exchange_order_id=Some(e.exchange_order_id);
+            trace.client_order_id=Some(p.intent.id.clone());
+            self.deferred.push(Deferred{intent:p.intent.clone(),receipt:e.clone(),started_ns:p.started_ns,confirmed_ns:now,trace});
             if p.intent.reduce_only{if actual==0{self.closed+=1;}}else{self.entries+=1;self.entry_started_ns=Some(p.started_ns);self.entry_exchange_id=Some(e.exchange_order_id);self.expected_stop_micro=stop_price_micro(&p.body["bracket_stop_loss_price"]);}
             self.posted_net_e8=None;
         }
@@ -213,7 +270,8 @@ impl State{
         let intent=Intent{id:cid,product_id:self.pid,side,size:self.owned.abs(),reduce_only:true,before:self.owned};
         let receipt=demo_reconcile::terminal_receipt(&evidence,&intent,self.account,Asset::Btc)?;
         if receipt.order.filled!=self.owned.abs()-actual.abs(){return Err("stop fill quantity not verified".into())}
-        self.pending=Some(Pending{intent,started_ns:start,body:json!({"source":"verified_exchange_stop","exchange_order_id":id})});
+        self.pending=Some(Pending{intent,started_ns:start,body:json!({"source":"verified_exchange_stop","exchange_order_id":id}),
+            trace:ExecutionTrace::protective_stop(id,now)});
         self.confirm(&receipt,actual,false,None,now)?;
         if actual!=0{self.stop_id=None;self.stop_verified=false;self.integrity_halted=true;}
         Ok(())
@@ -237,8 +295,9 @@ impl State{
         *self=n;Ok(())
     }
     fn account_front(&mut self,fills:&[demo_reconcile::FillReceipt])->R<()>{
-        let d=self.deferred.first().ok_or("no deferred receipt")?;
+        let d=self.deferred.first().cloned().ok_or("no deferred receipt")?;
         let l=Leg::from_receipts(&d.receipt.order,d.receipt.exchange_order_id,fills).ok_or("incomplete live fill receipts")?;
+        let stamps=fill_stamps(fills);
         if d.intent.reduce_only{
             let entry=self.entry.as_ref().ok_or("missing owned entry receipt")?;
             if l.product_id!=entry.product_id||l.side==entry.side||l.exchange_order_id==entry.exchange_order_id||
@@ -249,22 +308,45 @@ impl State{
             let lots=l.lots+self.exit_legs.iter().map(|x|x.lots).sum::<i32>();
             if lots>entry.lots{return Err("exit receipts exceed entry quantity".into())}
             self.exit_legs.push(l);
+            self.exit_execution_traces.push(d.trace.clone());
+            self.exit_fill_stamps.extend(stamps);
             if lots==entry.lots{
                 let mut value=0i128;let mut fees=entry.commission_e8;
                 for x in &self.exit_legs{
                     value=value.checked_add(x.price_times_lots_e8).ok_or("exit value overflow")?;
-                    fees=fees.checked_add(x.commission_e8).ok_or("exit fee overflow")?;
+                    fees=fees.checked_add(x.commission_e8).ok_or("commission overflow")?;
                 }
                 let delta=value.checked_sub(entry.price_times_lots_e8).ok_or("gross overflow")?;
                 let gross=if entry.side==Direction::Buy{delta}else{delta.checked_neg().ok_or("gross overflow")?}/1000;
                 let c=crate::demo_accounting::ClosedAccounting{gross_e8:gross,reported_commission_e8:fees,verified_gst_e8:None,verified_funding_e8:None,net_e8:None};
                 self.gross_e8=self.gross_e8.checked_add(c.gross_e8).ok_or("gross overflow")?;
                 self.commission_e8=self.commission_e8.checked_add(c.reported_commission_e8).ok_or("commission overflow")?;
-                self.last_trade=Some(serde_json::to_value(c)?);self.entry=None;self.exit_legs.clear();
+                let net_before_funding_tax=gross.checked_sub(fees).ok_or("net calculation overflow")?;
+                let mut trade=serde_json::to_value(c)?;
+                trade["net_before_funding_tax_e8"]=json!(net_before_funding_tax);
+                trade["net_before_funding_tax_usd"]=json!(net_before_funding_tax as f64/100_000_000.0);
+                trade["net_pnl_status"]=json!("gross_less_reported_commissions_only; GST_and_funding_not_verified");
+                trade["execution_trace"]=json!({
+                    "schema":"leadlag-execution-trace-v1",
+                    "entry":self.entry_execution_trace,
+                    "exit":self.exit_execution_traces,
+                    "entry_first_fill_ns":self.entry_fill_stamps.iter().filter_map(|x|x.timestamp_ns).min(),
+                    "entry_last_fill_ns":self.entry_fill_stamps.iter().filter_map(|x|x.timestamp_ns).max(),
+                    "exit_first_fill_ns":self.exit_fill_stamps.iter().filter_map(|x|x.timestamp_ns).min(),
+                    "exit_last_fill_ns":self.exit_fill_stamps.iter().filter_map(|x|x.timestamp_ns).max(),
+                    "entry_fill_timestamps":self.entry_fill_stamps,
+                    "exit_fill_timestamps":self.exit_fill_stamps
+                });
+                self.last_trade=Some(trade);
+                self.entry=None;self.exit_legs.clear();
+                self.entry_execution_trace=None;self.entry_fill_stamps.clear();
+                self.exit_execution_traces.clear();self.exit_fill_stamps.clear();
             }
         }else{
             if self.entry.is_some(){return Err("duplicate live position".into())}
             self.entry=Some(l);
+            self.entry_execution_trace=Some(d.trace.clone());
+            self.entry_fill_stamps=stamps;
         }
         self.deferred.remove(0);if !self.valid(){return Err("invalid deferred state".into())}Ok(())
     }
@@ -549,7 +631,7 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_ppm":crate::leadlag::ENTRY_GAP_PPM,"entry_gap_pct":0.1667,"exit_gap_quarter_ppm":crate::leadlag::EXIT_GAP_QUARTER_PPM,"exit_gap_pct":0.041675,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
-       "owned_lots":s.owned,"pending":s.pending.is_some(),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
+       "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
 // Same cooldown/check policy as Demo, using Live's own durable receipt
 // recovery and account evidence. Restricts new entries only; never delays a
@@ -595,7 +677,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     // POST and terminal/position verification are independent local tasks.
     // The owner loop keeps sampling exit signals while either task is in flight.
-    let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,u64,u64)>>=None;
+    let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>>=None;
+    let mut post_timing:Option<(u64,u64,bool)>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut exit_latch_pending=false;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
@@ -635,10 +718,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             // the POST task returns, always reconcile the durable client id.
             if post_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=post_task.take().unwrap();
-                let (post_result,schedule_ns,elapsed_ns)=h.await?;
+                let (post_result,schedule_ns,elapsed_ns,post_started_ns,post_completed_ns)=h.await?;
                 hot_path.post_task_schedule_ns=Some(schedule_ns);
                 hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
                 hot_path.post_success=Some(post_result.is_ok());
+                post_timing=Some((post_started_ns,post_completed_ns,post_result.is_ok()));
                 last_reconcile=Instant::now()-Duration::from_millis(500);
             }
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
@@ -660,6 +744,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
                 let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
+                if let (Some((post_started_ns,post_completed_ns,post_ok)),Some(pending))=(post_timing.take(),candidate.pending.as_mut()){
+                    pending.trace.post_started_ns=(post_started_ns>0).then_some(post_started_ns);
+                    pending.trace.post_completed_ns=(post_completed_ns>0).then_some(post_completed_ns);
+                    pending.trace.exchange_ack_ns=(post_ok&&post_completed_ns>0).then_some(post_completed_ns);
+                }
                 reconcile_task=Some(tokio::task::spawn_local(async move{
                     reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
                 }));

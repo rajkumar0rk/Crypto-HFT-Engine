@@ -15,11 +15,17 @@ pub struct Mark{pub at:u64,pub price:i64}
 pub struct Position{
     pub side:Side,pub entry:i64,pub at:u64,pub margin:i128,pub fee:i128,pub funding:i128,
     pub funding_complete:bool,pub due:u64,pub interval:u64,pub pending_exit:bool,
+    #[serde(default)] pub entry_signal_key:u64,
+    #[serde(default)] pub entry_signal_ns:u64,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 pub struct Trade{
     pub side:Side,pub entry:i64,pub exit:i64,pub entry_at:u64,pub exit_at:u64,
     pub gross_micro:i128,pub fees_micro:i128,pub funding_micro:Option<i128>,pub net_micro:Option<i128>,pub risk_exit:bool,
+    #[serde(default)] pub entry_signal_id:Option<String>,
+    #[serde(default)] pub exit_signal_id:Option<String>,
+    #[serde(default)] pub entry_signal_ns:Option<u64>,
+    #[serde(default)] pub exit_signal_ns:Option<u64>,
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 pub struct Lane{
@@ -77,8 +83,12 @@ impl Lane{
         let action=signal.filter(|s|s.asset==asset&&Signal::new(asset,s.binance,s.delta,now).is_some()).map(|s|s.evaluate().for_position(self.position.as_ref().map(|p|p.side))).unwrap_or(Action::Hold);
         self.step_action(asset,now,action,delta,terms,funding,mark)
     }
-    // Shared runtime supplies a freshly evaluated decision; avoid recomputing the thresholds.
+    // Compatibility path for callers without a signal-correlation context.
     pub(crate) fn step_action(&mut self,asset:Asset,now:u64,action:Action,delta:Option<Quote>,terms:Option<Terms>,funding:Option<Funding>,mark:Option<Mark>)->Option<Trade>{
+        self.step_action_traced(asset,now,action,delta,terms,funding,mark,0,0)
+    }
+    // Shared runtime supplies the exact synchronized signal that produced the action.
+    pub(crate) fn step_action_traced(&mut self,asset:Asset,now:u64,action:Action,delta:Option<Quote>,terms:Option<Terms>,funding:Option<Funding>,mark:Option<Mark>,signal_key:u64,signal_ns:u64)->Option<Trade>{
         if now<self.last_ns{self.halted=true;return None}self.last_ns=now;
         self.settle(asset,now,funding,mark);
         let t=terms.filter(|t|valid_terms(*t,now));
@@ -103,7 +113,10 @@ impl Lane{
             self.closed+=1;
             if let Some(n)=net{self.known_net_micro+=n;self.wins+=u64::from(n>0);}else{self.unknown_trades+=1;self.halted=true;}
             if self.cash_micro.is_none_or(|c|c<=0){self.halted=true;}
-            return Some(Trade{side:p.side,entry:p.entry,exit,entry_at:p.at,exit_at:now,gross_micro:gross,fees_micro:fees,funding_micro:p.funding_complete.then_some(p.funding),net_micro:net,risk_exit:p.pending_exit});
+            return Some(Trade{side:p.side,entry:p.entry,exit,entry_at:p.at,exit_at:now,gross_micro:gross,fees_micro:fees,funding_micro:p.funding_complete.then_some(p.funding),net_micro:net,risk_exit:p.pending_exit,
+                entry_signal_id:(p.entry_signal_key!=0).then(||Signal::trace_id_from_key(asset,p.entry_signal_key)),
+                exit_signal_id:(signal_key!=0).then(||Signal::trace_id_from_key(asset,signal_key)),
+                entry_signal_ns:(p.entry_signal_ns!=0).then_some(p.entry_signal_ns),exit_signal_ns:(signal_ns!=0).then_some(signal_ns)});
         }
         if self.halted{return None}
         let t=t?;let _=m?;let f=funding.filter(|f|valid_funding(*f,now))?;
@@ -111,7 +124,8 @@ impl Lane{
         let entry=fill(delta?,side,now)?;
         let n=notional(asset,entry);let margin=(n+9)/10;let entry_fee=fee(asset,entry,t.taker_gst_ppm);
         if n>t.max_notional_micro as i128||margin+entry_fee>CAPITAL||self.cash_micro?<margin+entry_fee{return None}
-        self.position=Some(Position{side,entry,at:now,margin,fee:entry_fee,funding:0,funding_complete:true,due:f.due,interval:f.interval,pending_exit:false});
+        self.position=Some(Position{side,entry,at:now,margin,fee:entry_fee,funding:0,funding_complete:true,due:f.due,interval:f.interval,pending_exit:false,
+            entry_signal_key:signal_key,entry_signal_ns:signal_ns});
         self.entries+=1;None
     }
 }

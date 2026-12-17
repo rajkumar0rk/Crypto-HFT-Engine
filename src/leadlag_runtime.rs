@@ -35,7 +35,8 @@ impl Runtime{
         let decisions=self.shared.update(a,v,q,now,self.paper[i].position.as_ref().map(|p|p.side),self.demo[i].position());
         self.signal[i]=decisions.map(|d|(d.signal,d.rules));
         let action=decisions.map(|d|if let Some(gap)=gap_ppm{d.signal.evaluate_percent_paper(gap).for_position(self.paper[i].position.as_ref().map(|p|p.side))}else{d.paper}).unwrap_or(Action::Hold);
-        self.paper[i].step_action(a,now,action,self.shared.quote(a,Venue::Delta,now),p.terms,p.funding,p.mark)
+        let (signal_key,signal_ns)=decisions.map(|d|(d.signal.trace_key(),d.signal.observed_ns)).unwrap_or_default();
+        self.paper[i].step_action_traced(a,now,action,self.shared.quote(a,Venue::Delta,now),p.terms,p.funding,p.mark,signal_key,signal_ns)
     }
     /// Decode the collector's raw BTC/ETH Level-1 frames once, including gaps.
     /// No new production WebSocket connections. No disk or network on this path.
