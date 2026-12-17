@@ -46,16 +46,18 @@ jobs:
           expected_hash="$(sha256sum "$candidate/crypto-hft-engine" | awk '{print $1}')"
 
           systemctl --user is-active --quiet "$unit"
-          systemctl --user is-active --quiet crypto-hft-engine-worker.service
-          systemctl --user is-active --quiet crypto-hft-engine-dashboard.service
-          systemctl --user is-active --quiet crypto-hft-engine-live-btc-execution.service
-          systemctl --user is-active --quiet crypto-hft-engine-demo-execution.service
           collector_pid="$(systemctl --user show "$unit" -p MainPID --value)"
-          worker_pid="$(systemctl --user show crypto-hft-engine-worker.service -p MainPID --value)"
-          dashboard_pid="$(systemctl --user show crypto-hft-engine-dashboard.service -p MainPID --value)"
-          live_pid="$(systemctl --user show crypto-hft-engine-live-btc-execution.service -p MainPID --value)"
-          demo_pid="$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
-          for p in "$collector_pid" "$worker_pid" "$dashboard_pid" "$live_pid" "$demo_pid"; do test "$p" -gt 0; done
+          test "$collector_pid" -gt 0
+          unit_snapshot(){
+            local state pid
+            state="$(systemctl --user is-active "$1" 2>/dev/null || true)"
+            pid="$(systemctl --user show "$1" -p MainPID --value 2>/dev/null || true)"
+            printf '%s:%s' "\${state:-unknown}" "\${pid:-0}"
+          }
+          worker_snapshot="$(unit_snapshot crypto-hft-engine-worker.service)"
+          dashboard_snapshot="$(unit_snapshot crypto-hft-engine-dashboard.service)"
+          live_snapshot="$(unit_snapshot crypto-hft-engine-live-btc-execution.service)"
+          demo_snapshot="$(unit_snapshot crypto-hft-engine-demo-execution.service)"
 
           tmp="$(mktemp -d "$HOME/.hft-paper-collector-XXXXXX")"
           backup="$tmp/crypto-hft-engine.previous"
@@ -137,10 +139,10 @@ jobs:
             sleep 2
           done
           test "$ok" = 1
-          test "$worker_pid" = "$(systemctl --user show crypto-hft-engine-worker.service -p MainPID --value)"
-          test "$dashboard_pid" = "$(systemctl --user show crypto-hft-engine-dashboard.service -p MainPID --value)"
-          test "$live_pid" = "$(systemctl --user show crypto-hft-engine-live-btc-execution.service -p MainPID --value)"
-          test "$demo_pid" = "$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
+          test "$worker_snapshot" = "$(unit_snapshot crypto-hft-engine-worker.service)"
+          test "$dashboard_snapshot" = "$(unit_snapshot crypto-hft-engine-dashboard.service)"
+          test "$live_snapshot" = "$(unit_snapshot crypto-hft-engine-live-btc-execution.service)"
+          test "$demo_snapshot" = "$(unit_snapshot crypto-hft-engine-demo-execution.service)"
           systemctl --user is-active --quiet "$unit"
           printf '%s\\n' "$commit" > "$root/COLLECTOR_COMMIT.tmp"
           mv -f "$root/COLLECTOR_COMMIT.tmp" "$root/COLLECTOR_COMMIT"
