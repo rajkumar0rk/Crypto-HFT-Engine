@@ -277,8 +277,8 @@ mod trace_id_tests{
     #[test]fn signal_trace_id_is_stable_and_quote_pair_specific(){
         let b=q(50_100,50_101,100,7);let d=q(50_000,50_001,101,8);
         let a=Signal::new(Asset::Btc,b,d,200).unwrap();
-        let same=Signal::new(Asset::Btc,Quote{received_ns:9_000,..b},Quote{received_ns:10_000,..d},500).unwrap();
-        let changed=Signal::new(Asset::Btc,q(50_100,50_101,100,9),d,500).unwrap();
+        let same=Signal::new(Asset::Btc,Quote{received_ns:9_000,..b},Quote{received_ns:10_000,..d},20_000).unwrap();
+        let changed=Signal::new(Asset::Btc,q(50_100,50_101,100,9),d,20_000).unwrap();
         assert_eq!(a.trace_id(),same.trace_id(),"local receive clocks must not change the exchange signal ID");
         assert_ne!(a.trace_id(),changed.trace_id());
         assert!(a.trace_id().starts_with("llb1-btc-"));
