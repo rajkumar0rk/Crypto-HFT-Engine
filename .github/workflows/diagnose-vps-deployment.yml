@@ -77,7 +77,22 @@ jobs:
                   elif name.endswith("live-btc.json"):
                       print("STATUS",name,json.dumps({k:s.get(k) for k in ("mode","state","updated_ms","orders_enabled","owned_lots","pending","integrity_halted")},separators=(",",":")))
                   else:
-                      print("STATUS",name,json.dumps({k:s.get(k) for k in ("mode","state","updated_ns","orders_enabled","lanes")},separators=(",",":")))
+                      print("STATUS",name,json.dumps({
+                          "mode":s.get("mode"),"state":s.get("state"),"updated_ns":s.get("updated_ns"),
+                          "orders_enabled":s.get("orders_enabled"),"write_armed":s.get("write_armed"),
+                          "private_ws_authenticated":s.get("private_ws_authenticated"),
+                          "private_ws_ready":s.get("private_ws_ready"),
+                          "private_ws_notification_transport_ready":s.get("private_ws_notification_transport_ready"),
+                          "rest_order_baseline_verified":s.get("rest_order_baseline_verified"),
+                          "hybrid_order_baseline_verified":s.get("hybrid_order_baseline_verified"),
+                          "ws_order_state_matched":s.get("ws_order_state_matched"),
+                          "private_ws_diagnostic":s.get("private_ws_diagnostic"),"diagnostic":s.get("diagnostic"),
+                          "lanes":[{"asset":x.get("asset"),"orders_enabled":x.get("orders_enabled"),
+                                    "owned_lots":x.get("owned_lots"),"pending":x.get("pending"),
+                                    "halted":x.get("halted"),"product_startup_ready":x.get("product_startup_ready"),
+                                    "exchange_trading_status":x.get("exchange_trading_status")} for x in s.get("lanes",[])],
+                          "execution_pipeline":s.get("execution_pipeline",{}).get("local_order_path",{})
+                      },separators=(",",":")))
               except Exception as e:
                   print("STATUS",name,"parse_error",type(e).__name__)
           PY
