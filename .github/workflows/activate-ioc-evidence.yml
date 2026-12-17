@@ -50,3 +50,6 @@ jobs:
 
 # Queue explicit guarded activation after the separate binary-install workflow.
 # Final Demo-first verification after the shared IOC writer and receipt guards were aligned.
+
+# Demo threshold deployment queue marker.
+# Demo-only thresholds: entry 1250 ppm; exact quarter exit 1250 ppm.
