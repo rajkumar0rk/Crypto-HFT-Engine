@@ -42,7 +42,7 @@ jobs:
           collector=crypto-hft-engine-collector.service
           binary="$root/bin/live-btc-execution"
           snapshot="$root/public/live-btc.json"
-          commit=9d225ab3d126f48ffad24b6e3e44850fa3c47670
+          commit=901c8e717077ecdf8f2f6753d8371800bd8c81bc
           candidate="$root/staged-live-btc/$commit"
           test -f "$candidate/live-btc-execution"
           test "$(cat "$candidate/COMMIT")" = "$commit"
@@ -62,7 +62,9 @@ jobs:
           echo "OLD_RUNNING_BINARY_SHA256=$old_running_hash"
           echo "NEW_INSTALLED_BINARY_SHA256=$installed_hash"
 
-          # Restart only from a fresh, flat, idle, order-disabled snapshot.
+          # Restart only from a fresh, reconciled flat state. The owner's
+          # orders_enabled flag means "admission permitted", not "order active";
+          # pending/in-flight and owned-lot fields are the actual safety gates.
           python3 - "$old_pid" "$snapshot" <<'PY'
           import json,sys,time
           pid,path=sys.argv[1:]
@@ -72,16 +74,24 @@ jobs:
           age=time.time()*1000-float(s["updated_ms"])
           assert flags==["HFT_LIVE_WRITE=YES"], f"unexpected live-write flag: {flags}"
           assert s.get("mode")=="live_btc_execution"
+          assert s.get("state")=="waiting_for_signal"
           assert 0 <= age < 10000, f"stale runtime snapshot: {age:.0f}ms"
-          assert s.get("orders_enabled") is False, "live orders are not disabled before activation"
+          assert s.get("account_preflight_verified") is True
+          assert s.get("restart_recovery_verified") is True
+          assert s.get("restart_recovery_checks",0)>=3
+          assert s.get("orders_enabled") is True
           assert s.get("owned_lots")==0, "local journal reports an open position"
           assert s.get("pending") is False, "pending order exists"
+          assert s.get("deferred_accounting")==0, "deferred accounting remains"
           assert s.get("post_submission_in_flight") is False
           assert s.get("intent_persistence_in_flight") is False
           assert s.get("post_verification_in_flight") is False
           assert s.get("integrity_halted") is False
+          assert s.get("daily_loss_halted") is False
           print("PRE_RESTART_SAFETY_GATE=PASS")
           print("PRE_RESTART_SNAPSHOT_AGE_MS="+str(round(age)))
+          print("PRE_RESTART_ACCOUNT_PREFLIGHT=PASS")
+          print("PRE_RESTART_RECOVERY_CHECKS="+str(s.get("restart_recovery_checks")))
           PY
           old_updated="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["updated_ms"])' "$snapshot")"
 
