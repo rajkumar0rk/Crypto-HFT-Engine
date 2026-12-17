@@ -104,9 +104,9 @@ pub fn benchmark(n:u64){
     #[test]fn btc_thresholds_and_independent_positions(){
         let mut s=Shared::default();
         assert!(s.update(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,1)),1,None,None).is_none());
-        let x=s.update(Asset::Btc,Venue::Binance,Some(q(50_101_000_000,50_102_000_000,2)),2,None,Some(Side::Short)).unwrap();
+        let x=s.update(Asset::Btc,Venue::Binance,Some(q(50_113_000_000,50_114_000_000,2)),2,None,Some(Side::Short)).unwrap();
         assert_eq!((x.paper,x.demo),(Action::OpenLong,Action::CloseShort));
-        let x=s.update(Asset::Btc,Venue::Binance,Some(q(49_899_000_000,49_900_000_000,3)),3,None,Some(Side::Long)).unwrap();
+        let x=s.update(Asset::Btc,Venue::Binance,Some(q(49_887_000_000,49_888_000_000,3)),3,None,Some(Side::Long)).unwrap();
         assert_eq!((x.paper,x.demo),(Action::OpenShort,Action::CloseLong));
     }
     #[test]fn percentage_paper_exact_boundaries_all_gaps_both_assets(){
@@ -254,7 +254,7 @@ impl Observer{
     #[test]fn raw_eth_and_gap_are_independent(){
         let mut o=Observer::default();let t=1_775_000_000_000_000_000u64;
         o.observe(0,t,br#"{"type":"ob_l1","sy":"ETHUSD","bp":"2000","ap":"2000","bs":"5","as":"5","ts":1775000000000000}"#,t);
-        o.observe(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2003.334","a":"2003.334","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":1}}"#,t);
+        o.observe(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2004.5","a":"2004.5","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":1}}"#,t);
         let report=o.report(t);
         assert_eq!(report["assets"][0]["fresh"],false);
         assert_eq!(report["assets"][1]["fresh"],true);
