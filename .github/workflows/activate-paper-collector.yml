@@ -1,0 +1,149 @@
+name: Activate staged Lead-Lag Paper collector
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/activate-paper-collector.yml']
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  activate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - name: Restart collector from the staged, checksummed binary
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- 901c8e717077ecdf8f2f6753d8371800bd8c81bc" <<'REMOTE'
+          set -Eeuo pipefail
+          umask 077
+          commit="$1"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-collector.service
+          binary="$root/bin/crypto-hft-engine"
+          candidate="$root/staged-crypto-hft-engine/$commit"
+          test -x "$binary"
+          test -x "$candidate/crypto-hft-engine"
+          test "$(cat "$candidate/COMMIT")" = "$commit"
+          (cd "$candidate" && sha256sum -c SHA256SUMS)
+          expected_hash="$(sha256sum "$candidate/crypto-hft-engine" | awk '{print $1}')"
+
+          systemctl --user is-active --quiet "$unit"
+          systemctl --user is-active --quiet crypto-hft-engine-worker.service
+          systemctl --user is-active --quiet crypto-hft-engine-dashboard.service
+          systemctl --user is-active --quiet crypto-hft-engine-live-btc-execution.service
+          systemctl --user is-active --quiet crypto-hft-engine-demo-execution.service
+          collector_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          worker_pid="$(systemctl --user show crypto-hft-engine-worker.service -p MainPID --value)"
+          dashboard_pid="$(systemctl --user show crypto-hft-engine-dashboard.service -p MainPID --value)"
+          live_pid="$(systemctl --user show crypto-hft-engine-live-btc-execution.service -p MainPID --value)"
+          demo_pid="$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
+          for p in "$collector_pid" "$worker_pid" "$dashboard_pid" "$live_pid" "$demo_pid"; do test "$p" -gt 0; done
+
+          tmp="$(mktemp -d "$HOME/.hft-paper-collector-XXXXXX")"
+          backup="$tmp/crypto-hft-engine.previous"
+          before="$tmp/paper-before.json"
+          cp -a "$binary" "$backup"
+          python3 - "$root/public/status.json" "$before" <<'PY'
+          import json,sys,time
+          source,dest=sys.argv[1:]
+          s=json.load(open(source))
+          age=time.time()*1000-float(s["updated_ms"])
+          assert s.get("state")=="running" and 0<=age<20000
+          p=s["native_leadlag"]["paper_shadow"]
+          assert p["authoritative"] is True and p["journal_failed"] is False and p["orders_enabled"] is False
+          rows=p["assets"]
+          assert {x["asset"] for x in rows}=={"BTC","ETH"}
+          json.dump({"events":s.get("events"),"assets":{
+              x["asset"]:{"entries":x["entries"],"closed":x["closed"],"position":x.get("position")}
+              for x in rows}},open(dest,"w"))
+          print("PAPER_STATE_BEFORE_RESTART_VERIFIED",json.dumps(json.load(open(dest)),separators=(",",":")))
+          PY
+
+          changed=0
+          verified=0
+          cleanup(){
+            rc=$?
+            if test "$changed" = 1 && test "$verified" != 1; then
+              set +e
+              systemctl --user stop "$unit"
+              install -m 0755 "$backup" "$binary.rollback" &&
+                mv -f "$binary.rollback" "$binary"
+              rollback_rc=$?
+              if test "$rollback_rc" = 0; then
+                systemctl --user start "$unit"
+                echo "PAPER_COLLECTOR_BINARY_ROLLBACK_ATTEMPTED"
+              else
+                echo "PAPER_COLLECTOR_ROLLBACK_FAILED; SERVICE LEFT STOPPED" >&2
+              fi
+            fi
+            rm -rf "$tmp"
+            exit "$rc"
+          }
+          trap cleanup EXIT
+
+          install -m 0755 "$candidate/crypto-hft-engine" "$binary.new"
+          test "$(sha256sum "$binary.new" | awk '{print $1}')" = "$expected_hash"
+          mv -f "$binary.new" "$binary"
+          changed=1
+          systemctl --user restart "$unit"
+          new_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          test "$new_pid" -gt 0 && test "$new_pid" != "$collector_pid"
+          test "$(sha256sum "/proc/$new_pid/exe" | awk '{print $1}')" = "$expected_hash"
+
+          ok=0
+          for n in $(seq 1 30); do
+            if python3 - "$root/public/status.json" "$before" <<'PY'
+          import json,sys,time
+          s=json.load(open(sys.argv[1]));old=json.load(open(sys.argv[2]))
+          age=time.time()*1000-float(s["updated_ms"])
+          assert s.get("state")=="running" and 0<=age<10000
+          p=s["native_leadlag"]["paper_shadow"]
+          assert p["authoritative"] is True and p["journal_failed"] is False and p["orders_enabled"] is False
+          rows={x["asset"]:x for x in p["assets"]}
+          assert set(rows)=={"BTC","ETH"}
+          for asset,prior in old["assets"].items():
+              current=rows[asset]
+              assert current["entries"]>=prior["entries"] and current["closed"]>=prior["closed"],asset
+              before_pos=prior["position"];after_pos=current.get("position")
+              if before_pos is not None and after_pos is not None:
+                  assert before_pos["side"]==after_pos["side"] and before_pos["entry"]==after_pos["entry"],asset
+              elif before_pos is not None:
+                  assert current["closed"]>prior["closed"],asset
+          print("PAPER_COLLECTOR_RESTART_STATE_VERIFIED",json.dumps({
+              "events":s.get("events"),
+              "assets":[{"asset":x["asset"],"entries":x["entries"],"closed":x["closed"],
+                         "position":x.get("position") is not None} for x in p["assets"]]
+          },separators=(",",":")))
+          PY
+            then ok=1; break; fi
+            sleep 2
+          done
+          test "$ok" = 1
+          test "$worker_pid" = "$(systemctl --user show crypto-hft-engine-worker.service -p MainPID --value)"
+          test "$dashboard_pid" = "$(systemctl --user show crypto-hft-engine-dashboard.service -p MainPID --value)"
+          test "$live_pid" = "$(systemctl --user show crypto-hft-engine-live-btc-execution.service -p MainPID --value)"
+          test "$demo_pid" = "$(systemctl --user show crypto-hft-engine-demo-execution.service -p MainPID --value)"
+          systemctl --user is-active --quiet "$unit"
+          printf '%s\\n' "$commit" > "$root/COLLECTOR_COMMIT.tmp"
+          mv -f "$root/COLLECTOR_COMMIT.tmp" "$root/COLLECTOR_COMMIT"
+          verified=1
+          echo "PAPER_COLLECTOR_DEPLOYED_AND_RESTARTED $commit"
+          REMOTE
