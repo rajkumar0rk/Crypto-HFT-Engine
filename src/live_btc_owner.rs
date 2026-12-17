@@ -1215,7 +1215,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
         let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let p=s.admit(sig,t,product,10_000_000).unwrap();s.begin(&p,sig,t).unwrap();
-        let terminal=|i:&Intent,id:u64,side:&str|demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":i.id,"side":side,"size":1,"unfilled_size":0,"reduce_only":i.reduce_only,"state":"closed"}}),i,42,Asset::Btc).unwrap();
+        let terminal=|i:&Intent,id:u64,side:&str|demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":i.id,"side":side,"size":1,"unfilled_size":0,"reduce_only":i.reduce_only,"order_type":"market_order","time_in_force":if i.reduce_only{"ioc"}else{"gtc"},"state":"closed"}}),i,42,Asset::Btc).unwrap();
         let receipt=terminal(&p.intent,123,"buy");
         let fill=|id:&str,price:i64|demo_reconcile::FillReceipt{id:id.into(),lots:1,price_e8:price,commission_e8:3_000_000,created_at:"2026-04-01T00:00:00Z".into()};
         assert!(s.resolve(&receipt,1,&[],true).is_err());
@@ -1246,7 +1246,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         stop["result"]["id"]=json!(457);assert!(s.recover_stop(&stop,t).is_err());
         stop["result"]["id"]=json!(456);
         let mut race=s.clone();race.begin(&exit,sig,t).unwrap();
-        let cancelled=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":124,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":exit.intent.id,"side":"sell","size":1,"unfilled_size":1,"reduce_only":true,"state":"cancelled"}}),&exit.intent,42,Asset::Btc).unwrap();
+        let cancelled=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":124,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":exit.intent.id,"side":"sell","size":1,"unfilled_size":1,"reduce_only":true,"order_type":"market_order","time_in_force":"ioc","state":"cancelled"}}),&exit.intent,42,Asset::Btc).unwrap();
         race.recover_stop_race(&cancelled,&stop,t).unwrap();assert_eq!(race.closed,1);assert_eq!(race.owned,0);
         s.recover_stop(&stop,t).unwrap();
         assert_eq!(s.owned,0);assert_eq!(s.closed,1);assert_eq!(s.deferred.len(),2);
