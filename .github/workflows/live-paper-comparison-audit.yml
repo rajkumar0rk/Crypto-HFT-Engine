@@ -74,5 +74,31 @@ jobs:
                   row["known_net_usd"]=None if row["known_net_micro"] is None else row["known_net_micro"]/1e6
                   row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
                   print("PERCENT_VARIANT_ASSET",json.dumps(row,separators=(",",":")))
+          for gap in (1667,):
+              directory=native.parent/f"native-paper-{gap}"
+              assert (directory/"active").is_file(), f"{gap} ppm paper lane inactive"
+              daily={}
+              for path in sorted(directory.glob("*.paper.json")):
+                  record=json.loads(path.read_text())
+                  trade=record.get("trade")
+                  if trade is None:
+                      continue
+                  asset=("BTC","ETH")[record["asset"]]
+                  day=datetime.datetime.fromtimestamp(trade["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).date().isoformat()
+                  row=daily.setdefault((asset,day),{"closed":0,"wins":0,"losses":0,"gross_micro":0,"fees_micro":0,"net_micro":0,"unknown_net":0})
+                  row["closed"]+=1
+                  row["gross_micro"]+=trade["gross_micro"]
+                  row["fees_micro"]+=trade["fees_micro"]
+                  if trade.get("net_micro") is None:
+                      row["unknown_net"]+=1
+                  else:
+                      row["net_micro"]+=trade["net_micro"]
+                      row["wins"]+=int(trade["net_micro"]>0)
+                      row["losses"]+=int(trade["net_micro"]<0)
+              for (asset,day),row in sorted(daily.items()):
+                  summary={"gap_ppm":gap,"entry_pct":gap/10000,"exit_pct":gap/40000,"asset":asset,"entry_day_ist":day,
+                      "closed":row["closed"],"wins":row["wins"],"losses":row["losses"],"unknown_net":row["unknown_net"],
+                      "gross_usd":row["gross_micro"]/1e6,"fees_usd":row["fees_micro"]/1e6,"net_usd":row["net_micro"]/1e6}
+                  print("PERCENT_VARIANT_DAY",json.dumps(summary,separators=(",",":")))
           PY
           REMOTE
