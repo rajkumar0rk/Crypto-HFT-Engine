@@ -1,5 +1,4 @@
 name: Restart Demo execution service (Demo only)
-# Explicit restart request for the installed Demo percentage-gap build.
 on:
   push:
     branches: [main]
@@ -12,14 +11,15 @@ concurrency:
 jobs:
   restart-demo:
     runs-on: ubuntu-22.04
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
-      - name: Restart existing Demo execution service only
+      - name: Restart Demo only after flat and healthy preflight
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
           VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
           VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
         run: |
           set -euo pipefail
           umask 077
@@ -28,22 +28,138 @@ jobs:
           printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
           printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
-          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
           set -Eeuo pipefail
+          umask 077
           [[ "$(hostname -s)" == delta-demo-trading && "$(uname -m)" == x86_64 ]]
           root="$HOME/.local/share/crypto-hft-engine"
           unit=crypto-hft-engine-demo-execution.service
-          [[ -x "$root/bin/demo-execution" && -x "$root/bin/demo-market-monitor" ]]
+          monitor=crypto-hft-engine-demo-market-monitor.service
+          collector=crypto-hft-engine-collector.service
+          live=crypto-hft-engine-live-btc-execution.service
+          binary="$root/bin/demo-execution"
+          snapshot="$root/data/demo-execution-status.json"
+          market="$root/data/demo-public-market.json"
+          journal="$root/data/demo-execution-journal"
+          [[ -x "$binary" && -x "$root/bin/demo-market-monitor" ]]
           [[ -f "$HOME/.config/systemd/user/$unit" && -f "$HOME/.config/crypto-hft-engine/demo.env" ]]
-          systemctl --user is-active --quiet crypto-hft-engine-demo-market-monitor.service
+          [[ "$(cat "$root/DEMO_EXECUTION_COMMIT")" == "e49727cb0991a9c91852b7ccf1e9a8b98860e7f5" ]]
+          systemctl --user is-active --quiet "$monitor"
+          systemctl --user is-active --quiet "$collector"
+          systemctl --user is-active --quiet "$live"
           systemctl --user is-active --quiet "$unit"
+          old_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          monitor_pid="$(systemctl --user show "$monitor" -p MainPID --value)"
+          collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
+          live_pid="$(systemctl --user show "$live" -p MainPID --value)"
+          for p in "$old_pid" "$monitor_pid" "$collector_pid" "$live_pid"; do [[ "$p" =~ ^[1-9][0-9]*$ ]]; done
+          new_binary_hash="$(sha256sum "$binary" | awk '{print $1}')"
+          python3 - "$old_pid" "$journal" <<'PY'
+          import pathlib,sys
+          pid,raw=sys.argv[1:]
+          env={}
+          for x in pathlib.Path("/proc/"+pid+"/environ").read_bytes().split(b"\0"):
+              if b"=" in x:
+                  k,v=x.split(b"=",1);env[k.decode()]=v.decode(errors="replace")
+          assert env.get("HFT_DEMO_WRITE")=="YES"
+          assert env.get("DELTA_BASE_URL","").rstrip("/")=="https://api.india.delta.exchange"
+          marker=pathlib.Path(raw)/"ram-first-session.pending"
+          if marker.exists():
+              assert env.get("HFT_DEMO_RAM_FIRST")=="YES"
+              assert env.get("HFT_DEMO_RAM_AUTO_RECOVER")=="YES"
+          print("DEMO_WRITE_AND_RECOVERY_ENV=PASS")
+          PY
+          python3 - "$snapshot" "$market" <<'PY'
+          import json,sys,time
+          p=json.load(open(sys.argv[1]));m=json.load(open(sys.argv[2]))
+          now=time.time_ns()
+          age=(now-int(p["updated_ns"]))/1e6
+          assert p.get("mode")=="demo_execution" and 0<=age<10000
+          assert p.get("state")=="ready_no_intent"
+          assert p.get("write_armed") is True and p.get("orders_enabled") is True
+          assert p.get("private_ws_authenticated") is True and p.get("private_ws_ready") is True
+          assert p.get("rest_order_baseline_verified") is True and p.get("hybrid_order_baseline_verified") is True
+          assert p.get("ws_order_state_matched") is True
+          lanes=p.get("lanes")
+          assert isinstance(lanes,list) and len(lanes)==2
+          assert {x.get("asset") for x in lanes}=={"BTC","ETH"}
+          for x in lanes:
+              assert x.get("owned_lots")==0 and x.get("pending") is False and x.get("halted") is False
+              assert x.get("orders_enabled") is True and x.get("product_startup_ready") is True
+              assert x.get("exchange_trading_status")=="operational"
+          market_age=(now-int(m["updated_ns"]))/1e6
+          assert m.get("connected") is True and m.get("orders_enabled") is False and 0<=market_age<3000
+          assert {x.get("asset") for x in m.get("assets",[])}=={"BTC","ETH"}
+          assert all(x.get("fresh") is True for x in m["assets"])
+          print("DEMO_PRE_RESTART_GATE=PASS")
+          print("DEMO_PRE_RESTART_SNAPSHOT_AGE_MS="+str(round(age)))
+          PY
+          tmp="$(mktemp -d "$HOME/.hft-demo-restart-XXXXXX")"
+          backup="$tmp/demo-execution.previous"
+          cp "/proc/$old_pid/exe" "$backup"
+          changed=0
+          running_new=0
+          cleanup(){
+            rc=$?
+            echo "DEMO_ACTIVATION_EXIT_CODE=$rc"
+            if test "$changed" = 1 && test "$running_new" != 1; then
+              set +e
+              systemctl --user stop "$unit"
+              install -m 0700 "$backup" "$binary.rollback" && mv -f "$binary.rollback" "$binary"
+              rollback_rc=$?
+              if test "$rollback_rc" = 0; then
+                systemctl --user start "$unit"
+                echo "DEMO_ROLLBACK_STATE=$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+              else
+                echo "DEMO_ROLLBACK_FAILED; SERVICE LEFT STOPPED" >&2
+              fi
+            fi
+            rm -rf "$tmp"
+            exit "$rc"
+          }
+          trap cleanup EXIT
           systemctl --user restart "$unit"
-          sleep 2
+          new_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          [[ "$new_pid" =~ ^[1-9][0-9]*$ ]]
+          test "$new_pid" != "$old_pid"
+          running_hash="$(sha256sum "/proc/$new_pid/exe" | awk '{print $1}')"
+          test "$running_hash" = "$new_binary_hash"
+          running_new=1
+          echo "DEMO_NEW_PID=$new_pid"
+          echo "DEMO_RUNNING_BINARY_MATCH=YES"
+          old_updated="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["updated_ns"])' "$snapshot")"
+          python3 - "$new_pid" "$snapshot" "$old_updated" <<'PY'
+          import json,pathlib,sys,time
+          pid,path,old=sys.argv[1:];old=int(old)
+          last=None
+          for _ in range(90):
+              try:
+                  p=json.loads(pathlib.Path(path).read_text())
+                  age=(time.time_ns()-int(p["updated_ns"]))/1e6
+                  if p.get("mode")=="demo_execution" and int(p["updated_ns"])>old and 0<=age<10000:
+                      last=p
+                      if p.get("state") not in ("connecting","startup_retry"):
+                          break
+              except (OSError,ValueError,KeyError,TypeError):
+                  pass
+              time.sleep(1)
+          if last is None: raise SystemExit("No fresh Demo status after restart")
+          print("DEMO_POST_RESTART_STATE="+str(last.get("state")))
+          for k in ("orders_enabled","write_armed","private_ws_authenticated","private_ws_ready",
+                    "rest_order_baseline_verified","hybrid_order_baseline_verified","ws_order_state_matched","diagnostic"):
+              print("DEMO_POST_RESTART_"+k.upper()+"="+str(last.get(k,"missing")))
+          print("DEMO_POST_RESTART_LANES="+json.dumps([
+              {"asset":x.get("asset"),"owned_lots":x.get("owned_lots"),"pending":x.get("pending"),
+               "halted":x.get("halted"),"product_startup_ready":x.get("product_startup_ready")}
+              for x in last.get("lanes",[])],separators=(",",":")))
+          print("DEMO_POST_RESTART_AGE_MS="+str(round((time.time_ns()-int(last["updated_ns"]))/1e6)))
+          PY
+          test "$monitor_pid" = "$(systemctl --user show "$monitor" -p MainPID --value)"
+          test "$collector_pid" = "$(systemctl --user show "$collector" -p MainPID --value)"
+          test "$live_pid" = "$(systemctl --user show "$live" -p MainPID --value)"
           systemctl --user is-active --quiet "$unit"
-          pid="$(systemctl --user show "$unit" --property=MainPID --value)"
-          [[ "$pid" =~ ^[1-9][0-9]*$ ]]
-          cmd="$(tr '\0' ' ' < "/proc/$pid/cmdline")"
-          [[ "$cmd" == *"$root/bin/demo-execution"* ]]
-          echo "DEMO_EXECUTION_RESTART_SUCCESS pid=$pid"
+          echo "DEMO_EXECUTION_RESTART_SUCCESS pid=$new_pid"
           REMOTE
