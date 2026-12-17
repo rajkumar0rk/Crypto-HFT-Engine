@@ -1,0 +1,70 @@
+name: Native paper comparison audit (read-only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-paper-comparison-audit.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: hft-paper-readonly-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Read current native paper ledger summary (GET-only)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          systemctl --user is-active --quiet crypto-hft-engine-collector.service
+          python3 - "$root/public/status.json" "$root/data/native-paper" <<'PY'
+          import json,sys,time,datetime
+          from pathlib import Path
+          status=json.loads(Path(sys.argv[1]).read_text())
+          native=Path(sys.argv[2])
+          assert status.get("state")=="running"
+          age=time.time()*1000-status["updated_ms"]
+          assert 0<=age<=10000, f"stale collector status: {age:.0f}ms"
+          assert (native/"active").is_file(), "native paper is not active"
+          n=status["native_leadlag"]
+          p=n["paper_shadow"]
+          assert p.get("authoritative") is True and p.get("journal_failed") is False
+          assert p.get("orders_enabled") is False and n.get("orders_enabled") is False
+          print("NATIVE_PAPER_CONFIG",json.dumps({k:p.get(k) for k in ("strategy","entry_gap_pct","exit_gap_pct","lots_per_asset","initial_capital_usd_per_asset","leverage","mode","authoritative","journal_failed","orders_enabled")},separators=(",",":")))
+          for a in p["assets"]:
+              row={k:a.get(k) for k in ("asset","entries","closed","wins","known_net_micro","unknown_trades","missing_funding","cash_micro","halted","mark_fresh","funding_fresh","terms_fresh","legacy_closed")}
+              row["known_net_usd"]=None if row["known_net_micro"] is None else row["known_net_micro"]/1e6
+              row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
+              row["native_history_count"]=len(a.get("native_history") or [])
+              print("NATIVE_PAPER_ASSET",json.dumps(row,separators=(",",":")))
+              for t in (a.get("native_history") or [])[-20:]:
+                  event={"asset":a["asset"],"side":t.get("side"),"entry":t.get("entry"),"exit":t.get("exit"),
+                      "gross_usd":t.get("gross_micro",0)/1e6,"fees_usd":t.get("fees_micro",0)/1e6,
+                      "funding_usd":None if t.get("funding_micro") is None else t["funding_micro"]/1e6,
+                      "net_usd":None if t.get("net_micro") is None else t["net_micro"]/1e6,
+                      "risk_exit":t.get("risk_exit"),
+                      "entry_ist":datetime.datetime.fromtimestamp(t["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat() if t.get("entry_at") else None,
+                      "exit_ist":datetime.datetime.fromtimestamp(t["exit_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat() if t.get("exit_at") else None}
+                  print("NATIVE_PAPER_TRADE",json.dumps(event,separators=(",",":")))
+          PY
+          REMOTE
