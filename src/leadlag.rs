@@ -36,6 +36,7 @@ impl Signal{
     }
     // Shared Paper/Demo/Live rule: 0.2222% entry; 0.05555% exit (exactly one quarter).
 // Keep the exit numerator shared with entry; its comparison denominator is four times larger.
+// The same boundary applies to BTC and ETH in the common signal kernel.
     // Cross-multiplication keeps both boundaries exact without floating point.
     pub fn evaluate(self)->Rules{
         let l=self.binance.bid as i128-self.delta.ask as i128;
