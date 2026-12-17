@@ -65,7 +65,7 @@ jobs:
               if b"=" in x:
                   k,v=x.split(b"=",1);env[k.decode()]=v.decode(errors="replace")
           assert env.get("HFT_DEMO_WRITE")=="YES"
-          assert env.get("DELTA_BASE_URL","").rstrip("/")=="https://api.india.delta.exchange"
+          assert env.get("DELTA_BASE_URL","").rstrip("/")=="https://cdn-ind.testnet.deltaex.org"
           marker=pathlib.Path(raw)/"ram-first-session.pending"
           if marker.exists():
               assert env.get("HFT_DEMO_RAM_FIRST")=="YES"
@@ -121,6 +121,7 @@ jobs:
             exit "$rc"
           }
           trap cleanup EXIT
+          changed=1
           systemctl --user restart "$unit"
           new_pid="$(systemctl --user show "$unit" -p MainPID --value)"
           [[ "$new_pid" =~ ^[1-9][0-9]*$ ]]
