@@ -83,6 +83,7 @@ jobs:
           verified=0
           cleanup(){
             rc=$?
+            echo "PAPER_COLLECTOR_ACTIVATION_EXIT_CODE=$rc"
             if test "$changed" = 1 && test "$verified" != 1; then
               set +e
               systemctl --user stop "$unit"
@@ -91,7 +92,13 @@ jobs:
               rollback_rc=$?
               if test "$rollback_rc" = 0; then
                 systemctl --user start "$unit"
-                echo "PAPER_COLLECTOR_BINARY_ROLLBACK_ATTEMPTED"
+                restore_state="$(systemctl --user is-active "$unit" 2>/dev/null)"
+                restore_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+                restore_hash=""
+                if [[ "$restore_pid" =~ ^[1-9][0-9]*$ ]]; then
+                  restore_hash="$(sha256sum "/proc/$restore_pid/exe" | awk '{print $1}')"
+                fi
+                echo "PAPER_COLLECTOR_ROLLBACK state=$restore_state pid=$restore_pid exe_sha256=$restore_hash"
               else
                 echo "PAPER_COLLECTOR_ROLLBACK_FAILED; SERVICE LEFT STOPPED" >&2
               fi
@@ -105,10 +112,31 @@ jobs:
           test "$(sha256sum "$binary.new" | awk '{print $1}')" = "$expected_hash"
           mv -f "$binary.new" "$binary"
           changed=1
-          systemctl --user restart "$unit"
+          echo "PAPER_COLLECTOR_OLD_PID=$collector_pid EXPECTED_SHA256=$expected_hash"
+          systemctl --user restart "$unit" || {
+            echo "PAPER_COLLECTOR_SYSTEMD_RESTART_COMMAND_FAILED"
+            systemctl --user status "$unit" --no-pager -l || true
+            journalctl --user -u "$unit" --since "-2 min" --no-pager -n 80 || true
+            exit 31
+          }
           new_pid="$(systemctl --user show "$unit" -p MainPID --value)"
-          test "$new_pid" -gt 0 && test "$new_pid" != "$collector_pid"
-          test "$(sha256sum "/proc/$new_pid/exe" | awk '{print $1}')" = "$expected_hash"
+          new_state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+          echo "PAPER_COLLECTOR_RESTART_RETURNED old_pid=$collector_pid new_pid=$new_pid state=$new_state"
+          if ! [[ "$new_pid" =~ ^[1-9][0-9]*$ ]]; then
+            echo "PAPER_COLLECTOR_MAIN_PID_INVALID=$new_pid"
+            systemctl --user status "$unit" --no-pager -l || true
+            journalctl --user -u "$unit" --since "-2 min" --no-pager -n 80 || true
+            exit 32
+          fi
+          running_hash="$(sha256sum "/proc/$new_pid/exe" | awk '{print $1}')"
+          running_cmd="$(tr '\0' ' ' < "/proc/$new_pid/cmdline")"
+          echo "PAPER_COLLECTOR_RUNNING_PID=$new_pid EXE_SHA256=$running_hash CMD=$running_cmd"
+          if test "$running_hash" != "$expected_hash"; then
+            echo "PAPER_COLLECTOR_RUNNING_BINARY_HASH_MISMATCH"
+            systemctl --user status "$unit" --no-pager -l || true
+            journalctl --user -u "$unit" --since "-2 min" --no-pager -n 80 || true
+            exit 33
+          fi
 
           ok=0
           for n in $(seq 1 30); do
