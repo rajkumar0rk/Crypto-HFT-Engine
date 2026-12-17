@@ -136,7 +136,7 @@ impl Lane{
     fn funding(at:u64)->Funding{Funding{at,due:3600*SEC,interval:3600*SEC,rate_ppm:100}}
     fn open(l:&mut Lane,now:u64){
         let d=q(50_000_000_000,50_001_000_000,now);
-        let s=Signal::new(Asset::Btc,q(50_102_000_000,50_103_000_000,now),d,now).unwrap();
+        let s=Signal::new(Asset::Btc,q(50_113_000_000,50_114_000_000,now),d,now).unwrap();
         l.step(Asset::Btc,now,Some(s),Some(d),Some(terms(now)),Some(funding(now)),Some(Mark{at:now,price:d.bid}));
     }
     #[test]fn traced_open_and_close_keep_correlated_signal_ids(){
