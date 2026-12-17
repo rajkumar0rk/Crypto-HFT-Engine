@@ -2,7 +2,7 @@ name: Activate conservative IOC evidence and faster account refresh
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/activate-ioc-evidence.yml', 'src/demo_order.rs', 'src/demo_reconcile.rs', 'src/live_btc.rs', 'src/live_btc_owner.rs']
+    paths: ['.github/workflows/activate-ioc-evidence.yml', 'src/demo_order.rs', 'src/demo_reconcile.rs', 'src/demo_writer.rs', 'src/live_btc.rs', 'src/live_btc_owner.rs']
   workflow_dispatch:
 permissions:
   contents: read
