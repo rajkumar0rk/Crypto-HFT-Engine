@@ -1,4 +1,4 @@
-name: Live BTC loss audit (read-only) # manually refreshed 2026-12-17
+name: Live BTC loss audit (read-only) # post-restart read-only refresh 2026-12-17
 on:
   push:
     branches: [main]
