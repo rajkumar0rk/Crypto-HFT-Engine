@@ -250,6 +250,7 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
+    // Keep UI percentages derived from the same integer thresholds used by execution.
     json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_ppm":ENTRY_GAP_PPM,"entry_gap_pct":ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":EXIT_GAP_QUARTER_PPM,"exit_gap_pct":EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
 }
 #[cfg(test)]mod tests{
