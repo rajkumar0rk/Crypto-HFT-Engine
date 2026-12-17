@@ -152,6 +152,15 @@ jobs:
                   "exchange_created_at":o.get("created_at"),"exchange_updated_at":o.get("updated_at"),
                   "exchange_filled_at":o.get("filled_at"),"exchange_cancelled_at":o.get("cancelled_at"),
                   "state":o.get("state"),"limit":limit,"improve":improve,"tif":o.get("time_in_force"),"fills":ff})
+          # Full order-by-id read for the slow 17 Dec exit; GET only.
+          slow_id=1787324302
+          detail=api(f"/v2/orders/{slow_id}")
+          if isinstance(detail,dict):
+              fields=("id","client_order_id","product_id","product_symbol","side","size","unfilled_size",
+                      "order_type","limit_price","average_fill_price","stop_order_type","stop_price",
+                      "bracket_order","time_in_force","post_only","reduce_only","state","cancellation_reason",
+                      "created_at","updated_at","filled_at","cancelled_at","expiry_time","paid_commission","commission")
+              print("EXCHANGE_ORDER_DETAIL",json.dumps({k:detail.get(k) for k in fields},separators=(",",":")),flush=True)
           events.sort(key=lambda x:x["created"])
           print("FILLED_ORDERS",len(events),flush=True)
           for n,e in enumerate(events,1):
