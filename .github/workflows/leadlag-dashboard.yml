@@ -2,7 +2,7 @@ name: Display Lead-Lag individual paper trade history
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/leadlag-dashboard.yml', 'deploy/vps/index.html', 'leadlag/dashboard_export.py', 'dashboard/live-btc.html']
+    paths: ['.github/workflows/leadlag-dashboard.yml', 'deploy/vps/index.html', 'leadlag/dashboard_export.py', 'dashboard/live-btc.html', 'deploy/vps/leadlag-dashboard.sh']
   workflow_dispatch:
 permissions:
   contents: read
