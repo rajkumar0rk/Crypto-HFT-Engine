@@ -5,6 +5,8 @@ pub const MAX_AGE_NS:u64=2_000_000_000;
 pub const MAX_SKEW_NS:u64=1_000_000_000;
 pub const ENTRY_GAP_PPM:i128=2222;
 pub const EXIT_GAP_QUARTER_PPM:i128=2222;
+pub const DEMO_ENTRY_GAP_PPM:i128=1250;
+pub const DEMO_EXIT_GAP_QUARTER_PPM:i128=1250;
 pub const PAPER_GAPS_PPM:[u32;4]=[1667,1250,2000,2222];
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub enum Asset{Btc,Eth}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Action{Hold,OpenLong,OpenShort,CloseLong,CloseShort}
@@ -34,32 +36,28 @@ impl Signal{
     pub fn trace_id_from_key(asset:Asset,key:u64)->String{
         format!("llb1-{}-{key:016x}",if asset==Asset::Btc{"btc"}else{"eth"})
     }
-    // Shared Paper/Demo/Live rule: 0.2222% entry; 0.05555% exit (exactly one quarter).
-// Keep the exit numerator shared with entry; its comparison denominator is four times larger.
-// The same boundary applies to BTC and ETH in the common signal kernel.
-    // Cross-multiplication keeps both boundaries exact without floating point.
+    // Shared production/Paper rule. Demo uses its own explicit gap pair.
     pub fn evaluate(self)->Rules{
+        self.evaluate_with_gaps(ENTRY_GAP_PPM,EXIT_GAP_QUARTER_PPM)
+    }
+    /// Exact percentage-gap evaluation; exit comparisons use a 4x denominator.
+    pub(crate) fn evaluate_with_gaps(self,entry_gap_ppm:i128,exit_gap_quarter_ppm:i128)->Rules{
         let l=self.binance.bid as i128-self.delta.ask as i128;
         let s=self.binance.ask as i128-self.delta.bid as i128;
         let ask=self.delta.ask as i128;
         let bid=self.delta.bid as i128;
         Rules{
-            flat:if l*1_000_000>=ask*ENTRY_GAP_PPM{Action::OpenLong}
-                 else if s*1_000_000<=-bid*ENTRY_GAP_PPM{Action::OpenShort}
+            flat:if l*1_000_000>=ask*entry_gap_ppm{Action::OpenLong}
+                 else if s*1_000_000<=-bid*entry_gap_ppm{Action::OpenShort}
                  else{Action::Hold},
-            long:if s*4_000_000<=bid*EXIT_GAP_QUARTER_PPM{Action::CloseLong}else{Action::Hold},
-            short:if l*4_000_000>=-ask*EXIT_GAP_QUARTER_PPM{Action::CloseShort}else{Action::Hold}
+            long:if s*4_000_000<=bid*exit_gap_quarter_ppm{Action::CloseLong}else{Action::Hold},
+            short:if l*4_000_000>=-ask*exit_gap_quarter_ppm{Action::CloseShort}else{Action::Hold}
         }
     }
     /// Independent percentage-gap paper research. Entry ppm and exact quarter exit.
     pub(crate) fn evaluate_percent_paper(self,gap_ppm:u32)->Rules{
         let gap=gap_ppm as i128;
-        let l=self.binance.bid as i128-self.delta.ask as i128;
-        let s=self.binance.ask as i128-self.delta.bid as i128;
-        let ask=self.delta.ask as i128;let bid=self.delta.bid as i128;
-        Rules{flat:if l*1_000_000>=ask*gap{Action::OpenLong}else if s*1_000_000<=-bid*gap{Action::OpenShort}else{Action::Hold},
-              long:if s*4_000_000<=bid*gap{Action::CloseLong}else{Action::Hold},
-              short:if l*4_000_000>=-ask*gap{Action::CloseShort}else{Action::Hold}}
+        self.evaluate_with_gaps(gap,gap)
     }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct Rules{pub flat:Action,pub long:Action,pub short:Action}
@@ -122,6 +120,25 @@ pub fn benchmark(n:u64){
                 assert_eq!(rules(-ex).short,Action::CloseShort);assert_eq!(rules(-ex-1).short,Action::Hold);
             }
         }
+    }
+    #[test]fn demo_gap_pair_is_independent_and_exact_for_btc_and_eth(){
+        for (asset,price) in [(Asset::Btc,50_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
+            let d=q(price,price,1);
+            let entry=price*DEMO_ENTRY_GAP_PPM as i64/1_000_000;
+            let exit=price*DEMO_EXIT_GAP_QUARTER_PPM as i64/4_000_000;
+            let rules=|offset:i64|Signal::new(asset,q(price+offset,price+offset,1),d,1).unwrap()
+                .evaluate_with_gaps(DEMO_ENTRY_GAP_PPM,DEMO_EXIT_GAP_QUARTER_PPM);
+            assert_eq!(rules(entry).flat,Action::OpenLong);
+            assert_eq!(rules(entry-1).flat,Action::Hold);
+            assert_eq!(rules(-entry).flat,Action::OpenShort);
+            assert_eq!(rules(-entry+1).flat,Action::Hold);
+            assert_eq!(rules(exit).long,Action::CloseLong);
+            assert_eq!(rules(exit+1).long,Action::Hold);
+            assert_eq!(rules(-exit).short,Action::CloseShort);
+            assert_eq!(rules(-exit-1).short,Action::Hold);
+        }
+        assert_eq!(ENTRY_GAP_PPM,2222);
+        assert_eq!(EXIT_GAP_QUARTER_PPM,2222);
     }
     #[test]fn shared_percentage_gaps_exact_for_btc_and_eth(){
         for (asset,price) in [(Asset::Btc,50_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
