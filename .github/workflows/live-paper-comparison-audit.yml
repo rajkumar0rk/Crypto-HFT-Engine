@@ -63,6 +63,8 @@ jobs:
                       "funding_usd":None if t.get("funding_micro") is None else t["funding_micro"]/1e6,
                       "net_usd":None if t.get("net_micro") is None else t["net_micro"]/1e6,
                       "risk_exit":t.get("risk_exit"),
+                      "entry_signal_id":t.get("entry_signal_id"),"exit_signal_id":t.get("exit_signal_id"),
+                      "entry_signal_ns":t.get("entry_signal_ns"),"exit_signal_ns":t.get("exit_signal_ns"),
                       "entry_ist":datetime.datetime.fromtimestamp(t["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat() if t.get("entry_at") else None,
                       "exit_ist":datetime.datetime.fromtimestamp(t["exit_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat() if t.get("exit_at") else None}
                   print("NATIVE_PAPER_TRADE",json.dumps(event,separators=(",",":")))
@@ -113,7 +115,9 @@ jobs:
                               "entry_ist":datetime.datetime.fromtimestamp(trade["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat(),
                               "exit_ist":datetime.datetime.fromtimestamp(trade["exit_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat(),
                               "entry":trade.get("entry"),"exit":trade.get("exit"),"gross_usd":trade["gross_micro"]/1e6,
-                              "fees_usd":trade["fees_micro"]/1e6,"net_usd":None if trade.get("net_micro") is None else trade["net_micro"]/1e6}
+                              "fees_usd":trade["fees_micro"]/1e6,"net_usd":None if trade.get("net_micro") is None else trade["net_micro"]/1e6,
+                              "entry_signal_id":trade.get("entry_signal_id"),"exit_signal_id":trade.get("exit_signal_id"),
+                              "entry_signal_ns":trade.get("entry_signal_ns"),"exit_signal_ns":trade.get("exit_signal_ns)}
                           print("PERCENT_VARIANT_TRADE",json.dumps(detail,separators=(",",":")))
           PY
           REMOTE

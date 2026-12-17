@@ -631,7 +631,10 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_ppm":crate::leadlag::ENTRY_GAP_PPM,"entry_gap_pct":0.1667,"exit_gap_quarter_ppm":crate::leadlag::EXIT_GAP_QUARTER_PPM,"exit_gap_pct":0.041675,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
-       "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),"deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
+       "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
+       "entry_execution_trace":s.entry_execution_trace,"entry_fill_timestamps":s.entry_fill_stamps,
+       "exit_execution_traces":s.exit_execution_traces,"exit_fill_timestamps":s.exit_fill_stamps,
+       "deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
 }
 // Same cooldown/check policy as Demo, using Live's own durable receipt
 // recovery and account evidence. Restricts new entries only; never delays a
@@ -743,15 +746,24 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
-                let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
-                if let (Some((post_started_ns,post_completed_ns,post_ok)),Some(pending))=(post_timing.take(),candidate.pending.as_mut()){
-                    pending.trace.post_started_ns=(post_started_ns>0).then_some(post_started_ns);
-                    pending.trace.post_completed_ns=(post_completed_ns>0).then_some(post_completed_ns);
-                    pending.trace.exchange_ack_ns=(post_ok&&post_completed_ns>0).then_some(post_completed_ns);
+                if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
+                    if let Some(pending)=s.pending.as_mut(){
+                        pending.trace.post_started_ns=(post_started_ns>0).then_some(post_started_ns);
+                        pending.trace.post_completed_ns=(post_completed_ns>0).then_some(post_completed_ns);
+                        pending.trace.exchange_ack_ns=(post_ok&&post_completed_ns>0).then_some(post_completed_ns);
+                    }
+                    // Persist POST timing asynchronously after the exchange call has returned.
+                    // This does not add work before the POST and the owner keeps observing exit signals.
+                    let store=store.clone();let mut journal_state=s.clone();
+                    journal_task=Some(tokio::task::spawn_local(async move{
+                        store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                    }));
+                }else{
+                    let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
+                    reconcile_task=Some(tokio::task::spawn_local(async move{
+                        reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
+                    }));
                 }
-                reconcile_task=Some(tokio::task::spawn_local(async move{
-                    reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
-                }));
             }
         }else if s.integrity_halted{
             state="integrity_halted";

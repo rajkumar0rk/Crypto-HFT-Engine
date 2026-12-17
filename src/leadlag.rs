@@ -23,9 +23,9 @@ impl Signal{
     pub fn trace_key(self)->u64{
         let mut h=0xcbf29ce484222325u64;
         let asset=if self.asset==Asset::Btc{0u64}else{1u64};
-        let values=[asset,self.binance.exchange_ns,self.binance.received_ns,self.binance.sequence,
+        let values=[asset,self.binance.exchange_ns,self.binance.sequence,
             self.binance.bid as u64,self.binance.ask as u64,self.binance.bid_size as u64,self.binance.ask_size as u64,
-            self.delta.exchange_ns,self.delta.received_ns,self.delta.sequence,
+            self.delta.exchange_ns,self.delta.sequence,
             self.delta.bid as u64,self.delta.ask as u64,self.delta.bid_size as u64,self.delta.ask_size as u64];
         for value in values{for byte in value.to_le_bytes(){h^=byte as u64;h=h.wrapping_mul(0x100000001b3);}}
         h
@@ -277,9 +277,10 @@ mod trace_id_tests{
     #[test]fn signal_trace_id_is_stable_and_quote_pair_specific(){
         let b=q(50_100,50_101,100,7);let d=q(50_000,50_001,101,8);
         let a=Signal::new(Asset::Btc,b,d,200).unwrap();
-        let same=Signal::new(Asset::Btc,b,d,500).unwrap();
+        let same=Signal::new(Asset::Btc,Quote{received_ns:9_000,..b},Quote{received_ns:10_000,..d},500).unwrap();
         let changed=Signal::new(Asset::Btc,q(50_100,50_101,100,9),d,500).unwrap();
-        assert_eq!(a.trace_id(),same.trace_id());assert_ne!(a.trace_id(),changed.trace_id());
+        assert_eq!(a.trace_id(),same.trace_id(),"local receive clocks must not change the exchange signal ID");
+        assert_ne!(a.trace_id(),changed.trace_id());
         assert!(a.trace_id().starts_with("llb1-btc-"));
         assert_ne!(a.trace_id(),Signal::new(Asset::Eth,b,d,500).unwrap().trace_id());
     }

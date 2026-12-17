@@ -139,6 +139,23 @@ impl Lane{
         let s=Signal::new(Asset::Btc,q(50_102_000_000,50_103_000_000,now),d,now).unwrap();
         l.step(Asset::Btc,now,Some(s),Some(d),Some(terms(now)),Some(funding(now)),Some(Mark{at:now,price:d.bid}));
     }
+    #[test]fn traced_open_and_close_keep_correlated_signal_ids(){
+        let mut lane=Lane::default();
+        let entry_ns=SEC;let delta=q(50_000_000_000,50_001_000_000,entry_ns);
+        let entry_key=0x1234u64;
+        lane.step_action_traced(Asset::Btc,entry_ns,Action::OpenLong,Some(delta),Some(terms(entry_ns)),
+            Some(funding(entry_ns)),Some(Mark{at:entry_ns,price:delta.bid}),entry_key,entry_ns-1);
+        assert_eq!(lane.position.unwrap().entry_signal_key,entry_key);
+        assert_eq!(lane.position.unwrap().entry_signal_ns,entry_ns-1);
+        let exit_ns=2*SEC;let exit_quote=q(50_201_000_000,50_202_000_000,exit_ns);
+        let exit_key=0x5678u64;
+        let trade=lane.step_action_traced(Asset::Btc,exit_ns,Action::CloseLong,Some(exit_quote),Some(terms(exit_ns)),
+            Some(funding(exit_ns)),Some(Mark{at:exit_ns,price:exit_quote.bid}),exit_key,exit_ns-1).unwrap();
+        assert_eq!(trade.entry_signal_id,Some(Signal::trace_id_from_key(Asset::Btc,entry_key)));
+        assert_eq!(trade.exit_signal_id,Some(Signal::trace_id_from_key(Asset::Btc,exit_key)));
+        assert_eq!(trade.entry_signal_ns,Some(entry_ns-1));
+        assert_eq!(trade.exit_signal_ns,Some(exit_ns-1));
+    }
     #[test]fn direct_comparison_matches_old_json_comparison(){
         let mut l=Lane::default();let base=l;
         l.last_ns=100;assert!(!l.durable_changed(base));

@@ -84,6 +84,7 @@ jobs:
           st=states[-1]; assert I(st["account"])==account
           pid=I(st["pid"]); start=max(0,I(st["epoch_ns"])//1000-1000000); end=time.time_ns()//1000
           print("JOURNAL",json.dumps({k:st.get(k) for k in ("seq","entries","closed","owned","gross_e8","commission_e8","posted_net_e8","last_trade")},separators=(",",":")),flush=True)
+          print("EXECUTION_TRACE_LATEST",json.dumps((st.get("last_trade") or {}).get("execution_trace"),separators=(",",":")),flush=True)
           try:
               snap=json.loads((root/"public/live-btc.json").read_text())
               print("DASHBOARD",json.dumps({k:snap.get(k) for k in ("actual_entries","actual_closed","actual_net_micro","owned_lots","pending","deferred_accounting","stop_verified")},separators=(",",":")),flush=True)
@@ -200,7 +201,7 @@ jobs:
           print("MATCHED_GROSS_USD",fmt(sum((D(t["gross_usd"]) for t in trades),Decimal(0))),flush=True)
           print("MATCHED_FEES_USD",fmt(sum((D(t["fill_commission_usd"]) for t in trades),Decimal(0))),flush=True)
           print("MATCHED_NET_BEFORE_FUNDING_TAX_USD",fmt(sum((D(t["net_before_funding_tax_usd"]) for t in trades),Decimal(0))),flush=True)
-          print("AUDIT_NOTE=NET_BEFORE_FUNDING_TAX_EXCLUDES_SEPARATE_WALLET_FUNDING_OR_CASHFLOW; SIGNAL_GAP_HISTORY_NOT_PERSISTED_IN_TRADE_LEDGER",flush=True)
+          print("AUDIT_NOTE=SIGNAL_IDS_LINK_EXACT_EXCHANGE_QUOTE_EVENT_PAIRS; NET_BEFORE_FUNDING_TAX_EXCLUDES_UNVERIFIED_GST_AND_FUNDING",flush=True)
           print("LIVE_BTC_LOSS_AUDIT_READ_ONLY_COMPLETE",flush=True)
           PY
           systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \

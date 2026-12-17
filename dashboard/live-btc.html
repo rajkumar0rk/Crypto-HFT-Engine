@@ -8,10 +8,13 @@
 <h2>Account &amp; signal readiness</h2><div class="grid" id="account"></div>
 <h2>Order preview — never submitted</h2><div class="grid" id="preview"></div>
 <h2>Actual live trade accounting</h2><div class="grid" id="actual"></div>
+<h2>Correlated execution trace</h2><div class="grid" id="trace"></div>
 <footer>Previews are not fills. Actual live P&L requires reconciled exchange wallet cashflows. Unverified evidence is not counted.</footer>
 <script>
 const money=v=>v==null?'Unavailable':(Number(v)/1e6).toFixed(4)+' USD';
 const yes=v=>v===true?'Verified':v===false?'Not verified':'Unavailable';
+const stamp=ns=>ns==null?'Unavailable':new Date(Number(ns)/1e6).toISOString();
+const shortIds=rows=>(rows||[]).map(x=>x.signal_id).filter(Boolean).join(' · ')||'Unavailable';
 function render(id,items){const root=document.getElementById(id);root.replaceChildren();for(const [k,v] of items){const tile=document.createElement('div');tile.className='tile';const a=document.createElement('div');a.className='name';a.textContent=k;const b=document.createElement('div');b.className='value';b.textContent=v==null?'Unavailable':String(v);tile.append(a,b);root.append(tile)}}
 async function update(){try{
 const r=await fetch('live-btc.json',{cache:'no-store'});if(!r.ok)throw Error();
@@ -21,6 +24,26 @@ document.getElementById('health').textContent=s.state+' · '+new Date(s.updated_
 render('account',[['Capital',money(s.capital_micro)],['Lots',s.lots],['Leverage',s.leverage+'×'],['Account preflight',yes(s.account_preflight_verified)],['Available margin',money(s.available_micro)],['Shared signal',yes(s.signal_fresh)],['Order submission',s.orders_enabled?'Enabled':'Disabled']]);
 const p=s.order_candidate;render('preview',p?[['Side',p.side],['Lots',p.size],['Limit price',money(p.limit_micro)],['Margin reserve',money(p.reserve_micro)],['Provisional stop',money(p.stop_micro)]]:[['Candidate','None']]);
 render('actual',[['Entries',s.actual_entries],['Closed trades',s.actual_closed],['Net P&L',money(s.actual_net_micro)],['Position lots',s.owned_lots],['Pending reconciliation',s.pending],['Protection verified',yes(s.stop_verified)],['Daily loss halt',s.daily_loss_halted],['Integrity halt',s.integrity_halted]]);
-}catch(_){document.getElementById('health').textContent='Live status unavailable or stale';for(const id of ['account','preview','actual'])render(id,[['Status','Unavailable']])}}
+const trace=s.entry_execution_trace||s.pending_execution_trace||s.last_trade?.execution_trace?.entry||null;
+const closed=s.last_trade?.execution_trace||{};
+const entryFills=s.entry_fill_timestamps||[];
+const exitFills=s.exit_fill_timestamps||[];
+const firstTs=rows=>rows.map(x=>x.timestamp_ns).filter(x=>x!=null).sort((a,b)=>a-b)[0];
+const lastTs=rows=>rows.map(x=>x.timestamp_ns).filter(x=>x!=null).sort((a,b)=>a-b).slice(-1)[0];
+render('trace',[
+ ['Entry signal ID',trace?.signal_id],
+ ['Signal observed',stamp(trace?.signal_observed_ns)],
+ ['Local admission',stamp(trace?.admitted_ns)],
+ ['POST started',stamp(trace?.post_started_ns)],
+ ['POST response received',stamp(trace?.post_completed_ns)],
+ ['Exchange acknowledgement observed',stamp(trace?.exchange_ack_ns)],
+ ['Terminal reconciliation',stamp(trace?.terminal_ns)],
+ ['Entry first fill',stamp(closed.entry_first_fill_ns??firstTs(entryFills))],
+ ['Exit signal IDs',closed.exit?.map(x=>x.signal_id).filter(Boolean).join(' · ')||shortIds(s.exit_execution_traces)],
+ ['Exit first fill',stamp(closed.exit_first_fill_ns??firstTs(exitFills))],
+ ['Exit last fill',stamp(closed.exit_last_fill_ns??lastTs(exitFills))],
+ ['Net before verified GST/funding',s.last_trade?.net_before_funding_tax_usd==null?'Unavailable':Number(s.last_trade.net_before_funding_tax_usd).toFixed(6)+' USD']
+]);
+}catch(_){document.getElementById('health').textContent='Live status unavailable or stale';for(const id of ['account','preview','actual','trace'])render(id,[['Status','Unavailable']])}}
 update();setInterval(update,2000);
 </script></html>
