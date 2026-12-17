@@ -1,4 +1,4 @@
-name: Live BTC loss audit (read-only) # post-restart read-only refresh 2026-12-17
+name: Live BTC loss audit (read-only) # allow historical exchange audit while service stopped
 on:
   push:
     branches: [main]
@@ -40,10 +40,15 @@ jobs:
           root="$HOME/.local/share/crypto-hft-engine"
           unit=crypto-hft-engine-live-btc-execution.service
           envfile="$HOME/.config/crypto-hft-engine/live-btc.env"
-          systemctl --user is-active --quiet "$unit"
-          before_pid="$(systemctl --user show "$unit" -p MainPID --value)"
-          test "$before_pid" -gt 0
-          before_hash="$(sha256sum "/proc/$before_pid/exe" | awk '{print $1}')"
+          before_state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+          before_pid=""
+          before_hash=""
+          echo "LIVE_SERVICE_STATE_BEFORE=$before_state"
+          if [[ "$before_state" == "active" ]]; then
+            before_pid="$(systemctl --user show "$unit" -p MainPID --value)"
+            test "$before_pid" -gt 0
+            before_hash="$(sha256sum "/proc/$before_pid/exe" | awk '{print $1}')"
+          fi
           tmp="$(mktemp -d "$HOME/.hft-live-loss-audit-XXXXXX")"
           trap 'rm -rf "$tmp"' EXIT
           cat > "$tmp/audit.py" <<'PY'
@@ -222,9 +227,16 @@ jobs:
             --property="EnvironmentFile=$envfile" \
             --property=NoNewPrivileges=yes \
             /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py" "$root"
-          test "$before_pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
-          after_hash="$(sha256sum "/proc/$before_pid/exe" | awk '{print $1}')"
-          test "$before_hash" = "$after_hash"
+          after_state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+          echo "LIVE_SERVICE_STATE_AFTER=$after_state"
+          if [[ "$before_state" == "active" ]]; then
+            test "$after_state" = "active"
+            test "$before_pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
+            after_hash="$(sha256sum "/proc/$before_pid/exe" | awk '{print $1}')"
+            test "$before_hash" = "$after_hash"
+          else
+            test "$after_state" = "$before_state"
+          fi
           echo "LIVE_SERVICE_UNCHANGED=YES"
           echo "NO_LIVE_ORDERS_OR_CONFIG_CHANGES=YES"
           REMOTE
