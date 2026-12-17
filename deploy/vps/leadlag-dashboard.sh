@@ -52,7 +52,8 @@ with urllib.request.urlopen("http://127.0.0.1:18765/leadlag.json",timeout=2) as 
 assert time.time()-s["updated_ms"]/1000<20
 assert len(s["strategies"])==2 and all(x["paper_state"]!="unavailable" for x in s["strategies"])
 assert all(x.get("exchange_orders_submitted")==0 and x.get("actual_exchange_fills") is False for x in s["strategies"])
-assert all(isinstance(x.get("history"),list) and len(x["history"])==min(x["closed"],100) for x in s["strategies"])
+with urllib.request.urlopen("http://127.0.0.1:18765/leadlag.json?history=1&asset=BTC&page=1&size=10",timeout=2) as f:h=json.load(f)
+assert h.get("asset")=="BTC" and h.get("page")==1 and isinstance(h.get("trades"),list) and isinstance(h.get("total"),int)
 with urllib.request.urlopen("http://127.0.0.1:18765/",timeout=2) as f:assert b'id="tradehistory"' in f.read()
 with urllib.request.urlopen("http://127.0.0.1:18765/live-btc.html",timeout=2) as f:assert b"Correlated execution trace" in f.read()
 print("LEADLAG_DASHBOARD_VERIFIED",json.dumps(s),"LIVE_TRACE_PAGE_VERIFIED")
