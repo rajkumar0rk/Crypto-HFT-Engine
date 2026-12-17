@@ -1,0 +1,109 @@
+name: Stage Live BTC IOC binary while execution stays stopped
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/live-btc-stage-while-stopped.yml'
+      - 'src/demo_order.rs'
+      - 'src/demo_writer.rs'
+      - 'src/demo_reconcile.rs'
+      - 'src/live_btc.rs'
+      - 'src/live_btc_owner.rs'
+      - 'src/leadlag.rs'
+      - 'src/leadlag_trace.rs'
+      - 'src/lib.rs'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  stage:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Test and build production Live BTC execution binary
+        run: |
+          set -euo pipefail
+          cargo test --features live-orders
+          cargo build --release --features live-orders --bin live-btc-execution
+          mkdir package
+          install -m 0600 target/release/live-btc-execution package/live-btc-execution
+          printf '%s\\n' "$GITHUB_SHA" > package/COMMIT
+          (cd package && sha256sum live-btc-execution COMMIT > SHA256SUMS)
+          tar -czf live-btc-stopped-stage.tar.gz -C package .
+      - name: Replace installed Live binary only while service is confirmed stopped
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
+          scp "${opts[@]}" live-btc-stopped-stage.tar.gz "$VPS_USER@$VPS_HOST:.hft-live-btc-stopped-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          commit="$1"; run="$2"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ && "$run" =~ ^[0-9]+$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-live-btc-execution.service
+          binary="$root/bin/live-btc-execution"
+          archive="$HOME/.hft-live-btc-stopped-$run.tar.gz"
+          state="$(systemctl --user show "$unit" -p ActiveState --value)"
+          pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          test "$state" = inactive
+          test "$pid" = 0
+          test -f "$root/public/live-btc.json"
+          python3 - "$root/public/live-btc.json" <<'PY'
+          import json,sys,time
+          s=json.load(open(sys.argv[1]))
+          age=time.time()*1000-float(s["updated_ms"])
+          assert s.get("mode")=="live_btc_execution"
+          assert 0<=age<30000, f"stopped Live snapshot stale beyond accepted window: {age:.0f}ms"
+          assert s.get("owned_lots")==0 and s.get("pending") is False
+          assert s.get("deferred_accounting")==0
+          print("LIVE_STOPPED_STATE_FLAT=YES")
+          print("LIVE_FINAL_SNAPSHOT_AGE_MS="+str(round(age)))
+          PY
+          tmp="$(mktemp -d "$HOME/.hft-live-btc-stopped-$run-XXXXXX")"
+          trap 'rm -rf "$tmp"; rm -f "$archive"' EXIT
+          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
+          (cd "$tmp" && sha256sum -c SHA256SUMS)
+          test "$(cat "$tmp/COMMIT")" = "$commit"
+          test -x "$binary"
+          old_hash="$(sha256sum "$binary" | awk '{print $1}')"
+          new_hash="$(sha256sum "$tmp/live-btc-execution" | awk '{print $1}')"
+          backup="$root/backup-live-btc-before-stopped-stage-$run"
+          mkdir -m 0700 "$backup"
+          cp -a "$binary" "$backup/live-btc-execution"
+          install -m 0700 "$tmp/live-btc-execution" "$binary.new"
+          test "$(sha256sum "$binary.new" | awk '{print $1}')" = "$new_hash"
+          mv -f "$binary.new" "$binary"
+          printf '%s\\n' "$commit" > "$root/LIVE_BTC_DEPLOYED_COMMIT.tmp"
+          mv -f "$root/LIVE_BTC_DEPLOYED_COMMIT.tmp" "$root/LIVE_BTC_DEPLOYED_COMMIT"
+          test "$(systemctl --user show "$unit" -p ActiveState --value)" = inactive
+          test "$(systemctl --user show "$unit" -p MainPID --value)" = 0
+          test "$(sha256sum "$binary" | awk '{print $1}')" = "$new_hash"
+          echo "LIVE_BTC_BINARY_UPDATED_ON_DISK=YES"
+          echo "LIVE_BTC_RUNNING_SERVICE=STOPPED"
+          echo "LIVE_BTC_COMMIT=$commit"
+          echo "LIVE_BTC_NEW_SHA256=$new_hash"
+          echo "LIVE_BTC_OLD_SHA256=$old_hash"
+          echo "NO_LIVE_ORDERS_OR_CONFIG_CHANGES=YES"
+          REMOTE
