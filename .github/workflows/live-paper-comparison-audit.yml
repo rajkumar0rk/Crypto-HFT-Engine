@@ -66,5 +66,13 @@ jobs:
                       "entry_ist":datetime.datetime.fromtimestamp(t["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat() if t.get("entry_at") else None,
                       "exit_ist":datetime.datetime.fromtimestamp(t["exit_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat() if t.get("exit_at") else None}
                   print("NATIVE_PAPER_TRADE",json.dumps(event,separators=(",",":")))
+          for variant in n.get("paper_gap_variants", []):
+              cfg={k:variant.get(k) for k in ("strategy","entry_gap_ppm","entry_gap_pct","exit_gap_pct","mode","authoritative","journal_failed","orders_enabled")}
+              print("PERCENT_VARIANT_CONFIG",json.dumps(cfg,separators=(",",":")))
+              for a in variant.get("assets", []):
+                  row={k:a.get(k) for k in ("asset","entries","closed","wins","known_net_micro","unknown_trades","missing_funding","cash_micro","halted","mark_fresh","funding_fresh","terms_fresh")}
+                  row["known_net_usd"]=None if row["known_net_micro"] is None else row["known_net_micro"]/1e6
+                  row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
+                  print("PERCENT_VARIANT_ASSET",json.dumps(row,separators=(",",":")))
           PY
           REMOTE
