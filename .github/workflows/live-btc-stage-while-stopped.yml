@@ -75,12 +75,50 @@ jobs:
           s=json.load(open(sys.argv[1]))
           age=time.time()*1000-float(s["updated_ms"])
           assert s.get("mode")=="live_btc_execution"
-          assert 0<=age<30000, f"stopped Live snapshot stale beyond accepted window: {age:.0f}ms"
+          assert 0<=age<86400000, f"stopped Live snapshot is too old to trust local flat-state evidence: {age:.0f}ms"
           assert s.get("owned_lots")==0 and s.get("pending") is False
           assert s.get("deferred_accounting")==0
           print("LIVE_STOPPED_STATE_FLAT=YES")
           print("LIVE_FINAL_SNAPSHOT_AGE_MS="+str(round(age)))
           PY
+          cat > "$HOME/.live-btc-stage-exchange-check.py" <<'PY'
+          import hashlib,hmac,json,os,time,urllib.request
+          from urllib.parse import urlencode
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          op=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+          key=os.environ["HFT_LIVE_API_KEY"]; secret=os.environ["HFT_LIVE_API_SECRET"].encode()
+          account=int(os.environ["HFT_LIVE_ACCOUNT_ID"])
+          def get(path,params=None,public=False):
+              q="?"+urlencode(params) if params else ""
+              ts=str(int(time.time()))
+              h={"Accept":"application/json","User-Agent":"hft-live-binary-stage-preflight"}
+              if not public:
+                  sig=hmac.new(secret,("GET"+ts+path+q).encode(),hashlib.sha256).hexdigest()
+                  h.update({"api-key":key,"timestamp":ts,"signature":sig})
+              req=urllib.request.Request("https://api.india.delta.exchange"+path+q,headers=h,method="GET")
+              with op.open(req,timeout=8) as r:
+                  assert r.status==200
+                  v=json.loads(r.read(1048576))
+              assert v.get("success") is True
+              return v["result"]
+          product=get("/v2/products/BTCUSD",public=True)
+          assert product.get("symbol")=="BTCUSD" and product.get("trading_status")=="operational"
+          pid=int(product["id"])
+          profile=get("/v2/profile")
+          assert int(profile["id"])==account
+          pos=get("/v2/positions",{"product_id":pid})
+          assert isinstance(pos,dict) and int(pos["size"])==0, "exchange BTC position is not flat"
+          orders=get("/v2/orders",{"product_ids":pid,"state":"open,pending","page_size":50})
+          assert isinstance(orders,list) and not orders, "active BTC orders remain"
+          print("LIVE_EXCHANGE_ACCOUNT_VERIFIED=YES")
+          print("LIVE_EXCHANGE_BTC_POSITION_FLAT=YES")
+          print("LIVE_EXCHANGE_ACTIVE_BTC_ORDERS=0")
+          PY
+          systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-stage-preflight-$run" \
+            --property="EnvironmentFile=$HOME/.config/crypto-hft-engine/live-btc.env" \
+            --property=NoNewPrivileges=yes /usr/bin/python3 "$HOME/.live-btc-stage-exchange-check.py"
+          rm -f "$HOME/.live-btc-stage-exchange-check.py"
           tmp="$(mktemp -d "$HOME/.hft-live-btc-stopped-$run-XXXXXX")"
           trap 'rm -rf "$tmp"; rm -f "$archive"' EXIT
           tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
