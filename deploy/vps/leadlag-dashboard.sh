@@ -51,7 +51,7 @@ import json,urllib.request,time
 with urllib.request.urlopen("http://127.0.0.1:18765/leadlag.json",timeout=2) as f:s=json.load(f)
 assert time.time()-s["updated_ms"]/1000<20
 assert len(s["strategies"])==2 and all(x["paper_state"]!="unavailable" for x in s["strategies"])
-assert not s["actual_order_submission_enabled"]
+assert all(x.get("exchange_orders_submitted")==0 and x.get("actual_exchange_fills") is False for x in s["strategies"])
 assert all(isinstance(x.get("history"),list) and len(x["history"])==min(x["closed"],100) for x in s["strategies"])
 with urllib.request.urlopen("http://127.0.0.1:18765/",timeout=2) as f:assert b'id="tradehistory"' in f.read()
 with urllib.request.urlopen("http://127.0.0.1:18765/live-btc.html",timeout=2) as f:assert b"Correlated execution trace" in f.read()
