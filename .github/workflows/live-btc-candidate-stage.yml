@@ -95,9 +95,10 @@ jobs:
           dest="$root/staged-live-btc/$commit"
           mkdir -m 0700 "$dest"
           install -m 0600 "$tmp/live-btc-execution" "$dest/live-btc-execution"
+          install -m 0600 "$tmp/crypto-hft-engine" "$dest/crypto-hft-engine"
           install -m 0600 "$tmp/COMMIT" "$tmp/SHA256SUMS" "$dest/"
           (cd "$dest" && sha256sum -c SHA256SUMS)
-          test ! -x "$dest/live-btc-execution"
+          test ! -x "$dest/live-btc-execution" && test ! -x "$dest/crypto-hft-engine"
 
           # Stage the updated Paper collector separately. Never replace the
           # running collector executable or restart its service here.
