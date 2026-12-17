@@ -21,6 +21,7 @@ jobs:
           set -euo pipefail
           cargo test --features live-orders
           cargo build --release --features live-orders --bin live-btc-execution
+          cargo build --release --bin crypto-hft-engine
           d=$(mktemp -d)
           pid=
           trap 'if test -n "$pid"; then kill "$pid" 2>/dev/null || true; fi; rm -rf "$d"' EXIT
@@ -37,9 +38,10 @@ jobs:
           pid=
           mkdir package
           install -m 0600 target/release/live-btc-execution package/live-btc-execution
+          install -m 0700 target/release/crypto-hft-engine package/crypto-hft-engine
           printf '%s\n' "$GITHUB_SHA" > package/COMMIT
-          (cd package && sha256sum live-btc-execution COMMIT > SHA256SUMS)
-          tar -czf btc-candidate.tar.gz -C package live-btc-execution COMMIT SHA256SUMS
+          (cd package && sha256sum live-btc-execution crypto-hft-engine COMMIT > SHA256SUMS)
+          tar -czf btc-candidate.tar.gz -C package live-btc-execution crypto-hft-engine COMMIT SHA256SUMS
       - name: Install updated binary on VPS without restarting service
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -97,6 +99,17 @@ jobs:
           (cd "$dest" && sha256sum -c SHA256SUMS)
           test ! -x "$dest/live-btc-execution"
 
+          # Stage the updated Paper collector separately. Never replace the
+          # running collector executable or restart its service here.
+          mkdir -p -m 0700 "$root/staged-crypto-hft-engine"
+          collector_dest="$root/staged-crypto-hft-engine/$commit"
+          mkdir -m 0700 "$collector_dest"
+          install -m 0700 "$tmp/crypto-hft-engine" "$collector_dest/crypto-hft-engine"
+          install -m 0600 "$tmp/COMMIT" "$collector_dest/COMMIT"
+          (cd "$collector_dest" && sha256sum crypto-hft-engine COMMIT > SHA256SUMS && sha256sum -c SHA256SUMS)
+          test -x "$collector_dest/crypto-hft-engine"
+          test "$(cat "$collector_dest/COMMIT")" = "$commit"
+
           # Back up and atomically replace the executable path. Do not restart.
           backup="$root/backup-before-manual-restart-$run"
           mkdir -m 0700 "$backup"
@@ -113,7 +126,8 @@ jobs:
           verify_running_snapshot
           systemctl --user is-active --quiet "$unit"
           systemctl --user is-active --quiet crypto-hft-engine-collector.service
-          printf 'BINARY_DEPLOYED_RESTART_PENDING %s\\n' "$commit"
+          printf 'LIVE_BTC_BINARY_DEPLOYED_RESTART_PENDING %s\\n' "$commit"
+          printf 'PAPER_COLLECTOR_BINARY_STAGED_NOT_ACTIVATED %s\\n' "$commit"
           REMOTE
 
 # Deployment trigger: validate FIFO-safe Live BTC immediate local admission; keep service running until manual restart.

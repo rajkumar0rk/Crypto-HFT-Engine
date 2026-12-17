@@ -42,6 +42,7 @@ jobs:
           from pathlib import Path
           status=json.loads(Path(sys.argv[1]).read_text())
           native=Path(sys.argv[2])
+          root=native.parent.parent
           assert status.get("state")=="running"
           age=time.time()*1000-status["updated_ms"]
           assert 0<=age<=10000, f"stale collector status: {age:.0f}ms"
