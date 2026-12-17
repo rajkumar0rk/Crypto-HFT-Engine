@@ -1,0 +1,107 @@
+name: Stop Live BTC execution safely
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/stop-live-btc.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  stop:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify flat Live account then stop execution owner
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          unit=crypto-hft-engine-live-btc-execution.service
+          root="$HOME/.local/share/crypto-hft-engine"
+          envfile="$HOME/.config/crypto-hft-engine/live-btc.env"
+          systemctl --user is-active --quiet "$unit"
+          pid="$(systemctl --user show "$unit" -p MainPID --value)"
+          test "$pid" -gt 0
+          python3 - "$root/public/live-btc.json" "$pid" <<'PY'
+          import json,pathlib,sys,time
+          p=pathlib.Path(sys.argv[1]);pid=sys.argv[2]
+          s=json.loads(p.read_text())
+          age=time.time()*1000-float(s["updated_ms"])
+          assert s.get("mode")=="live_btc_execution"
+          assert 0<=age<10000, f"stale snapshot {age:.0f}ms"
+          assert s.get("owned_lots")==0 and s.get("pending") is False
+          assert s.get("deferred_accounting")==0
+          for k in ("post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight"):
+              assert s.get(k) is False, f"{k} not false"
+          with open("/proc/"+pid+"/environ","rb") as f:
+              env=f.read().split(b"\\0")
+          assert b"HFT_LIVE_WRITE=YES" in env
+          print("LIVE_LOCAL_STATE_FLAT=YES")
+          print("LIVE_SNAPSHOT_AGE_MS="+str(round(age)))
+          PY
+          cat > "$HOME/.stop-live-preflight.py" <<'PY'
+          import hashlib,hmac,json,os,time,urllib.request
+          from urllib.parse import urlencode
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*a,**k): return None
+          op=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+          key=os.environ["HFT_LIVE_API_KEY"]; secret=os.environ["HFT_LIVE_API_SECRET"].encode()
+          account=int(os.environ["HFT_LIVE_ACCOUNT_ID"])
+          def get(path,params=None,public=False):
+              q="?"+urlencode(params) if params else ""
+              ts=str(int(time.time()))
+              h={"Accept":"application/json","User-Agent":"hft-live-stop-preflight"}
+              if not public:
+                  sig=hmac.new(secret,("GET"+ts+path+q).encode(),hashlib.sha256).hexdigest()
+                  h.update({"api-key":key,"timestamp":ts,"signature":sig})
+              req=urllib.request.Request("https://api.india.delta.exchange"+path+q,headers=h,method="GET")
+              with op.open(req,timeout=8) as r:
+                  assert r.status==200
+                  v=json.loads(r.read(1048576))
+              assert v.get("success") is True
+              return v["result"]
+          p=get("/v2/products/BTCUSD",public=True)
+          assert p["symbol"]=="BTCUSD" and p["trading_status"]=="operational"
+          pid=int(p["id"])
+          profile=get("/v2/profile")
+          assert int(profile["id"])==account
+          pos=get("/v2/positions",{"product_id":pid})
+          assert isinstance(pos,dict) and int(pos["size"])==0, "exchange BTC position is not flat"
+          orders=get("/v2/orders",{"product_ids":pid,"state":"open,pending","page_size":50})
+          assert isinstance(orders,list) and not orders, "active BTC orders remain"
+          print("EXCHANGE_ACCOUNT_IDENTITY=VERIFIED")
+          print("EXCHANGE_BTC_POSITION=FLAT")
+          print("EXCHANGE_ACTIVE_BTC_ORDERS=0")
+          PY
+          systemd-run --user --wait --pipe --collect --quiet --unit=live-stop-preflight \\
+            --property="EnvironmentFile=$envfile" --property=NoNewPrivileges=yes \\
+            /usr/bin/python3 "$HOME/.stop-live-preflight.py"
+          rm -f "$HOME/.stop-live-preflight.py"
+          systemctl --user stop "$unit"
+          if systemctl --user is-active --quiet "$unit"; then
+            echo "LIVE_STOP_FAILED" >&2
+            exit 1
+          fi
+          test "$(systemctl --user show "$unit" -p MainPID --value)" = 0
+          echo "LIVE_EXECUTION_STOPPED=YES"
+          echo "NO_ORDERS_CANCELLED_OR_SENT=YES"
+          REMOTE
