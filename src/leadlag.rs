@@ -3,8 +3,8 @@ use crate::{Quote,Side,Venue};
 use std::time::Instant;
 pub const MAX_AGE_NS:u64=2_000_000_000;
 pub const MAX_SKEW_NS:u64=1_000_000_000;
-pub const ENTRY_GAP_PPM:i128=1667;
-pub const EXIT_GAP_QUARTER_PPM:i128=1667;
+pub const ENTRY_GAP_PPM:i128=2222;
+pub const EXIT_GAP_QUARTER_PPM:i128=2222;
 pub const PAPER_GAPS_PPM:[u32;4]=[1667,1250,2000,2222];
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub enum Asset{Btc,Eth}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Action{Hold,OpenLong,OpenShort,CloseLong,CloseShort}
@@ -34,7 +34,7 @@ impl Signal{
     pub fn trace_id_from_key(asset:Asset,key:u64)->String{
         format!("llb1-{}-{key:016x}",if asset==Asset::Btc{"btc"}else{"eth"})
     }
-    // Shared Demo rule: 0.1667% entry; 0.041675% exit (exactly one quarter).
+    // Shared Paper/Demo/Live rule: 0.2222% entry; 0.05555% exit (exactly one quarter).
     // Cross-multiplication keeps both boundaries exact without floating point.
     pub fn evaluate(self)->Rules{
         let l=self.binance.bid as i128-self.delta.ask as i128;
