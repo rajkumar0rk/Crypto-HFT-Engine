@@ -1,0 +1,80 @@
+name: Read-only VPS deployment state check
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/diagnose-vps-deployment.yml']
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 3
+    steps:
+      - name: Inspect service state, hashes and paper ledger (read-only)
+        env:
+          VPS_HOST: \${{ secrets.VPS_HOST }}
+          VPS_USER: \${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: \${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: \${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "\${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          for name in collector worker dashboard live-btc-execution demo-execution demo-market-monitor; do
+            unit="crypto-hft-engine-$name.service"
+            state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
+            pid="$(systemctl --user show "$unit" -p MainPID --value 2>/dev/null || true)"
+            printf 'UNIT %s state=%s pid=%s\n' "$name" "\${state:-unknown}" "\${pid:-0}"
+            if [[ "\${pid:-0}" =~ ^[1-9][0-9]*$ ]]; then
+              printf '  EXE_SHA256 '
+              sha256sum "/proc/$pid/exe" | awk '{print $1}'
+              printf '  CMD '
+              tr '\0' ' ' < "/proc/$pid/cmdline"
+              printf '\n'
+            fi
+          done
+          printf 'COLLECTOR_COMMIT='
+          cat "$root/COLLECTOR_COMMIT" 2>/dev/null || echo missing
+          for file in "$root/bin/crypto-hft-engine" "$root/staged-crypto-hft-engine/901c8e717077ecdf8f2f6753d8371800bd8c81bc/crypto-hft-engine"; do
+            if test -f "$file"; then printf 'FILE_SHA256 %s ' "$file"; sha256sum "$file" | awk '{print $1}'; fi
+          done
+          python3 - "$root" <<'PY'
+          import json,pathlib,sys,time
+          r=pathlib.Path(sys.argv[1])
+          for name in ("public/status.json","public/live-btc.json","data/demo-execution-status.json"):
+              p=r/name
+              if not p.exists():
+                  print("STATUS",name,"missing")
+                  continue
+              try:
+                  s=json.loads(p.read_text())
+                  if name.endswith("status.json") and "native_leadlag" in s:
+                      paper=s["native_leadlag"]["paper_shadow"]
+                      print("STATUS",name,json.dumps({
+                          "state":s.get("state"),"age_ms":round(time.time()*1000-s.get("updated_ms",0)),
+                          "events":s.get("events"),"paper_authoritative":paper.get("authoritative"),
+                          "paper_journal_failed":paper.get("journal_failed"),"paper_orders_enabled":paper.get("orders_enabled"),
+                          "assets":[{"asset":x.get("asset"),"entries":x.get("entries"),"closed":x.get("closed"),
+                                     "position":x.get("position") is not None} for x in paper.get("assets",[])]
+                      },separators=(",",":")))
+                  elif name.endswith("live-btc.json"):
+                      print("STATUS",name,json.dumps({k:s.get(k) for k in ("mode","state","updated_ms","orders_enabled","owned_lots","pending","integrity_halted")},separators=(",",":")))
+                  else:
+                      print("STATUS",name,json.dumps({k:s.get(k) for k in ("mode","state","updated_ns","orders_enabled","lanes")},separators=(",",":")))
+              except Exception as e:
+                  print("STATUS",name,"parse_error",type(e).__name__)
+          PY
+          REMOTE
