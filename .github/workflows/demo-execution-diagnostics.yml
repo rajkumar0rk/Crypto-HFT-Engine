@@ -2,7 +2,7 @@ name: Read-only Demo execution diagnostics
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/demo-execution-diagnostics.yml', 'src/demo_order.rs', 'src/demo_reconcile.rs', 'src/live_btc.rs', 'src/live_btc_owner.rs']
+    paths: ['.github/workflows/demo-execution-diagnostics.yml', 'src/demo_order.rs', 'src/demo_reconcile.rs', 'src/live_btc.rs', 'src/live_btc_owner.rs', '.github/workflows/activate-ioc-evidence.yml']
   workflow_dispatch:
 permissions:
   contents: read
