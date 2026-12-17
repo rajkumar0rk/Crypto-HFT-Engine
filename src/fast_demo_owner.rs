@@ -721,7 +721,7 @@ impl FastOwner{
         assert!(s.valid(t+100,ep,5));assert!(!s.valid(t+MAX_AGE_NS+1,ep,5));assert!(!s.valid(t+100,ep,6));assert!(!s.valid(t+100,(2,2,0,true,true),5));
     }
     #[test]fn direct_payload_can_submit_when_legacy_profit_guard_rejects(){
-        let t=10_000_000_000;let d=q(2_000_000_000,2_000_100_000,t);let b=q(2_004_000_000,2_004_100_000,t);
+        let t=10_000_000_000;let d=q(2_000_000_000,2_000_100_000,t);let b=q(2_004_600_000,2_004_700_000,t);
         let product=Product{asset:Asset::Eth,id:13,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
         let signal=Signal::new(Asset::Eth,b,d,t).unwrap();assert_eq!(signal.evaluate().flat,Action::OpenLong);
         let demo=crate::demo_order::DemoQuote{quote:q(2_010_000_000,2_010_100_000,t),mark_micro:2_010_000_000,mark_at:t};
