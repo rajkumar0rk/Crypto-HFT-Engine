@@ -49,3 +49,4 @@ jobs:
 # Isolate parallel reconciliation fixtures with an atomic test-directory sequence.
 
 # Queue explicit guarded activation after the separate binary-install workflow.
+# Final Demo-first verification after the shared IOC writer and receipt guards were aligned.
