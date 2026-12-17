@@ -78,9 +78,10 @@ jobs:
                   row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
                   print("PERCENT_VARIANT_ASSET",json.dumps(row,separators=(",",":")))
           paper_trades=[]
-          for gap in (2222,):
+          for gap in (1250,2222):
               directory=native.parent/f"native-paper-{gap}"
-              assert (directory/"active").is_file(), f"{gap} ppm paper lane inactive"
+              if not (directory/"active").is_file():
+                  print("PERCENT_VARIANT_UNAVAILABLE",json.dumps({"gap_ppm":gap,"reason":"paper lane inactive or missing"}));continue
               daily={}
               for path in sorted(directory.glob("*.paper.json")):
                   record=json.loads(path.read_text())
@@ -88,8 +89,8 @@ jobs:
                   if trade is None:
                       continue
                   asset=("BTC","ETH")[record["asset"]]
-                  if gap==2222:
-                      paper_trades.append({"asset":asset,"side":trade.get("side"),"entry_signal_id":trade.get("entry_signal_id"),
+                  if gap in (1250,2222):
+                      paper_trades.append({"gap_ppm":gap,"asset":asset,"side":trade.get("side"),"entry_signal_id":trade.get("entry_signal_id"),
                           "exit_signal_id":trade.get("exit_signal_id"),"entry_at_ns":trade.get("entry_at"),"exit_at_ns":trade.get("exit_at"),
                           "entry_price":trade.get("entry"),"exit_price":trade.get("exit"),
                           "net_usd":None if trade.get("net_micro") is None else trade["net_micro"]/1e6})
@@ -140,28 +141,250 @@ jobs:
               sid=entry.get("signal_id")
               if sid:
                   live_by_entry[sid]={"execution_trace":trace,"last_trade":closed}
-          correlations=[]
-          paper_without_ids=sum(not trade.get("entry_signal_id") for trade in paper_trades)
-          for trade in paper_trades:
-              sid=trade.get("entry_signal_id")
-              if not sid:
-                  continue
-              live=live_by_entry.get(sid)
-              exit_ids={x.get("signal_id") for x in (live or {}).get("execution_trace",{}).get("exit",[]) if x.get("signal_id")}
-              correlations.append({"asset":trade["asset"],"paper_entry_signal_id":sid,
-                  "live_entry_match":live is not None,
-                  "paper_exit_signal_id":trade.get("exit_signal_id"),
-                  "live_exit_match":bool(trade.get("exit_signal_id") and trade.get("exit_signal_id") in exit_ids),
-                  "paper_net_usd":trade.get("net_usd"),
-                  "live_order_ids":[x.get("exchange_order_id") for x in ([live["execution_trace"].get("entry")] if live else []) + ((live or {}).get("execution_trace",{}).get("exit") or []) if x and x.get("exchange_order_id")]})
-          print("SIGNAL_CORRELATION",json.dumps({"gap_ppm":2222,"paper_closed_trades":len(paper_trades),
-              "paper_trades_without_signal_id_legacy":paper_without_ids,
-              "paper_trades_with_signal_id":len(paper_trades)-paper_without_ids,
-              "live_trades_with_signal_id":len(live_by_entry),
-              "entry_matches":sum(x["live_entry_match"] for x in correlations),
-              "full_lifecycle_matches":sum(x["live_entry_match"] and x["live_exit_match"] for x in correlations),
-              "entry_only_matches":sum(x["live_entry_match"] and not x["live_exit_match"] for x in correlations),
-              "unmatched_paper":sum(not x["live_entry_match"] for x in correlations),
-              "samples":correlations[-50:]},separators=(",",":")))
+          def latency_ms(end,start):
+              return round((end-start)/1_000_000,3) if isinstance(end,int) and isinstance(start,int) and end>=start>0 else None
+          def iso_ns(value):
+              return datetime.datetime.fromtimestamp(value/1e9,datetime.timezone.utc).isoformat() if isinstance(value,int) and value>0 else None
+          live_by_entry={}
+          live_dir=root/"data/live-btc/orders"
+          live_files=sorted(live_dir.glob("*.state.json"))
+          assert len(live_files)<100000, "live journal too large"
+          for n,p in enumerate(live_files,1):
+              assert p.is_file() and not p.is_symlink() and p.name==f"{n:020d}.state.json"
+              state=json.loads(p.read_text())
+              assert state.get("seq")==n
+              closed=state.get("last_trade") or {}
+              trace=closed.get("execution_trace") or {}
+              entry=trace.get("entry") or {}
+              sid=entry.get("signal_id")
+              if sid:
+                  live_by_entry[sid]={"execution_trace":trace,"last_trade":closed}
+          live_recent=sorted(live_by_entry.values(),key=lambda row:(row["execution_trace"].get("entry") or {}).get("signal_observed_ns",0))[-5:]
+          for row in live_recent:
+              trace=row["execution_trace"];closed=row["last_trade"];entry=trace.get("entry") or {}
+              exits=trace.get("exit") or []
+              exit_rows=[]
+              for leg in exits:
+                  exit_rows.append({
+                      "signal_id":leg.get("signal_id"),"signal_observed_utc":iso_ns(leg.get("signal_observed_ns")),
+                      "post_started_utc":iso_ns(leg.get("post_started_ns")),
+                      "post_completed_utc":iso_ns(leg.get("post_completed_ns")),
+                      "signal_to_post_ms":latency_ms(leg.get("post_started_ns"),leg.get("signal_observed_ns")),
+                      "post_ack_ms":latency_ms(leg.get("post_completed_ns"),leg.get("post_started_ns")),
+                      "post_to_first_fill_ms":latency_ms(trace.get("exit_first_fill_ns"),leg.get("post_started_ns")),
+                      "exchange_order_id":leg.get("exchange_order_id"),
+                      "first_fill_utc":iso_ns(trace.get("exit_first_fill_ns")),
+                      "fill_timestamps":trace.get("exit_fill_timestamps")})
+              print("LIVE_EXCHANGE_TRADE",json.dumps({
+                  "entry_signal_id":entry.get("signal_id"),"entry_signal_utc":iso_ns(entry.get("signal_observed_ns")),
+                  "entry_post_started_utc":iso_ns(entry.get("post_started_ns")),
+                  "entry_post_completed_utc":iso_ns(entry.get("post_completed_ns")),
+                  "entry_signal_to_post_ms":latency_ms(entry.get("post_started_ns"),entry.get("signal_observed_ns")),
+                  "entry_post_ack_ms":latency_ms(entry.get("post_completed_ns"),entry.get("post_started_ns")),
+                  "entry_post_to_first_fill_ms":latency_ms(trace.get("entry_first_fill_ns"),entry.get("post_started_ns")),
+                  "entry_exchange_order_id":entry.get("exchange_order_id"),
+                  "entry_first_fill_utc":iso_ns(trace.get("entry_first_fill_ns")),
+                  "entry_fill_timestamps":trace.get("entry_fill_timestamps"),
+                  "exit_legs":exit_rows,
+                  "gross_usd":None if closed.get("gross_e8") is None else closed.get("gross_e8")/1e8,
+                  "net_before_funding_tax_usd":closed.get("net_before_funding_tax_usd"),
+                  "net_status":closed.get("net_pnl_status")},separators=(",",":")))
+          for gap in (1250,2222):
+              cohort=[trade for trade in paper_trades if trade.get("gap_ppm")==gap]
+              correlations=[]
+              for trade in cohort:
+                  sid=trade.get("entry_signal_id")
+                  if not sid:continue
+                  live=live_by_entry.get(sid)
+                  exit_ids={x.get("signal_id") for x in (live or {}).get("execution_trace",{}).get("exit",[]) if x.get("signal_id")}
+                  correlations.append({"asset":trade["asset"],"paper_entry_signal_id":sid,
+                      "live_entry_match":live is not None,"paper_exit_signal_id":trade.get("exit_signal_id"),
+                      "live_exit_match":bool(trade.get("exit_signal_id") and trade.get("exit_signal_id") in exit_ids),
+                      "paper_net_usd":trade.get("net_usd"),
+                      "live_order_ids":[x.get("exchange_order_id") for x in ([live["execution_trace"].get("entry")] if live else []) + ((live or {}).get("execution_trace",{}).get("exit") or []) if x and x.get("exchange_order_id")]})
+              paper_without_ids=sum(not trade.get("entry_signal_id") for trade in cohort)
+              print("SIGNAL_CORRELATION",json.dumps({"gap_ppm":gap,"paper_closed_trades":len(cohort),
+                  "paper_trades_without_signal_id_legacy":paper_without_ids,
+                  "paper_trades_with_signal_id":len(cohort)-paper_without_ids,
+                  "live_trades_with_signal_id":len(live_by_entry),
+                  "entry_matches":sum(x["live_entry_match"] for x in correlations),
+                  "full_lifecycle_matches":sum(x["live_entry_match"] and x["live_exit_match"] for x in correlations),
+                  "entry_only_matches":sum(x["live_entry_match"] and not x["live_exit_match"] for x in correlations),
+                  "unmatched_paper":sum(not x["live_entry_match"] for x in correlations),
+                  "samples":correlations[-50:]},separators=(",",":")))
           PY
           REMOTE
+      - name: Read Demo exchange receipts and POST/fill timings (read-only)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          ssh -F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          echo "DEMO_SERVICE_STATE=$(systemctl --user is-active crypto-hft-engine-demo-execution.service || true)"
+          echo "LIVE_SERVICE_STATE=$(systemctl --user is-active crypto-hft-engine-live-btc-execution.service || true)"
+          systemd-run --user --quiet --wait --pipe --collect \
+            -p "EnvironmentFile=$HOME/.config/crypto-hft-engine/demo.env" \
+            -p "EnvironmentFile=$HOME/.config/crypto-hft-engine/live-btc.env" \
+            -p "Environment=HFT_LIVE_WRITE=NO" \
+            /usr/bin/python3 - "$root" <<'PY'
+          import json,sys,re,datetime,os,time,hmac,hashlib
+          from pathlib import Path
+          from urllib.request import Request,build_opener,ProxyHandler,HTTPRedirectHandler
+          root=Path(sys.argv[1]);demo=root/"data/demo-execution-journal"
+          def ns(value):
+              if not isinstance(value,str) or not value:return None
+              try:
+                  dt=datetime.datetime.fromisoformat(value.replace("Z","+00:00"))
+                  sec=int(dt.replace(microsecond=0).timestamp())
+                  m=re.search(r"\.(\d+)",value)
+                  frac=int(((m.group(1) if m else "")+"000000000")[:9])
+                  return sec*1_000_000_000+frac
+              except Exception:return None
+          def utc(value):
+              return datetime.datetime.fromtimestamp(value/1e9,datetime.timezone.utc).isoformat() if isinstance(value,int) and value>0 else None
+          def ms(end,start):
+              return round((end-start)/1_000_000,3) if isinstance(end,int) and isinstance(start,int) and end>=start>0 else None
+          status_path=root/"public/demo-execution-status.json"
+          try:
+              s=json.loads(status_path.read_text())
+              print("DEMO_GAP_CONFIG",json.dumps({k:s.get(k) for k in ("entry_gap_pct","exit_gap_pct","entry_gap_ppm","exit_gap_quarter_ppm","state","orders_enabled","diagnostic")},separators=(",",":")))
+          except Exception as e:print("DEMO_GAP_CONFIG_UNAVAILABLE",type(e).__name__)
+          paths=sorted(demo.glob("*.state.json"))
+          records=[];bad=0
+          for p in paths:
+              try:
+                  row=json.loads(p.read_text())
+                  if row.get("seq") is None or p.name!=f"{row['seq']:020d}.state.json":bad+=1;continue
+                  records.append(row)
+              except Exception:bad+=1
+          print("DEMO_JOURNAL_SNAPSHOT",json.dumps({"records_read":len(records),"partial_or_invalid_records_skipped":bad,"latest_seq":records[-1].get("seq") if records else None}))
+          intents={}
+          for row in records:
+              ev=row.get("event") or {}
+              if ev.get("kind")=="intent_prepared" and isinstance(ev.get("id"),str):
+                  intents[ev["id"]]={"asset":"BTC" if ev.get("asset")==0 else "ETH","asset_index":ev.get("asset"),
+                      "admitted_ns":ev.get("admitted_ns"),"body":ev.get("body") or {}}
+          legs=[]
+          for row in records:
+              ev=row.get("event") or {}
+              if ev.get("kind")!="exchange_reconcile" or ev.get("deferred_accounting") is not True:continue
+              evidence=ev.get("evidence") or {};order=evidence.get("order") or {};oid=order.get("id")
+              intent=intents.get(oid)
+              fills=evidence.get("fills") or []
+              if not intent or not fills:continue
+              try:
+                  lots=sum(int(x["lots"]) for x in fills)
+                  filled=int(order.get("filled",0))
+                  if lots!=filled or filled<=0:continue
+                  total=sum(int(x["price_e8"])*int(x["lots"]) for x in fills)
+                  avg=total/lots/1e8
+                  fees=sum(int(x.get("commission_e8",0)) for x in fills)/1e8
+                  fill_ns=[ns(x.get("created_at")) for x in fills]
+                  fill_ns=[x for x in fill_ns if x is not None]
+                  if not fill_ns:continue
+                  diag=evidence.get("order_diagnostics") or {}
+                  created_ns=int(diag["created_us"])*1000 if isinstance(diag.get("created_us"),int) else None
+                  audit_path=demo/(oid+".submission.jsonl");post=ack=None
+                  try:
+                      lines=audit_path.read_text().splitlines()
+                      if len(lines)>=2:
+                          sub=json.loads(lines[-1])
+                          post=sub.get("post_at_ns");ack=sub.get("ack_at_ns")
+                  except Exception:pass
+                  body=intent["body"]
+                  legs.append({"asset":intent["asset"],"asset_index":intent["asset_index"],"client_order_id":oid,
+                      "reduce_only":body.get("reduce_only"),"side":body.get("side"),"lots":lots,
+                      "entry_admitted_ns":intent.get("admitted_ns"),"post_ns":post,"ack_ns":ack,
+                      "exchange_order_id":evidence.get("exchange_order_id"),"exchange_created_ns":created_ns,
+                      "first_fill_ns":min(fill_ns),"last_fill_ns":max(fill_ns),"avg_fill_price":avg,
+                      "commission_usd":fees,"time_in_force":diag.get("time_in_force"),
+                      "closed_accounting":ev.get("closed_accounting")})
+              except Exception:continue
+          legs.sort(key=lambda x:x["first_fill_ns"])
+          print("DEMO_EXCHANGE_LEGS",len(legs))
+          for leg in legs[-12:]:
+              print("DEMO_EXCHANGE_LEG",json.dumps({
+                  "asset":leg["asset"],"client_order_id":leg["client_order_id"],"exchange_order_id":leg["exchange_order_id"],
+                  "reduce_only":leg["reduce_only"],"side":leg["side"],"lots":leg["lots"],"avg_fill_price":round(leg["avg_fill_price"],8),
+                  "commission_usd":round(leg["commission_usd"],8),"time_in_force":leg["time_in_force"],
+                  "admitted_utc":utc(leg["entry_admitted_ns"]),"post_utc":utc(leg["post_ns"]),"ack_utc":utc(leg["ack_ns"]),
+                  "exchange_created_utc":utc(leg["exchange_created_ns"]),"first_fill_utc":utc(leg["first_fill_ns"]),
+                  "admitted_to_post_ms":ms(leg["post_ns"],leg["entry_admitted_ns"]),
+                  "post_ack_ms":ms(leg["ack_ns"],leg["post_ns"]),
+                  "post_to_exchange_created_ms":ms(leg["exchange_created_ns"],leg["post_ns"]),
+                  "created_to_first_fill_ms":ms(leg["first_fill_ns"],leg["exchange_created_ns"]),
+                  "post_to_first_fill_ms":ms(leg["first_fill_ns"],leg["post_ns"])},separators=(",",":")))
+          open_positions={}
+          for leg in legs:
+              a=leg["asset"]
+              if leg["reduce_only"] is False:
+                  open_positions[a]=leg
+              elif leg["reduce_only"] is True:
+                  entry=open_positions.pop(a,None)
+                  if not entry or entry["lots"]!=leg["lots"]:
+                      print("DEMO_UNPAIRED_EXIT",json.dumps({"asset":a,"client_order_id":leg["client_order_id"],"lots":leg["lots"]}))
+                      continue
+                  close=leg.get("closed_accounting") or {}
+                  gross=close.get("gross_e8");fee=close.get("reported_commission_e8")
+                  print("DEMO_EXCHANGE_TRADE",json.dumps({
+                      "asset":a,"direction":"LONG" if entry["side"]=="buy" else "SHORT","lots":leg["lots"],
+                      "entry_order_id":entry["exchange_order_id"],"exit_order_id":leg["exchange_order_id"],
+                      "entry_fill_utc":utc(entry["first_fill_ns"]),"exit_fill_utc":utc(leg["first_fill_ns"]),
+                      "entry_avg_price":round(entry["avg_fill_price"],8),"exit_avg_price":round(leg["avg_fill_price"],8),
+                      "entry_post_to_fill_ms":ms(entry["first_fill_ns"],entry["post_ns"]),
+                      "exit_post_to_fill_ms":ms(leg["first_fill_ns"],leg["post_ns"]),
+                      "entry_admitted_to_post_ms":ms(entry["post_ns"],entry["entry_admitted_ns"]),
+                      "exit_admitted_to_post_ms":ms(leg["post_ns"],leg["entry_admitted_ns"]),
+                      "entry_commission_usd":round(entry["commission_usd"],8),"exit_commission_usd":round(leg["commission_usd"],8),
+                      "gross_usd":None if gross is None else gross/1e8,
+                      "reported_commission_usd":None if fee is None else fee/1e8,
+                      "net_before_unverified_gst_funding_usd":None if gross is None or fee is None else (gross-fee)/1e8,
+                      "funding_verified":False,"gst_verified":False},separators=(",",":")))
+          for a,leg in open_positions.items():print("DEMO_OPEN_UNPAIRED_ENTRY",json.dumps({"asset":a,"client_order_id":leg["client_order_id"],"lots":leg["lots"]}))
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):return None
+          opener=build_opener(ProxyHandler({}),NoRedirect())
+          def exchange_order(host,key,secret,account,oid,tag):
+              if not all((host,key,secret,account,oid)):return
+              path=f"/v2/orders/{oid}";ts=str(int(time.time()))
+              sig=hmac.new(secret.encode(),("GET"+ts+path).encode(),hashlib.sha256).hexdigest()
+              req=Request(host+path,headers={"api-key":key,"timestamp":ts,"signature":sig,"Accept":"application/json","User-Agent":"hft-triple-trade-readonly-audit"},method="GET")
+              try:
+                  with opener.open(req,timeout=6) as response:doc=json.loads(response.read(262145))
+                  o=doc.get("result") or {}
+                  print(tag,json.dumps({"http":200,"success":doc.get("success") is True,"account_match":str(o.get("user_id"))==str(account),
+                      "id_match":str(o.get("id"))==str(oid),"product_symbol":o.get("product_symbol"),"side":o.get("side"),
+                      "size":o.get("size"),"unfilled_size":o.get("unfilled_size"),"order_type":o.get("order_type"),
+                      "time_in_force":o.get("time_in_force"),"reduce_only":o.get("reduce_only"),"state":o.get("state"),
+                      "average_fill_price":o.get("average_fill_price"),"created_at":o.get("created_at"),"updated_at":o.get("updated_at")},separators=(",",":")))
+              except Exception as e:print(tag,json.dumps({"verified":False,"error":type(e).__name__}))
+          demo_key=os.environ.get("DELTA_DEMO_API_KEY");demo_secret=os.environ.get("DELTA_DEMO_API_SECRET")
+          demo_account=os.environ.get("EXPECTED_DELTA_ACCOUNT_ID")
+          live_key=os.environ.get("HFT_LIVE_API_KEY");live_secret=os.environ.get("HFT_LIVE_API_SECRET")
+          live_account=os.environ.get("HFT_LIVE_ACCOUNT_ID")
+          for leg in legs[-12:]:
+              exchange_order("https://cdn-ind.testnet.deltaex.org",demo_key,demo_secret,demo_account,leg["exchange_order_id"],"DEMO_EXCHANGE_ORDER_DETAIL")
+          for row in live_recent:
+              t=row["execution_trace"];en=t.get("entry") or {}
+              ids=[en.get("exchange_order_id")]+[x.get("exchange_order_id") for x in t.get("exit") or []]
+              for oid in dict.fromkeys(x for x in ids if x):
+                  exchange_order("https://api.india.delta.exchange",live_key,live_secret,live_account,oid,"LIVE_EXCHANGE_ORDER_DETAIL")
+          PY
+          REMOTE
+
