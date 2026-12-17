@@ -206,7 +206,7 @@ fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
         p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id{return false}
     if i.reduce_only{
         i.before==if buy{-i.size}else{i.size}&&p.limit_micro==0&&p.body["order_type"]=="market_order"&&
-            p.body.get("limit_price").is_none()&&p.body.get("time_in_force").is_none()&&p.reserve_micro==0&&p.stop_micro.is_none()&&
+            p.body.get("limit_price").is_none()&&p.body["time_in_force"]=="ioc"&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
         if p.body["order_type"]!="market_order"||p.body.get("time_in_force").is_some()||p.body.get("limit_price").is_some(){return false}
@@ -272,7 +272,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let low_available=plan_config(p,s,t,10_000_000,0,false,"multi",c).unwrap();
         assert!(low_available.reserve_micro>10_000_000); // availability no longer gates Live admission
         let s=Signal::new(Asset::Btc,q,q,t).unwrap();
-        for owned in [-3,2]{let a=plan_config(p,s,t,0,owned,false,"exit",c).unwrap();assert_eq!(a.intent.size,owned.abs());assert!(a.intent.reduce_only);
+        for owned in [-3,2]{let a=plan_config(p,s,t,0,owned,false,"exit",c).unwrap();assert_eq!(a.intent.size,owned.abs());assert!(a.intent.reduce_only);assert_eq!(a.body["time_in_force"],"ioc");
             #[cfg(feature="live-orders")]assert!(submission_shape_config(&a,t,c));
         }
     }
