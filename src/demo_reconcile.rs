@@ -460,7 +460,7 @@ mod end_to_end {
     fn order_json(a:Asset,i:&Intent,oid:u64,filled:i32)->Value{
         json!({"success":true,"result":{"id":oid,"user_id":ACCOUNT,"product_id":i.product_id,"product_symbol":symbol(a),
         "client_order_id":i.id,"size":i.size,"unfilled_size":i.size-filled,"state":if filled==i.size{"closed"}else{"cancelled"},
-        "side":if i.side==Direction::Buy{"buy"}else{"sell"},"reduce_only":i.reduce_only}})
+        "side":if i.side==Direction::Buy{"buy"}else{"sell"},"reduce_only":i.reduce_only,"order_type":"market_order","time_in_force":if i.reduce_only{"ioc"}else{"gtc"}}})
     }
     // Use the real Step 3 parsers, not invented reconciliation booleans.
     fn receipts(a:Asset,i:&Intent,oid:u64,filled:i32,t:u64)->Evidence{
