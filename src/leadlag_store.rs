@@ -907,7 +907,7 @@ impl DurableRuntime{
         assert!(s.runtime().demo.iter().all(|l|l.pending.is_some()));
         assert!(!s.recovery_ready());drop(s);std::fs::remove_dir_all(d).unwrap();
     }
-    fn open_signal(s:&mut DurableRuntime,t:u64){s.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,t)),t,paper(t)).unwrap();s.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,t)),t,paper(t)).unwrap();}
+    fn open_signal(s:&mut DurableRuntime,t:u64){s.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,t)),t,paper(t)).unwrap();s.market(Asset::Btc,Venue::Binance,Some(q(50_113_000_000,50_114_000_000,t)),t,paper(t)).unwrap();}
     #[test]fn unchanged_quotes_do_not_write_and_risk_transitions_do(){
         let d=dir();let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         let initial=s.seq;
