@@ -62,5 +62,7 @@ PY
   if [[ "$n" == 12 ]];then exit 4;fi
   sleep 2
 done
-for u in collector worker dashboard; do systemctl --user is-active "crypto-hft-engine-$u.service";done
+for u in collector dashboard; do systemctl --user is-active "crypto-hft-engine-$u.service";done
+worker_state="$(systemctl --user is-active crypto-hft-engine-worker.service 2>/dev/null || true)"
+echo "ARCHIVE_WORKER_EXISTING_STATE=${worker_state:-unknown}"
 systemctl --user is-active crypto-hft-engine-leadlag-dashboard.timer
