@@ -260,7 +260,7 @@ jobs:
               return datetime.datetime.fromtimestamp(value/1e9,datetime.timezone.utc).isoformat() if isinstance(value,int) and value>0 else None
           def ms(end,start):
               return round((end-start)/1_000_000,3) if isinstance(end,int) and isinstance(start,int) and end>=start>0 else None
-          status_path=root/"public/demo-execution-status.json"
+          status_path=root/"data/demo-execution-status.json"
           try:
               s=json.loads(status_path.read_text())
               print("DEMO_GAP_CONFIG",json.dumps({k:s.get(k) for k in ("entry_gap_pct","exit_gap_pct","entry_gap_ppm","exit_gap_quarter_ppm","state","orders_enabled","diagnostic")},separators=(",",":")))
@@ -380,6 +380,21 @@ jobs:
           live_account=os.environ.get("HFT_LIVE_ACCOUNT_ID")
           for leg in legs[-12:]:
               exchange_order("https://cdn-ind.testnet.deltaex.org",demo_key,demo_secret,demo_account,leg["exchange_order_id"],"DEMO_EXCHANGE_ORDER_DETAIL")
+          live_recent=[]
+          live_dir=root/"data/live-btc/orders"
+          live_by_entry={}
+          live_files=sorted(live_dir.glob("*.state.json"))
+          for n,p in enumerate(live_files,1):
+              try:
+                  state=json.loads(p.read_text())
+                  if state.get("seq")!=n:continue
+                  closed=state.get("last_trade") or {}
+                  trace=closed.get("execution_trace") or {}
+                  entry=trace.get("entry") or {}
+                  sid=entry.get("signal_id")
+                  if sid:live_by_entry[sid]={"execution_trace":trace,"last_trade":closed}
+              except Exception:continue
+          live_recent=sorted(live_by_entry.values(),key=lambda row:(row["execution_trace"].get("entry") or {}).get("signal_observed_ns",0))[-5:]
           for row in live_recent:
               t=row["execution_trace"];en=t.get("entry") or {}
               ids=[en.get("exchange_order_id")]+[x.get("exchange_order_id") for x in t.get("exit") or []]
