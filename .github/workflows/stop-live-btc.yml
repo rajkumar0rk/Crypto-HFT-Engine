@@ -26,8 +26,8 @@ jobs:
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
-          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
           ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
@@ -53,7 +53,7 @@ jobs:
           for k in ("post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight"):
               assert s.get(k) is False, f"{k} not false"
           with open("/proc/"+pid+"/environ","rb") as f:
-              env=f.read().split(b"\\0")
+              env=f.read().split(b"\0")
           assert b"HFT_LIVE_WRITE=YES" in env
           print("LIVE_LOCAL_STATE_FLAT=YES")
           print("LIVE_SNAPSHOT_AGE_MS="+str(round(age)))
@@ -92,8 +92,8 @@ jobs:
           print("EXCHANGE_BTC_POSITION=FLAT")
           print("EXCHANGE_ACTIVE_BTC_ORDERS=0")
           PY
-          systemd-run --user --wait --pipe --collect --quiet --unit=live-stop-preflight \\
-            --property="EnvironmentFile=$envfile" --property=NoNewPrivileges=yes \\
+          systemd-run --user --wait --pipe --collect --quiet --unit=live-stop-preflight \
+            --property="EnvironmentFile=$envfile" --property=NoNewPrivileges=yes \
             /usr/bin/python3 "$HOME/.stop-live-preflight.py"
           rm -f "$HOME/.stop-live-preflight.py"
           systemctl --user stop "$unit"
