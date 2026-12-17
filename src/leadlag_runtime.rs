@@ -127,7 +127,7 @@ impl Runtime{
         let t=1_775_000_000_000_000_000;
         let none=PaperEvidence{terms:None,funding:None,mark:None};
         r.ingest_raw(0,t,br#"{"type":"ob_l1","sy":"ETHUSD","bp":"2000","ap":"2000","bs":"5","as":"5","ts":1775000000000000}"#,t,[none;2]);
-        r.ingest_raw(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2004","a":"2004","B":"1","A":"1","T":1775000000000,"u":1}}"#,t,[none;2]);
+        r.ingest_raw(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2004.5","a":"2004.5","B":"1","A":"1","T":1775000000000,"u":1}}"#,t,[none;2]);
         assert_eq!(r.candidate(Asset::Eth,t),Some((Action::OpenLong,Action::OpenLong)));
         assert_eq!(r.candidate(Asset::Btc,t),None);
         assert_eq!(r.paper[1].entries,0);
@@ -137,7 +137,7 @@ impl Runtime{
     #[test]fn regressing_delta_quote_cannot_fill_risk_exit(){
         let mut r=Runtime::new(12,13).unwrap();
         r.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,T)),T,evidence(T));
-        r.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,T)),T,evidence(T));
+        r.market(Asset::Btc,Venue::Binance,Some(q(50_113_000_000,50_114_000_000,T)),T,evidence(T));
         assert_eq!(r.paper[0].entries,1);
         let t=T+100;let mut e=evidence(t);e.mark=Some(Mark{at:t,price:45_000_000_000});
         assert!(r.market(Asset::Btc,Venue::Delta,Some(q(45_000_000_000,45_001_000_000,T-1)),t,e).is_none());
@@ -148,7 +148,7 @@ impl Runtime{
         let dir=std::env::temp_dir().join(format!("hft-runtime-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));std::fs::create_dir(&dir).unwrap();
         let mut r=Runtime::new(12,13).unwrap();
         r.market(Asset::Btc,Venue::Delta,Some(q(50_000_000_000,50_001_000_000,T)),T,evidence(T));
-        r.market(Asset::Btc,Venue::Binance,Some(q(50_102_000_000,50_103_000_000,T)),T,evidence(T));
+        r.market(Asset::Btc,Venue::Binance,Some(q(50_113_000_000,50_114_000_000,T)),T,evidence(T));
         assert_eq!(r.paper[0].entries,1);assert_eq!(r.paper[1].entries,0);
         let mut bad=demo(T,0);bad.account_verified=false;assert!(r.prepare_mock(Asset::Btc,bad,T,"bad",&dir).unwrap().is_none());
         let p=r.prepare_mock(Asset::Btc,demo(T,0),T,"entry",&dir).unwrap().unwrap();
