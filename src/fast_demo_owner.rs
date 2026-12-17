@@ -3,7 +3,7 @@
 //! A bounded account snapshot is invalidated on account events and journal
 //! transitions. Unknown submissions are reconciled, never retried.
 use crate::{demo_owner::{Market,Cycle},demo_recovery::Reader,demo_writer::{DemoWriter,Submission},
-    demo_private::Status,leadlag::{Action,Asset,Signal,MAX_AGE_NS},leadlag_execution::{Lane,Outcome,Intent,Direction,Terminal},
+    demo_private::Status,leadlag::{Action,Asset,Signal,MAX_AGE_NS,DEMO_ENTRY_GAP_PPM,DEMO_EXIT_GAP_QUARTER_PPM},leadlag_execution::{Lane,Outcome,Intent,Direction,Terminal},
     leadlag_store::DurableRuntime,demo_order::{Prepared,Product,SignalPriceSource,SHARED_CAPITAL_MICRO},
     signal_ipc::Latest,Side};
 use std::{path::Path,rc::Rc,time::{Instant,Duration}};
@@ -111,7 +111,7 @@ fn label(a:Asset)->&'static str{if a==Asset::Btc{"BTC"}else{"ETH"}}
 pub fn price_guard(m:Market,a:Action,p:Product,limit:i64,now:u64)->bool{
     if !entry(a){return true}
     let Some(s)=Signal::new(m.signal.asset,m.signal.binance,m.demo.quote,now)else{return false};
-    if s.evaluate().flat!=a{return false}
+    if s.evaluate_with_gaps(DEMO_ENTRY_GAP_PPM,DEMO_EXIT_GAP_QUARTER_PPM).flat!=a{return false}
     let q=m.demo.quote;
     let price=limit.max(s.binance.ask).max(q.ask) as i128;
     let edge=if a==Action::OpenLong{s.binance.bid as i128-limit as i128}else{limit as i128-s.binance.ask as i128};
@@ -421,7 +421,7 @@ impl FastOwner{
             let i=index(a);let l=&self.state.runtime().demo[i];
             l.owned!=0&&!l.halted&&l.pending.is_none()&&self.posts[i].is_none()&&self.rec[i].is_none()&&
                 self.reader.startup_ready()[i]&&exit_signals[i].is_some_and(|sig|
-                    self.unprotected_exit[i]||matches!(sig.evaluate().for_position(pos(l)),Action::CloseLong|Action::CloseShort))
+                    self.unprotected_exit[i]||matches!(sig.evaluate_with_gaps(DEMO_ENTRY_GAP_PPM,DEMO_EXIT_GAP_QUARTER_PPM).for_position(pos(l)),Action::CloseLong|Action::CloseShort))
         });
         // Accounting is a separate per-asset FIFO. No accounting task is
         // joined on the signal/exit path; only a completed result is drained.
@@ -527,7 +527,7 @@ impl FastOwner{
             let next=production[i].map(|sig|{
                 if self.unprotected_exit[i]&&lane.owned!=0{
                     if lane.owned>0{Action::CloseLong}else{Action::CloseShort}
-                }else{sig.evaluate().for_position(pos(lane))}
+                }else{sig.evaluate_with_gaps(DEMO_ENTRY_GAP_PPM,DEMO_EXIT_GAP_QUARTER_PPM).for_position(pos(lane))}
             }).unwrap_or(Action::Hold);
             if production[i].is_some(){self.metrics.signal_eval_ns[i].push(signal_timer.elapsed().as_nanos().min(u64::MAX as u128) as u64);}
             self.audit.observe(i,now,next,production[i].is_some());
