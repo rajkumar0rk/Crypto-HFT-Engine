@@ -24,7 +24,7 @@ pub(crate) fn validate(p:&Prepared,lane:&Lane,pid:u64,now:u64)->R<()>{
        p.valid_until_ns-now>crate::leadlag::MAX_AGE_NS{return Err("unverified or expired Demo intent".into());}
     let mut expected=if i.reduce_only{
         json!({"product_id":pid,"size":i.size,"side":if i.side==Direction::Buy{"buy"}else{"sell"},
-            "order_type":"market_order","reduce_only":true,"client_order_id":i.id})
+            "order_type":"market_order","reduce_only":true,"time_in_force":"ioc","client_order_id":i.id})
     }else{
         json!({"product_id":pid,"size":i.size,"side":if i.side==Direction::Buy{"buy"}else{"sell"},
             "order_type":"market_order","reduce_only":false,"client_order_id":i.id})
