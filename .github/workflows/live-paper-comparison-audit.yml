@@ -76,6 +76,7 @@ jobs:
                   row["known_net_usd"]=None if row["known_net_micro"] is None else row["known_net_micro"]/1e6
                   row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
                   print("PERCENT_VARIANT_ASSET",json.dumps(row,separators=(",",":")))
+          paper_trades=[]
           for gap in (1667,):
               directory=native.parent/f"native-paper-{gap}"
               assert (directory/"active").is_file(), f"{gap} ppm paper lane inactive"
@@ -86,6 +87,11 @@ jobs:
                   if trade is None:
                       continue
                   asset=("BTC","ETH")[record["asset"]]
+                  if gap==1667:
+                      paper_trades.append({"asset":asset,"side":trade.get("side"),"entry_signal_id":trade.get("entry_signal_id"),
+                          "exit_signal_id":trade.get("exit_signal_id"),"entry_at_ns":trade.get("entry_at"),"exit_at_ns":trade.get("exit_at"),
+                          "entry_price":trade.get("entry"),"exit_price":trade.get("exit"),
+                          "net_usd":None if trade.get("net_micro") is None else trade["net_micro"]/1e6})
                   day=datetime.datetime.fromtimestamp(trade["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).date().isoformat()
                   row=daily.setdefault((asset,day),{"closed":0,"wins":0,"losses":0,"gross_micro":0,"fees_micro":0,"net_micro":0,"unknown_net":0})
                   row["closed"]+=1
@@ -117,7 +123,39 @@ jobs:
                               "entry":trade.get("entry"),"exit":trade.get("exit"),"gross_usd":trade["gross_micro"]/1e6,
                               "fees_usd":trade["fees_micro"]/1e6,"net_usd":None if trade.get("net_micro") is None else trade["net_micro"]/1e6,
                               "entry_signal_id":trade.get("entry_signal_id"),"exit_signal_id":trade.get("exit_signal_id"),
-                              "entry_signal_ns":trade.get("entry_signal_ns"),"exit_signal_ns":trade.get("exit_signal_ns)}
+                              "entry_signal_ns":trade.get("entry_signal_ns"),"exit_signal_ns":trade.get("exit_signal_ns")}
                           print("PERCENT_VARIANT_TRADE",json.dumps(detail,separators=(",",":")))
+          live_by_entry={}
+          live_dir=root/"data/live-btc/orders"
+          live_files=sorted(live_dir.glob("*.state.json"))
+          assert len(live_files)<100000, "live journal too large"
+          for n,p in enumerate(live_files,1):
+              assert p.is_file() and not p.is_symlink() and p.name==f"{n:020d}.state.json"
+              state=json.loads(p.read_text())
+              assert state.get("seq")==n
+              closed=state.get("last_trade") or {}
+              trace=closed.get("execution_trace") or {}
+              entry=trace.get("entry") or {}
+              sid=entry.get("signal_id")
+              if sid:
+                  live_by_entry[sid]={"execution_trace":trace,"last_trade":closed}
+          correlations=[]
+          for trade in paper_trades:
+              sid=trade.get("entry_signal_id")
+              live=live_by_entry.get(sid) if sid else None
+              exit_ids={x.get("signal_id") for x in (live or {}).get("execution_trace",{}).get("exit",[]) if x.get("signal_id")}
+              correlations.append({"asset":trade["asset"],"paper_entry_signal_id":sid,
+                  "live_entry_match":live is not None,
+                  "paper_exit_signal_id":trade.get("exit_signal_id"),
+                  "live_exit_match":bool(trade.get("exit_signal_id") and trade.get("exit_signal_id") in exit_ids),
+                  "paper_net_usd":trade.get("net_usd"),
+                  "live_order_ids":[x.get("exchange_order_id") for x in ([live["execution_trace"].get("entry")] if live else []) + ((live or {}).get("execution_trace",{}).get("exit") or []) if x and x.get("exchange_order_id")]})
+          print("SIGNAL_CORRELATION",json.dumps({"gap_ppm":1667,"paper_closed_trades":len(paper_trades),
+              "live_trades_with_signal_id":len(live_by_entry),
+              "entry_matches":sum(x["live_entry_match"] for x in correlations),
+              "full_lifecycle_matches":sum(x["live_entry_match"] and x["live_exit_match"] for x in correlations),
+              "entry_only_matches":sum(x["live_entry_match"] and not x["live_exit_match"] for x in correlations),
+              "unmatched_paper":sum(not x["live_entry_match"] for x in correlations),
+              "samples":correlations[-50:]},separators=(",",":")))
           PY
           REMOTE
