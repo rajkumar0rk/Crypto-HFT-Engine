@@ -4,7 +4,9 @@ umask 077
 run="$1"
 [[ "$run" =~ ^[0-9]+$ && "$(hostname -s)" == delta-demo-trading ]]
 root="$HOME/.local/share/crypto-hft-engine"
-systemctl --user is-active crypto-hft-engine-leadlag-paper.service
+# Paper observer is hosted in the collector process; there is no separate leadlag-paper unit.
+systemctl --user is-active --quiet crypto-hft-engine-collector.service
+systemctl --user is-active --quiet crypto-hft-engine-dashboard.service
 package="$HOME/.hft-dashboard-$run.tar.gz"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage";rm -f "$package"' EXIT
@@ -59,4 +61,5 @@ PY
   if [[ "$n" == 12 ]];then exit 4;fi
   sleep 2
 done
-for u in collector worker dashboard leadlag-paper; do systemctl --user is-active "crypto-hft-engine-$u.service";done
+for u in collector worker dashboard; do systemctl --user is-active "crypto-hft-engine-$u.service";done
+systemctl --user is-active crypto-hft-engine-leadlag-dashboard.timer
