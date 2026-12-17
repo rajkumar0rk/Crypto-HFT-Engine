@@ -38,7 +38,7 @@ impl LiveConfig {
         if let Some(v)=get("HFT_LIVE_LEVERAGE")?{c.leverage=v.parse().map_err(|_|"invalid leverage")?;}
         if let Some(v)=get("HFT_LIVE_LOTS")?{c.lots=v.parse().map_err(|_|"invalid lots")?;}
         // Legacy absolute-dollar entry/exit gap variables are intentionally not read.
-        // Live thresholds are fixed at 0.1667% entry and 0.041675% exit.
+        // Live thresholds use the shared constants: 0.2222% entry and 0.05555% exit.
         if let Some(v)=get("HFT_LIVE_DAILY_LOSS_USD")?{c.daily_loss_micro=fixed(v)?;}
         if get("HFT_LIVE_MARGIN_MODE")?.is_some_and(|v|v!="isolated"){return Err("isolated margin required".into())}
         if !c.valid(){return Err("unsupported live configuration".into())}Ok(c)
@@ -250,7 +250,7 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
-    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_ppm":ENTRY_GAP_PPM,"entry_gap_pct":0.1667,"exit_gap_quarter_ppm":EXIT_GAP_QUARTER_PPM,"exit_gap_pct":0.041675,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
+    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_ppm":ENTRY_GAP_PPM,"entry_gap_pct":ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":EXIT_GAP_QUARTER_PPM,"exit_gap_pct":EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -279,8 +279,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
         let price=50_000_000_000i64;
         let delta=q(price,price);
-        let entry=price*1667/1_000_000;
-        let exit=price*1667/4_000_000;
+        let entry=price*ENTRY_GAP_PPM as i64/1_000_000;
+        let exit=price*EXIT_GAP_QUARTER_PPM as i64/4_000_000;
         let signal=|offset|Signal::new(Asset::Btc,q(price+offset,price+offset),delta,1).unwrap();
         let c=LiveConfig::default();
         assert_eq!(c.action(signal(entry),0),Action::OpenLong);
