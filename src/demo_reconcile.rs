@@ -483,7 +483,7 @@ mod end_to_end {
     fn verify(s:&mut DurableRuntime,t:u64){
         for a in [Asset::Btc,Asset::Eth]{let owned=s.runtime().demo[index(a)].owned;assert!(s.verify_recovered_mock(a,demo(a,t,owned),t).unwrap());}
     }
-    // Keep both asset fixtures above the shared 0.2222% entry threshold.
+    // Keep both asset fixtures above the shared 0.2222% entry threshold after the helper's 0.1m quote spread.
     fn signal(s:&mut DurableRuntime,a:Asset,t:u64,open:bool){
         let b=base(a);let gap=if a==Asset::Btc{150_000_000}else{4_600_000};
         s.market(a,Venue::Delta,Some(q(b,t)),t,evidence(a,t)).unwrap();
