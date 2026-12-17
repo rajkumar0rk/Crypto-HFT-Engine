@@ -1,4 +1,4 @@
-name: Native paper comparison audit (read-only)
+name: Native paper comparison audit (read-only) # refresh latest live signal match
 on:
   push:
     branches: [main]
