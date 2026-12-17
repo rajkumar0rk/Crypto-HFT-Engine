@@ -100,5 +100,20 @@ jobs:
                       "closed":row["closed"],"wins":row["wins"],"losses":row["losses"],"unknown_net":row["unknown_net"],
                       "gross_usd":row["gross_micro"]/1e6,"fees_usd":row["fees_micro"]/1e6,"net_usd":row["net_micro"]/1e6}
                   print("PERCENT_VARIANT_DAY",json.dumps(summary,separators=(",",":")))
+                  if day >= "2026-12-16":
+                      for path in sorted(directory.glob("*.paper.json")):
+                          record=json.loads(path.read_text())
+                          trade=record.get("trade")
+                          if trade is None or ("BTC","ETH")[record["asset"]]!=asset:
+                              continue
+                          trade_day=datetime.datetime.fromtimestamp(trade["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).date().isoformat()
+                          if trade_day!=day:
+                              continue
+                          detail={"gap_ppm":gap,"asset":asset,"side":trade.get("side"),
+                              "entry_ist":datetime.datetime.fromtimestamp(trade["entry_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat(),
+                              "exit_ist":datetime.datetime.fromtimestamp(trade["exit_at"]/1e9,datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat(),
+                              "entry":trade.get("entry"),"exit":trade.get("exit"),"gross_usd":trade["gross_micro"]/1e6,
+                              "fees_usd":trade["fees_micro"]/1e6,"net_usd":None if trade.get("net_micro") is None else trade["net_micro"]/1e6}
+                          print("PERCENT_VARIANT_TRADE",json.dumps(detail,separators=(",",":")))
           PY
           REMOTE
