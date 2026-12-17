@@ -141,9 +141,12 @@ jobs:
               if sid:
                   live_by_entry[sid]={"execution_trace":trace,"last_trade":closed}
           correlations=[]
+          paper_without_ids=sum(not trade.get("entry_signal_id") for trade in paper_trades)
           for trade in paper_trades:
               sid=trade.get("entry_signal_id")
-              live=live_by_entry.get(sid) if sid else None
+              if not sid:
+                  continue
+              live=live_by_entry.get(sid)
               exit_ids={x.get("signal_id") for x in (live or {}).get("execution_trace",{}).get("exit",[]) if x.get("signal_id")}
               correlations.append({"asset":trade["asset"],"paper_entry_signal_id":sid,
                   "live_entry_match":live is not None,
@@ -152,6 +155,8 @@ jobs:
                   "paper_net_usd":trade.get("net_usd"),
                   "live_order_ids":[x.get("exchange_order_id") for x in ([live["execution_trace"].get("entry")] if live else []) + ((live or {}).get("execution_trace",{}).get("exit") or []) if x and x.get("exchange_order_id")]})
           print("SIGNAL_CORRELATION",json.dumps({"gap_ppm":1667,"paper_closed_trades":len(paper_trades),
+              "paper_trades_without_signal_id_legacy":paper_without_ids,
+              "paper_trades_with_signal_id":len(paper_trades)-paper_without_ids,
               "live_trades_with_signal_id":len(live_by_entry),
               "entry_matches":sum(x["live_entry_match"] for x in correlations),
               "full_lifecycle_matches":sum(x["live_entry_match"] and x["live_exit_match"] for x in correlations),

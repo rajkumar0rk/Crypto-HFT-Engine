@@ -2,7 +2,7 @@ name: Display Lead-Lag individual paper trade history
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/leadlag-dashboard.yml', 'deploy/vps/index.html', 'leadlag/dashboard_export.py']
+    paths: ['.github/workflows/leadlag-dashboard.yml', 'deploy/vps/index.html', 'leadlag/dashboard_export.py', 'dashboard/live-btc.html']
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,7 +18,9 @@ jobs:
       - name: Validate exporter and package
         run: |
           python3 -m py_compile leadlag/dashboard_export.py
-          tar -czf dashboard.tar.gz leadlag/dashboard_export.py deploy/vps/index.html
+          python3 -c 'from pathlib import Path; s=Path("dashboard/live-btc.html").read_text(); Path("/tmp/live-btc.js").write_text(s.split("<script>",1)[1].split("</script>",1)[0])'
+          node --check /tmp/live-btc.js
+          tar -czf dashboard.tar.gz leadlag/dashboard_export.py deploy/vps/index.html dashboard/live-btc.html
       - name: Install read-only status exporter without restarting trading services
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}

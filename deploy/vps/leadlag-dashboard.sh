@@ -15,6 +15,9 @@ mkdir -p "$root/dashboard-backups"
 cp "$root/public/index.html" "$root/dashboard-backups/index.before-leadlag-$run.html"
 install -m 0644 "$stage/deploy/vps/index.html" "$root/public/index.html.tmp"
 mv "$root/public/index.html.tmp" "$root/public/index.html"
+if [[ -f "$root/public/live-btc.html" ]]; then cp "$root/public/live-btc.html" "$root/dashboard-backups/live-btc.before-$run.html"; fi
+install -m 0644 "$stage/dashboard/live-btc.html" "$root/public/live-btc.html.tmp"
+mv "$root/public/live-btc.html.tmp" "$root/public/live-btc.html"
 units="$HOME/.config/systemd/user"
 cat >"$units/crypto-hft-engine-leadlag-dashboard.service" <<EOF
 [Unit]
@@ -49,7 +52,8 @@ assert len(s["strategies"])==2 and all(x["paper_state"]!="unavailable" for x in 
 assert not s["actual_order_submission_enabled"]
 assert all(isinstance(x.get("history"),list) and len(x["history"])==min(x["closed"],100) for x in s["strategies"])
 with urllib.request.urlopen("http://127.0.0.1:18765/",timeout=2) as f:assert b'id="tradehistory"' in f.read()
-print("LEADLAG_DASHBOARD_VERIFIED",json.dumps(s))
+with urllib.request.urlopen("http://127.0.0.1:18765/live-btc.html",timeout=2) as f:assert b"Correlated execution trace" in f.read()
+print("LEADLAG_DASHBOARD_VERIFIED",json.dumps(s),"LIVE_TRACE_PAGE_VERIFIED")
 PY
   then break;fi
   if [[ "$n" == 12 ]];then exit 4;fi
