@@ -1113,7 +1113,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:time,received_ns:time,sequence:time};
             Signal::new(Asset::Btc,crate::Quote{bid:q.bid+gap,ask:q.ask+gap,..q},q,time).unwrap()
         };
-        let terminal=|i:&Intent,id:u64,filled:i32|demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":i.id,"side":if i.side==Direction::Buy{"buy"}else{"sell"},"size":i.size,"unfilled_size":i.size-filled,"reduce_only":i.reduce_only,"state":if filled==i.size{"closed"}else{"cancelled"}}}),i,42,Asset::Btc).unwrap();
+        let terminal=|i:&Intent,id:u64,filled:i32|demo_reconcile::terminal_receipt(&json!({"success":true,"result":{"id":id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":i.id,"side":if i.side==Direction::Buy{"buy"}else{"sell"},"size":i.size,"unfilled_size":i.size-filled,"reduce_only":i.reduce_only,"order_type":"market_order","time_in_force":if i.reduce_only{"ioc"}else{"gtc"},"state":if filled==i.size{"closed"}else{"cancelled"}}}),i,42,Asset::Btc).unwrap();
         let fill=|id:&str,lots:i32,price:i64|demo_reconcile::FillReceipt{id:id.into(),lots,price_e8:price,commission_e8:3_000_000,created_at:"2026-04-01T00:00:00Z".into()};
         let sig=signal(t,150_000_000);let a=s.admit(sig,t,p,50_000_000).unwrap();assert_eq!(a.intent.size,3);
         s.begin(&a,sig,t).unwrap();store.commit(&mut s).unwrap();
@@ -1190,7 +1190,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         s.begin(&exit,exit_signal,t+2).unwrap();
         let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
             "id":124,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":exit.intent.id,
-            "side":"sell","size":1,"unfilled_size":0,"reduce_only":true,"state":"closed"}}),&exit.intent,42,Asset::Btc).unwrap();
+            "side":"sell","size":1,"unfilled_size":0,"reduce_only":true,"order_type":"market_order","time_in_force":"ioc","state":"closed"}}),&exit.intent,42,Asset::Btc).unwrap();
         s.confirm(&receipt,0,false,None,t+3).unwrap();
         assert!(!s.exit_requested);
         assert_eq!(exit_position(&s),0);
