@@ -485,7 +485,7 @@ mod end_to_end {
     }
     // Keep both asset fixtures above the shared 0.2222% entry threshold.
     fn signal(s:&mut DurableRuntime,a:Asset,t:u64,open:bool){
-        let b=base(a);let gap=if a==Asset::Btc{150_000_000}else{4_500_000};
+        let b=base(a);let gap=if a==Asset::Btc{150_000_000}else{4_600_000};
         s.market(a,Venue::Delta,Some(q(b,t)),t,evidence(a,t)).unwrap();
         s.market(a,Venue::Binance,Some(q(b+if open{gap}else{0},t)),t,evidence(a,t)).unwrap();
     }
