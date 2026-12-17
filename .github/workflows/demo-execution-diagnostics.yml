@@ -55,7 +55,7 @@ jobs:
           import json,sys,pathlib,time
           root=pathlib.Path(sys.argv[1])
           for file,keys,scale,stamp in [
-              ("demo-execution-status.json",["state","orders_enabled","diagnostic","cycle_ms","lanes","accounting","hybrid_order_baseline_verified","ws_order_state_matched","ws_one_hour_soak_passed"],1e9,"updated_ns"),
+              ("demo-execution-status.json",["state","write_armed","orders_enabled","diagnostic","cycle_ms","lanes","accounting","entry_gap_ppm","entry_gap_pct","exit_gap_quarter_ppm","exit_gap_pct","hybrid_order_baseline_verified","ws_order_state_matched","ws_one_hour_soak_passed"],1e9,"updated_ns"),
               ("demo-private-health.json",["transport_ready","continuous_healthy_ms","one_hour_soak_passed","disconnects","gaps","heartbeat_timeouts","hybrid_order_baseline_verified","ws_order_state_matched","ws_sequence_verified"],1e3,"updated_ms"),
               ("demo-public-market.json",["connected","handoff","rejected","assets"],1e9,"updated_ns")]:
               try:
@@ -64,6 +64,7 @@ jobs:
                   out["age_s"]=round(time.time()-s[stamp]/scale,2)
                   print(file,json.dumps(out))
               except Exception as exc:print(file,type(exc).__name__)
+          print("DEMO_EXECUTION_COMMIT", (root/"DEMO_EXECUTION_COMMIT").read_text().strip() if (root/"DEMO_EXECUTION_COMMIT").is_file() else "missing")
           PY
           # Public feed sample: inspect schema/timestamps, never change services.
           python3 - <<'WS'
