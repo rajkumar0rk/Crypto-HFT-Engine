@@ -1,4 +1,4 @@
-name: Live BTC loss audit (read-only) # read current Live service and exchange state
+name: Live BTC loss audit (read-only) # refresh Live service and exchange state read-only
 on:
   push:
     branches: [main]
