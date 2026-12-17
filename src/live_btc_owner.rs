@@ -628,7 +628,7 @@ fn exit_position(s:&State)->i32{
 }
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
     json!({"mode":"live_btc_execution","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":state,"updated_ms":now/1_000_000,
-       "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_ppm":crate::leadlag::ENTRY_GAP_PPM,"entry_gap_pct":0.1667,"exit_gap_quarter_ppm":crate::leadlag::EXIT_GAP_QUARTER_PPM,"exit_gap_pct":0.041675,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
+       "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_ppm":crate::leadlag::ENTRY_GAP_PPM,"entry_gap_pct":crate::leadlag::ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":crate::leadlag::EXIT_GAP_QUARTER_PPM,"exit_gap_pct":crate::leadlag::EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
