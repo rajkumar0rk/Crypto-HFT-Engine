@@ -366,7 +366,9 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
         prepared.stop_micro=Some(stop as i64);
         prepared.body["bracket_stop_loss_price"]=json!(format!("{}.{:06}",stop/1_000_000,stop%1_000_000));
     }
-    with_marketable_ioc(p,s,prepared)
+    let prepared=with_marketable_ioc(p,s,prepared)?;
+    // Do not reserve or journal an intent whose accepted quote has already expired.
+    (now<prepared.valid_until_ns).then_some(prepared)
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
@@ -519,8 +521,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert!(a.limit_micro-a.stop_micro.unwrap()<=1_000_000_000);
         assert!(plan(p,s,t,CAPITAL_MICRO,0,true,"live-test").is_none());
         assert!(plan(p,s,t,1,0,false,"live-test").is_some()); // cached availability is not a pre-entry gate
-        // The IPC receiver already validated this signal; the hot-path planner does not recheck its age.
-        assert!(plan(p,s,t+crate::leadlag::MAX_AGE_NS+1,CAPITAL_MICRO,0,false,"live-test").is_some());
+        // A quote that expired before admission is not journaled or submitted.
+        assert!(plan(p,s,t+crate::leadlag::MAX_AGE_NS+1,CAPITAL_MICRO,0,false,"live-test").is_none());
         let x=Signal::new(Asset::Btc,q,q,t).unwrap();
         assert_eq!(plan(p,x,t,0,1,false,"live-exit").unwrap().body["reduce_only"],true);
         assert!(plan(p,Signal{asset:Asset::Eth,..s},t,CAPITAL_MICRO,0,false,"live-test").is_none());
