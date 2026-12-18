@@ -63,3 +63,4 @@ jobs:
           echo "LIVE_SERVICE_UNCHANGED=YES"
           echo "NO_ORDERS_OR_ACCOUNT_REQUESTS_SENT=YES"
           REMOTE
+# Trigger post-activation read-only private WebSocket verification.
