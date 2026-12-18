@@ -257,11 +257,21 @@ pub(crate) fn live_limit_ioc_terminal_receipt(
        o.get("product_symbol").and_then(Value::as_str)!=Some("BTCUSD"){
         return Err("foreign Live BTC order evidence".into())
     }
+    let expected_side=if i.side==Direction::Buy{"buy"}else{"sell"};
+    if expected_body["order_type"]!="limit_order"||expected_body["time_in_force"]!="ioc"||
+       expected_body["post_only"]!=false||expected_body["reduce_only"]!=i.reduce_only||
+       expected_body["product_id"]!=i.product_id||expected_body["size"]!=i.size||
+       expected_body["side"]!=expected_side||expected_body["client_order_id"]!=i.id{
+        return Err("submitted Live BTC payload is not the expected marketable limit IOC".into())
+    }
+    // Delta's order response may omit optional request flags. If it echoes a
+    // value, reject contradictions; the persisted signed payload is authoritative
+    // for fields that the response schema does not echo.
     if o.get("order_type").and_then(Value::as_str)!=Some("limit_order")||
-       o.get("time_in_force").and_then(Value::as_str)!=Some("ioc")||
-       o.get("post_only").and_then(Value::as_bool)!=Some(false)||
+       o.get("time_in_force").is_some_and(|v|v.as_str()!=Some("ioc"))||
+       o.get("post_only").is_some_and(|v|v.as_bool()!=Some(false))||
        o.get("reduce_only").and_then(Value::as_bool)!=Some(i.reduce_only){
-        return Err("Live BTC order is not the expected marketable limit IOC".into())
+        return Err("exchange Live BTC order contradicts the submitted limit IOC".into())
     }
     let fixed=|v:&Value|v.as_str().and_then(|s|crate::fixed(s,6)).filter(|p|*p>0);
     let expected=fixed(expected_body.get("limit_price").ok_or("missing submitted Live limit price")?)
@@ -317,6 +327,12 @@ mod live_limit_ioc_receipt_tests{
         assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
         let mut bad=response(&i);bad["result"]["state"]=json!("open");
         assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
+        // Some Delta response variants omit optional request flags; the
+        // exact signed request body remains available in the pending journal.
+        let mut echoed=response(&i);
+        echoed["result"].as_object_mut().unwrap().remove("time_in_force");
+        echoed["result"].as_object_mut().unwrap().remove("post_only");
+        assert!(live_limit_ioc_terminal_receipt(&echoed,&i,42,&body()).is_ok());
     }
     #[test]
     fn live_reduce_only_ioc_receipt_is_not_confused_with_demo_market_exit(){
