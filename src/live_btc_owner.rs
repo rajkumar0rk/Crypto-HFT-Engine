@@ -1144,9 +1144,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
         assert!(!s.discard_unsubmitted());
         assert!(s.admit(sig,t,product,10_000_000).is_none());
-        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
+        let exchange_order=json!({"success":true,"result":{
             "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
-            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&p.intent,42,Asset::Btc).unwrap();
+            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"order_type":"limit_order",
+            "limit_price":p.body["limit_price"],"time_in_force":"ioc","post_only":false,"state":"closed"}});
+        let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&exchange_order,&p.intent,42,&p.body).unwrap();
         assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
         s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
         store.commit_worker(&mut s).await.unwrap();
