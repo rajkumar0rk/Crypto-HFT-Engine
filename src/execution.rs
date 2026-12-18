@@ -3,7 +3,7 @@ use crate::{fixed,Side};
 use reqwest::{Client,Method};
 use serde_json::{Value,json};
 use std::{time::{Duration,SystemTime,UNIX_EPOCH},io::Write,path::Path};
-use std::sync::atomic::{AtomicU64,Ordering};
+use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 static READ_COOLDOWN_UNTIL_MS:AtomicU64=AtomicU64::new(0);
 pub const TESTNET:&str="https://cdn-ind.testnet.deltaex.org";
 type R<T>=Result<T,Box<dyn std::error::Error>>;
@@ -115,7 +115,7 @@ fn log_http(method:&Method,path:&str,started:std::time::Instant,attempt:u8,resul
     let reason=error.as_deref().map(|s|if status.is_some(){"http_status_error"}else{crate::demo_diagnostics::reason(s)});
     crate::demo_diagnostics::emit(if result.is_ok(){"http_recovered"}else{"http_failed"},json!({"endpoint":crate::demo_latency::route(method,path),"method":if *method==Method::GET{"GET"}else if *method==Method::POST{"POST"}else{"other"},"reason":reason,"http_status":status,"attempt":attempt,"elapsed_ms":started.elapsed().as_millis(),"retry":recovery}));
 }
-pub struct Testnet{client:Client,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics,catalog:tokio::sync::Mutex<Option<(std::time::Instant,Option<Value>)>>}
+pub struct Testnet{client:Client,order_client:Client,order_connection_warmed:AtomicBool,key:String,signing_key:ring::hmac::Key,latency:crate::demo_latency::HttpMetrics,catalog:tokio::sync::Mutex<Option<(std::time::Instant,Option<Value>)>>}
 // Only these explicitly public GET routes omit credentials. Account and
 // leverage requests always retain the authenticated path.
 fn public_product_route(method:&Method,path:&str)->bool{
@@ -144,8 +144,11 @@ impl Testnet{
     pub(crate) fn new(key:String,secret:String)->R<Self>{
         if key.is_empty()||secret.is_empty(){return Err("empty testnet credentials".into());}
         let client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(16).pool_idle_timeout(Duration::from_secs(120)).tcp_keepalive(Duration::from_secs(30)).tcp_nodelay(true).build()?;
+        // Order writes get a dedicated, small persistent pool so background
+        // account reads cannot compete for its idle connection slots.
+        let order_client=Client::builder().https_only(true).no_proxy().retry(reqwest::retry::never()).redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).pool_max_idle_per_host(2).pool_idle_timeout(Duration::from_secs(90)).tcp_keepalive(Duration::from_secs(20)).tcp_nodelay(true).build()?;
         let signing_key=ring::hmac::Key::new(ring::hmac::HMAC_SHA256,secret.as_bytes());
-        Ok(Self{client,key,signing_key,latency:Default::default(),catalog:tokio::sync::Mutex::new(None)})
+        Ok(Self{client,order_client,order_connection_warmed:AtomicBool::new(false),key,signing_key,latency:Default::default(),catalog:tokio::sync::Mutex::new(None)})
     }
     /// The verified product-list route is shared by both assets for one
     /// second. If a symbol is missing or the list request fails, try its
@@ -284,29 +287,64 @@ impl Testnet{
         result
     }
     pub(crate) fn latency_report(&self)->Value{self.latency.report()}
+    /// Establish the dedicated order pool using a harmless public product read.
+    /// No order, account mutation or write endpoint is involved.
+    pub(crate) async fn warm_order_connection(&self)->R<()>{
+        let started=std::time::Instant::now();
+        let response=self.order_client.get(format!("{TESTNET}/v2/products/BTCUSD"))
+            .header("User-Agent","crypto-hft-demo-order-warmup")
+            .header("Accept","application/json")
+            .send().await.map_err(|_|"Demo order connection warmup transport failed")?;
+        let status=response.status();
+        if !status.is_success(){return Err("Demo order connection warmup HTTP failure".into())}
+        let mut buf=Vec::new();let mut response=response;
+        while let Some(chunk)=response.chunk().await.map_err(|_|"Demo order connection warmup response interrupted")?{
+            if buf.len()+chunk.len()>262_144{return Err("Demo order warmup response too large".into())}
+            buf.extend_from_slice(&chunk);
+        }
+        let value:Value=serde_json::from_slice(&buf).map_err(|_|"Demo order warmup JSON invalid")?;
+        if value["success"]!=true||value["result"]["symbol"]!="BTCUSD"||value["result"]["id"].as_u64().is_none(){
+            return Err("Demo order warmup product identity invalid".into())
+        }
+        self.order_connection_warmed.store(true,Ordering::Relaxed);
+        println!("DEMO_ORDER_POOL_WARM status={} elapsed_us={}",status.as_u16(),started.elapsed().as_micros());
+        Ok(())
+    }
     async fn request_once(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         if method==Method::GET&&crate::status::unix_ms()<READ_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed){return Err("testnet read rate-limit cooldown".into())}
         let is_order=method==Method::POST&&path=="/v2/orders";let started=std::time::Instant::now();
+        let setup_started=std::time::Instant::now();
         let public=public_product_route(&method,path);
-        let mut req=self.client.request(method.clone(),format!("{TESTNET}{path}{query}")).header("User-Agent","crypto-hft-testnet").header("Accept","application/json");
+        let client=if is_order{&self.order_client}else{&self.client};
+        let mut req=client.request(method.clone(),format!("{TESTNET}{path}{query}")).header("User-Agent","crypto-hft-testnet").header("Accept","application/json");
         if !public{
             let ts=SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs().to_string();
             let sig=sign_key(&self.signing_key,method.as_str(),&ts,path,query,body);
             req=req.header("api-key",&self.key).header("timestamp",&ts).header("signature",sig).header("Content-Type","application/json").body(body.to_owned());
         }
-        let mut response=req.send().await.map_err(|_|"testnet transport failure; order outcome may be unknown")?;
-        let status=response.status();let headers_ms=started.elapsed().as_millis();
+        let request_setup_us=setup_started.elapsed().as_micros();
+        let send_started=std::time::Instant::now();
+        let mut response=req.send().await.map_err(|_|{
+            if is_order{self.order_connection_warmed.store(false,Ordering::Relaxed);}
+            "testnet transport failure; order outcome may be unknown"
+        })?;
+        let status=response.status();let send_to_headers_us=send_started.elapsed().as_micros();
         if status.as_u16()==429{let delay=response.headers().get("x-rate-limit-reset").and_then(|v|v.to_str().ok()).and_then(|v|v.parse::<u64>().ok()).unwrap_or(10_000).clamp(1000,300_000);READ_COOLDOWN_UNTIL_MS.fetch_max(crate::status::unix_ms().saturating_add(delay),Ordering::Relaxed);eprintln!("DEMO_READ_RATE_LIMIT_COOLDOWN delay_ms={delay}");}
+        let body_read_started=std::time::Instant::now();
         let mut buf=Vec::new();
         while let Some(chunk)=response.chunk().await.map_err(|_|"testnet response interrupted")?{
             if buf.len()+chunk.len()>1024*1024{return Err("testnet response exceeds limit".into());}
             buf.extend_from_slice(&chunk);
         }
+        let body_read_us=body_read_started.elapsed().as_micros();
         // Retain HTTP status even when an upstream proxy returns HTML.
         // Never serialize the response body to diagnostics.
         if !status.is_success(){return Err(format!("testnet HTTP {status}; reconcile by client id before any retry").into());}
+        let parse_started=std::time::Instant::now();
         let v:Value=serde_json::from_slice(&buf).map_err(|_|"invalid testnet JSON")?;
-        if is_order{println!("DEMO_POST_HTTP status={} headers_ms={} body_parse_ms={} total_ms={}",status.as_u16(),headers_ms,started.elapsed().as_millis().saturating_sub(headers_ms),started.elapsed().as_millis());}
+        let json_parse_us=parse_started.elapsed().as_micros();
+        if is_order{println!("DEMO_POST_HTTP status={} request_setup_us={} send_to_headers_us={} body_read_us={} json_parse_us={} total_us={} dedicated_pool=true warmup_verified={}",
+            status.as_u16(),request_setup_us,send_to_headers_us,body_read_us,json_parse_us,started.elapsed().as_micros(),self.order_connection_warmed.load(Ordering::Relaxed));}
         if v.get("success").and_then(Value::as_bool)!=Some(true){return Err(format!("testnet HTTP {status}; reconcile by client id before any retry").into());}
         Ok(v)
     }
