@@ -42,7 +42,7 @@ jobs:
           collector=crypto-hft-engine-collector.service
           binary="$root/bin/live-btc-execution"
           snapshot="$root/public/live-btc.json"
-          commit=4c2c2c662b62be2454380f0f6921af4a127c0ad2
+          commit=64a4ded0e4d86b98edf3bc5f13681aa65f85f2ae
           candidate="$root/staged-live-btc/$commit"
           test -f "$candidate/live-btc-execution"
           test "$(cat "$candidate/COMMIT")" = "$commit"
@@ -127,7 +127,7 @@ jobs:
                           print("ACCOUNT_VERIFICATION_FAILURE="+str(failure))
                           failed=True
                           break
-                      if s.get("account_preflight_verified") is True and s.get("restart_recovery_verified") is True and s.get("orders_enabled") is True and s.get("state")=="waiting_for_signal":
+                      if s.get("account_preflight_verified") is True and s.get("restart_recovery_verified") is True and s.get("orders_enabled") is True and s.get("order_pool_warmed") is True and s.get("state")=="waiting_for_signal":
                           ready=True
                           break
               except (OSError,ValueError,KeyError,json.JSONDecodeError):
@@ -139,6 +139,8 @@ jobs:
           assert last.get("exit_gap_quarter_ppm")==1667, f"wrong Live exit threshold: {last.get('exit_gap_quarter_ppm')}"
           print("POST_RESTART_GAPS_VERIFIED=entry 0.1667%, exit 0.041675%")
           print("POST_RESTART_STATE="+str(last.get("state")))
+           print("POST_RESTART_ORDER_POOL_WARM="+str(last.get("order_pool_warmed")))
+           print("POST_RESTART_PRIVATE_WS_READY="+str(last.get("private_ws_ready")))
           for k in ("orders_enabled","account_preflight_verified","restart_recovery_verified",
                     "restart_recovery_checks","verification_failure","signal_fresh","pending",
                     "owned_lots","integrity_halted","daily_loss_halted","available_micro",
