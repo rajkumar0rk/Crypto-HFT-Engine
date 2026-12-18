@@ -552,7 +552,14 @@ async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
 async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
-    let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&v,&pend.intent,s.account,&pend.body)?;
+    // Preserve reconciliation for a legacy market-order intent already
+    // in the durable journal. Every new intent is limit IOC and uses the
+    // stricter Live-specific receipt validator.
+    let receipt=if pend.body["order_type"]=="market_order"{
+        demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?
+    }else{
+        demo_reconcile::live_limit_ioc_terminal_receipt(&v,&pend.intent,s.account,&pend.body)?
+    };
     let a=actual(r,p).await?;
     if a.unsigned_abs()>s.config.lots as u32{return Err("position exceeds configured lots".into())}
     let expected=if pend.intent.reduce_only{s.expected_stop_micro}else{stop_price_micro(&pend.body["bracket_stop_loss_price"])};
