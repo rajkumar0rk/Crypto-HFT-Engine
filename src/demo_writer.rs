@@ -137,6 +137,7 @@ pub struct DemoWriter{transport:Testnet,account:u64,products:[u64;2]}
 impl DemoWriter{
     pub(crate) fn market_transport(&self)->&Testnet{&self.transport}
     pub(crate) fn latency_report(&self)->Value{self.transport.latency_report()}
+    pub(crate) async fn warm_order_connection(&self)->R<()>{self.transport.warm_order_connection().await}
     pub(crate) fn identity(&self)->(u64,[u64;2]){(self.account,self.products)}
     /// Local runtime only. This method does not submit orders.
     pub async fn connect()->R<Self>{Self::connect_impl(false).await}
@@ -154,6 +155,9 @@ impl DemoWriter{
     pub(crate) async fn connect_fast(expected:(u64,[u64;2]))->R<Self>{
         let (transport,account)=Self::authenticated_transport().await?;
         if account!=expected.0||expected.1[0]==0||expected.1[1]==0||expected.1[0]==expected.1[1]{return Err("Demo reader/writer identity mismatch".into())}
+        // Pre-establish the dedicated order connection before the signal loop.
+        // This is a public read-only product lookup; it cannot place an order.
+        transport.warm_order_connection().await?;
         // FastOwner independently initializes metadata and leverage for each
         // asset before admitting that lane. The writer never guesses IDs.
         Ok(Self{transport,account,products:expected.1})
