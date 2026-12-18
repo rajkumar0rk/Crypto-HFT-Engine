@@ -19,6 +19,8 @@ pub struct Status{
     pub order_events:u64,
     pub user_trade_events:u64,
     pub sequence_gaps:u64,
+    pub ignored_events:u64,
+    pub last_ignored_event:&'static str,
     pub reconnects:u64,
     pub disconnects:u64,
     pub heartbeat_timeouts:u64,
@@ -44,6 +46,8 @@ impl Status{
             "order_events":self.order_events,
             "user_trade_events":self.user_trade_events,
             "sequence_gaps":self.sequence_gaps,
+            "ignored_events":self.ignored_events,
+            "last_ignored_event":self.last_ignored_event,
             "reconnects":self.reconnects,
             "disconnects":self.disconnects,
             "heartbeat_timeouts":self.heartbeat_timeouts,
@@ -114,7 +118,12 @@ impl Tracker{
             },
             Some("subscriptions")=>self.subscription_ack(v),
             Some("orders")=>{
-                if !self.order_matches(v){self.status.diagnostic="order_event_identity_mismatch";return false}
+                if !self.order_matches(v){
+                    self.status.ignored_events=self.status.ignored_events.saturating_add(1);
+                    self.status.last_ignored_event="order_event_identity_mismatch";
+                    self.status.diagnostic="ignored_non_btc_or_foreign_order_event";
+                    return true
+                }
                 self.status.order_events=self.status.order_events.saturating_add(1);
                 self.status.last_order_event_ns=crate::journal::utc_ns().unwrap_or_default();
                 self.status.diagnostic="order_event_wakeup";
@@ -123,9 +132,17 @@ impl Tracker{
             },
             Some("v2/user_trades")=>{
                 if num(&v["u"])!=Some(self.account)||v["sy"].as_str()!=Some("BTCUSD"){
-                    self.status.diagnostic="user_trade_identity_mismatch";return false
+                    self.status.ignored_events=self.status.ignored_events.saturating_add(1);
+                    self.status.last_ignored_event="user_trade_identity_mismatch";
+                    self.status.diagnostic="ignored_non_btc_or_foreign_user_trade";
+                    return true
                 }
-                let Some(seq)=num(&v["se"]) else{self.status.diagnostic="user_trade_sequence_missing";return false};
+                let Some(seq)=num(&v["se"]) else{
+                    self.status.ignored_events=self.status.ignored_events.saturating_add(1);
+                    self.status.last_ignored_event="user_trade_sequence_missing";
+                    self.status.diagnostic="ignored_user_trade_without_sequence";
+                    return true
+                };
                 if let Some(previous)=self.last_trade_seq{
                     if seq<=previous{return true}
                     if previous.checked_add(1)!=Some(seq){
@@ -198,7 +215,11 @@ pub fn start(account:u64,product_id:u64,wake:Arc<Notify>)->watch::Receiver<Statu
                                         }
                                         if !sent{total=tracker.status;total.diagnostic="subscription_send_failed";break}
                                     }else if !tracker.ingest(&v,&wake){
-                                        total=tracker.status;total.diagnostic="private_event_validation_failed";break
+                                        // Preserve the validator-specific reason (for example,
+                                        // a rejected subscription acknowledgement) for diagnosis.
+                                        total=tracker.status;
+                                        if total.diagnostic.is_empty(){total.diagnostic="private_event_validation_failed";}
+                                        break
                                     }
                                     if v["type"]=="heartbeat"{heartbeat=Instant::now()}
                                     total=tracker.status;
@@ -269,8 +290,34 @@ mod tests{
         assert_eq!(t.status.last_user_trade_ns>0,true);
         assert!(t.ingest(&json!({"type":"v2/user_trades","u":7,"sy":"BTCUSD","se":12}),&wake));
         assert_eq!(t.status.sequence_gaps,1);
-        assert!(!t.ingest(&json!({"type":"v2/user_trades","u":8,"sy":"BTCUSD","se":13}),&wake));
-        assert!(!t.ingest(&json!({"type":"v2/user_trades","u":7,"sy":"ETHUSD","se":14}),&wake));
+        assert!(t.ingest(&json!({"type":"v2/user_trades","u":8,"sy":"BTCUSD","se":13}),&wake));
+        assert!(t.ingest(&json!({"type":"v2/user_trades","u":7,"sy":"ETHUSD","se":14}),&wake));
+        assert_eq!(t.status.ignored_events,2);
+        assert_eq!(t.status.user_trade_events,2);
+        assert_eq!(t.status.last_ignored_event,"user_trade_identity_mismatch");
+    }
+    #[test]
+    fn ignored_foreign_events_do_not_drop_ready_private_socket(){
+        let now=crate::status::unix_ms();
+        let mut t=Tracker{
+            status:Status{authenticated:true,orders_subscribed:true,user_trades_subscribed:true,heartbeat_at_ms:now,..Status::default()},
+            account:7,product_id:27,last_trade_seq:None
+        };
+        let wake=Notify::new();
+        assert!(t.status.ready(now));
+        assert!(t.ingest(&json!({"type":"orders","user_id":8,"product_id":27}),&wake));
+        assert!(t.ingest(&json!({"type":"v2/user_trades","u":8,"sy":"BTCUSD","se":1}),&wake));
+        assert!(t.status.ready(now));
+        assert_eq!(t.status.ignored_events,2);
+        assert_eq!(t.status.order_events,0);
+        assert_eq!(t.status.user_trade_events,0);
+    }
+    #[test]
+    fn subscription_rejection_keeps_specific_diagnostic(){
+        let mut t=Tracker::default();
+        let rejected=json!({"type":"subscriptions","channels":[{"name":"orders","symbols":["BTCUSD"],"error":"unauthorized"}]});
+        assert!(!t.ingest(&rejected,&Notify::new()));
+        assert_eq!(t.status.diagnostic,"subscription_rejected");
     }
     #[test]
     fn order_event_requires_btc_product_and_wakes_rest(){
@@ -278,7 +325,10 @@ mod tests{
         let wake=Notify::new();
         assert!(t.ingest(&json!({"type":"orders","user_id":7,"product_id":27,"action":"update"}),&wake));
         assert_eq!(t.status.order_events,1);
-        assert!(!t.ingest(&json!({"type":"orders","user_id":8,"product_id":27}),&wake));
-        assert!(!t.ingest(&json!({"type":"orders","user_id":7,"product_id":28}),&wake));
+        assert!(t.ingest(&json!({"type":"orders","user_id":8,"product_id":27}),&wake));
+        assert!(t.ingest(&json!({"type":"orders","user_id":7,"product_id":28}),&wake));
+        assert_eq!(t.status.ignored_events,2);
+        assert_eq!(t.status.order_events,1);
+        assert_eq!(t.status.last_ignored_event,"order_event_identity_mismatch");
     }
 }
