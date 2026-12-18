@@ -214,9 +214,23 @@ impl FastOwner{
         let completion=Arc::new(Notify::new());
         if std::env::var("HFT_DEMO_RAM_FIRST").as_deref()==Ok("YES"){state.start_ram_session(Some(completion.clone()))?;}
         let ram_startup_verified=!state.ram_first();
+        let writer=Rc::new(writer);
+        // Keep the isolated Demo order pool warm on the same host without
+        // placing test orders. A low-rate public product GET refreshes the
+        // connection before the exchange's idle timeout can expire.
+        let keepwarm_writer=writer.clone();
+        tokio::task::spawn_local(async move{
+            loop{
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                if let Err(e)=keepwarm_writer.warm_order_connection().await{
+                    let diagnostic=crate::demo_diagnostics::reason(&e.to_string());
+                    eprintln!("DEMO_ORDER_POOL_KEEPWARM_FAILED diagnostic={diagnostic}");
+                }
+            }
+        });
         let now=Instant::now();
         let ioc_retry=state.last_direct_intents().map(IocRetry::restored);
-        Ok(Self{state,reader:Rc::new(reader),writer:Rc::new(writer),ram_startup_verified,
+        Ok(Self{state,reader:Rc::new(reader),writer,ram_startup_verified,
             cache:None,local:[None;2],parts:[None;5],refresh:std::array::from_fn(|_|None),posts:[None,None],completion,ioc_retry,audit:Audit::with_storage(crate::journal::utc_ns()?,&dir.parent().ok_or("missing journal parent")?.join("demo-matched-paper-trades"))?,rec:[None,None],accounting_tasks:[None,None],accounting_retry:[now;2],accounting_failures:[0;2],unprotected_exit:[false;2],retry:[now;2],next_refresh:[now;5],last_refresh_start:[now-REFRESH;5],
             failures:[0;5],generation:0,last_epoch:None,group_errors:[None;5],group_error_ns:[0;5],reconcile_errors:[None;2],reconcile_attempts:[0;2],last_snapshot_error:None,last_ready_sample:now,ready_ns:0,observed_ns:0,previous_ready:false,metrics:Metrics::default(),last_actions:[Action::Hold;2],candidate_since:[0;2]})
     }
