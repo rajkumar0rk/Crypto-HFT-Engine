@@ -88,6 +88,9 @@ pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Pre
         (prepared.intent.side==Direction::Sell&&limit>s.delta.bid as i128){return None}
     let price=format!("{}.{:06}",limit/1_000_000,limit%1_000_000);
     prepared.limit_micro=i64::try_from(limit).ok()?;
+    prepared.reference_bid_micro=s.delta.bid;
+    prepared.reference_ask_micro=s.delta.ask;
+    prepared.price_cap_ppm=500;
     prepared.body["order_type"]=json!("limit_order");
     prepared.body["limit_price"]=json!(price);
     prepared.body["time_in_force"]=json!("ioc");
@@ -311,7 +314,18 @@ fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
     if i.product_id==0||i.size<=0||i.size>c.lots||p.body["size"]!=i.size||p.body["product_id"]!=i.product_id||
         p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
         p.limit_micro<=0||positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro)||
-        p.body["order_type"]!="limit_order"||p.body["time_in_force"]!="ioc"||p.body["post_only"]!=false{return false}
+        p.price_cap_ppm!=500||p.reference_bid_micro<=0||p.reference_ask_micro<p.reference_bid_micro{return false}
+    let limit=p.limit_micro as i128;
+    let bid=p.reference_bid_micro as i128;
+    let ask=p.reference_ask_micro as i128;
+    let cap=p.price_cap_ppm as i128;
+    let within_price_cap=if buy{
+        limit>=ask&&limit*1_000_000<=ask*(1_000_000+cap)
+    }else{
+        limit<=bid&&limit*1_000_000>=bid*(1_000_000-cap)
+    };
+    if !within_price_cap||p.body["order_type"]!="limit_order"||
+       p.body["time_in_force"]!="ioc"||p.body["post_only"]!=false{return false}
     if i.reduce_only{
         i.before==if buy{-i.size}else{i.size}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
@@ -492,6 +506,10 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(a.body["size"],1);assert_eq!(a.body["reduce_only"],false);
         #[cfg(feature="live-orders")]{
             assert!(submission_shape(&a,t));
+            let mut wrong_cap=a.clone();wrong_cap.price_cap_ppm=501;
+            assert!(!submission_shape(&wrong_cap,t));
+            let mut non_marketable=a.clone();non_marketable.reference_ask_micro=a.limit_micro+1;
+            assert!(!submission_shape(&non_marketable,t));
             for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("market_order")),("post_only",json!(true)),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
                 let mut bad=a.clone();bad.body[key]=value;assert!(!submission_shape(&bad,t),"{key}");
             }
