@@ -1,6 +1,9 @@
 # Explicitly run the guarded Live BTC stop/start activation via this commit.
 name: Activate and verify Live BTC binary
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-btc-activate.yml']
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -38,7 +41,7 @@ jobs:
           collector=crypto-hft-engine-collector.service
           binary="$root/bin/live-btc-execution"
           snapshot="$root/public/live-btc.json"
-          commit=64a4ded0e4d86b98edf3bc5f13681aa65f85f2ae
+          commit=15ffdd037c6fe7eef0826eb847cea6994c5bfbe4
           candidate="$root/staged-live-btc/$commit"
           test -f "$candidate/live-btc-execution"
           test "$(cat "$candidate/COMMIT")" = "$commit"
