@@ -166,6 +166,56 @@ jobs:
                   "exchange_created_at":o.get("created_at"),"exchange_updated_at":o.get("updated_at"),
                   "exchange_filled_at":o.get("filled_at"),"exchange_cancelled_at":o.get("cancelled_at"),
                   "state":o.get("state"),"limit":limit,"improve":improve,"tif":o.get("time_in_force"),"fills":ff})
+          # Correlate local POST timestamps with Delta's exchange-created_at and fill timestamps.
+          # Delta exposes created_at, not a separately documented request-received timestamp.
+          def iso_ns(v):
+              from datetime import datetime,timezone
+              d=datetime.fromisoformat(str(v).replace("Z","+00:00"))
+              if d.tzinfo is None: d=d.replace(tzinfo=timezone.utc)
+              delta=d.astimezone(timezone.utc)-datetime(1970,1,1,tzinfo=timezone.utc)
+              return (delta.days*86400+delta.seconds)*1_000_000_000+delta.microseconds*1000
+          last_trace=(st.get("last_trade") or {}).get("execution_trace") or {}
+          trace_rows=[]
+          if isinstance(last_trace.get("entry"),dict):
+              trace_rows.append(("ENTRY",last_trace["entry"],last_trace.get("entry_first_fill_ns")))
+          exits=last_trace.get("exit") or []
+          if isinstance(exits,dict): exits=[exits]
+          for n,t in enumerate(exits,1):
+              if isinstance(t,dict): trace_rows.append((f"EXIT_{n}",t,last_trace.get("exit_first_fill_ns")))
+          order_by_id={I(o["id"]):o for o in orders if o.get("id") is not None}
+          print("ORDER_TIMING_CORRELATION_BEGIN",flush=True)
+          for role,t,trace_fill_ns in trace_rows:
+              oid=t.get("exchange_order_id")
+              try:
+                  order=order_by_id.get(I(oid))
+                  if order is None:
+                      print("ORDER_TIMING",json.dumps({"role":role,"exchange_order_id":oid,"status":"order_not_found_in_history"}),flush=True)
+                      continue
+                  post_start=I(t["post_started_ns"])
+                  post_done=I(t["post_completed_ns"])
+                  created=iso_ns(order["created_at"])
+                  fill_times=[iso_ns(x["time"]) for x in grouped.get(I(oid),[]) if x.get("time")]
+                  first_fill=min(fill_times) if fill_times else (I(trace_fill_ns) if trace_fill_ns else None)
+                  observed=I(t["signal_observed_ns"]) if t.get("signal_observed_ns") else None
+                  row={
+                      "role":role,
+                      "exchange_order_id":I(oid),
+                      "side":order.get("side"),
+                      "exchange_created_at":order.get("created_at"),
+                      "vps_post_started_ns":post_start,
+                      "vps_post_completed_ns":post_done,
+                      "exchange_created_minus_post_start_ms":round((created-post_start)/1e6,3),
+                      "post_start_to_client_response_ms":round((post_done-post_start)/1e6,3),
+                      "exchange_created_to_client_response_ms":round((post_done-created)/1e6,3),
+                      "exchange_created_to_first_fill_ms":None if first_fill is None else round((first_fill-created)/1e6,3),
+                      "post_start_to_first_fill_ms":None if first_fill is None else round((first_fill-post_start)/1e6,3),
+                      "signal_to_first_fill_ms":None if first_fill is None or observed is None else round((first_fill-observed)/1e6,3),
+                      "first_fill_at":None if first_fill is None else next((x["time"] for x in grouped.get(I(oid),[]) if iso_ns(x["time"])==first_fill),None)
+                  }
+                  print("ORDER_TIMING",json.dumps(row,separators=(",",":")),flush=True)
+              except Exception as exc:
+                  print("ORDER_TIMING_ERROR",role,type(exc).__name__,str(exc)[:120],flush=True)
+          print("ORDER_TIMING_CORRELATION_END",flush=True)
           # Full order-by-id read for the slow 17 Dec exit; GET only.
           slow_id=1787324302
           detail=api(f"/v2/orders/{slow_id}")
@@ -232,7 +282,20 @@ jobs:
           print("AUDIT_NOTE=SIGNAL_IDS_LINK_EXACT_EXCHANGE_QUOTE_EVENT_PAIRS; NET_BEFORE_FUNDING_TAX_EXCLUDES_UNVERIFIED_GST_AND_FUNDING",flush=True)
           print("LIVE_BTC_LOSS_AUDIT_READ_ONLY_COMPLETE",flush=True)
           PY
-          systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \
+          echo "VPS_CLOCK_SYNC_BEGIN"
+          date -u '+VPS_UTC_NOW=%Y-%m-%dT%H:%M:%S.%NZ'
+          if command -v timedatectl >/dev/null 2>&1; then
+            timedatectl show -p NTPSynchronized -p NTP -p TimeUSec --value 2>/dev/null || true
+          fi
+          if command -v chronyc >/dev/null 2>&1; then
+            chronyc tracking 2>/dev/null | grep -E '^(Reference ID|Stratum|System time|Last offset|RMS offset|Leap status)' || true
+          elif command -v ntpq >/dev/null 2>&1; then
+            ntpq -pn 2>/dev/null | head -8 || true
+          else
+            echo "VPS_NTP_DETAIL=chronyc_or_ntpq_not_installed"
+          fi
+          echo "VPS_CLOCK_SYNC_END"
+          systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \\
             --property="EnvironmentFile=$envfile" \
             --property=NoNewPrivileges=yes \
             /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py" "$root"
@@ -249,3 +312,4 @@ jobs:
           echo "LIVE_SERVICE_UNCHANGED=YES"
           echo "NO_LIVE_ORDERS_OR_CONFIG_CHANGES=YES"
           REMOTE
+# Read-only timing correlation: local POST versus Delta order created_at and exchange fills; no write requests 2026-12-18.
