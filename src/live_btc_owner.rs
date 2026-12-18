@@ -212,7 +212,8 @@ impl State{
         if self.pending.is_some()||self.owned==0||s.observed_ns<=self.last_signal_ns{return None}
         let intent=Intent{id:format!("lb-{:016x}",self.seq.checked_add(1)?),product_id:p.id,size:self.owned.abs(),
             side:if self.owned>0{Direction::Sell}else{Direction::Buy},reduce_only:true,before:self.owned};
-        p.prepare_live_btc_config(&intent,s,now,0,self.config.capital_micro,self.config.leverage,self.config.lots)
+        let prepared=p.prepare_live_btc_config(&intent,s,now,0,self.config.capital_micro,self.config.leverage,self.config.lots)?;
+        live_btc::with_marketable_ioc(p,s,prepared)
     }
     fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
         if self.pending.is_some()||p.intent.product_id!=self.pid||p.intent.size<=0||p.intent.size>self.config.lots||
