@@ -68,6 +68,32 @@ fn result(v:&Value)->R<&Value>{if v["success"]!=true{return Err("unsuccessful re
 fn complete(v:&Value)->bool{match v.get("meta").and_then(|v|v.get("after")){None|Some(Value::Null)=>true,Some(Value::String(s))=>s.is_empty(),_=>false}}
 fn rows(v:&Value)->R<&Vec<Value>>{if !complete(v){return Err("incomplete account response".into())}result(v)?.as_array().ok_or_else(||"invalid account response".into())}
 fn positive_fixed(v:&Value,d:u32)->Option<i64>{crate::fixed(v.as_str()?,d).filter(|p|*p>0)}
+/// Convert a Live BTC intent into a price-capped, marketable limit IOC.
+/// The 5 bp cap is measured from the Delta BBO carried by the accepted signal.
+/// No Demo payload builder or Demo order settings are modified.
+pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Prepared>{
+    if p.asset!=Asset::Btc||s.asset!=Asset::Btc||prepared.intent.product_id!=p.id||
+        p.tick_micro<=0||s.delta.bid<=0||s.delta.ask<s.delta.bid{return None}
+    let tick=p.tick_micro as i128;
+    let (raw,limit)=if prepared.intent.side==Direction::Buy{
+        let raw=(s.delta.ask as i128).checked_mul(10_005)?/10_000;
+        (raw,raw/tick*tick)
+    }else{
+        let raw=(s.delta.bid as i128).checked_mul(9_995)?.checked_add(9_999)?/10_000;
+        let rounded=raw.checked_add(tick-1)?/tick*tick;
+        (raw,rounded)
+    };
+    if raw<=0||limit<=0||limit>i64::MAX as i128||
+        (prepared.intent.side==Direction::Buy&&limit<s.delta.ask as i128)||
+        (prepared.intent.side==Direction::Sell&&limit>s.delta.bid as i128){return None}
+    let price=format!("{}.{:06}",limit/1_000_000,limit%1_000_000);
+    prepared.limit_micro=i64::try_from(limit).ok()?;
+    prepared.body["order_type"]=json!("limit_order");
+    prepared.body["limit_price"]=json!(price);
+    prepared.body["time_in_force"]=json!("ioc");
+    prepared.body["post_only"]=json!(false);
+    Some(prepared)
+}
 fn percent_ppm(v:&Value)->Option<u32>{let n=number(v)?;if !(0.0..100.0).contains(&n){return None}Some((n*10_000.0).ceil()as u32)}
 pub fn product(v:&Value)->R<Product>{
     let p=result(v)?;
@@ -211,7 +237,11 @@ impl Reader{
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
-        // Preserve IOC, size, price protection and the existing no-retry rule.
+        // Refuse stale, malformed or uncapped orders before creating a signature.
+        let validation_now=crate::journal::utc_ns()?;
+        if validation_now>=p.valid_until_ns||!submission_shape_config(p,validation_now,self.config){
+            return Err("invalid or stale live marketable-limit IOC intent".into())
+        }
         let total=Instant::now();
         let serialize_start=Instant::now();
         let body=p.body.to_string();
@@ -279,13 +309,13 @@ fn submission_shape(p:&Prepared,now:u64)->bool{submission_shape_config(p,now,Liv
 fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
     let i=&p.intent;let buy=i.side==Direction::Buy;
     if i.product_id==0||i.size<=0||i.size>c.lots||p.body["size"]!=i.size||p.body["product_id"]!=i.product_id||
-        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id{return false}
+        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
+        p.limit_micro<=0||positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro)||
+        p.body["order_type"]!="limit_order"||p.body["time_in_force"]!="ioc"||p.body["post_only"]!=false{return false}
     if i.reduce_only{
-        i.before==if buy{-i.size}else{i.size}&&p.limit_micro==0&&p.body["order_type"]=="market_order"&&
-            p.body.get("limit_price").is_none()&&p.body["time_in_force"]=="ioc"&&p.reserve_micro==0&&p.stop_micro.is_none()&&
+        i.before==if buy{-i.size}else{i.size}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
-        if p.body["order_type"]!="market_order"||p.body.get("time_in_force").is_some()||p.body.get("limit_price").is_some(){return false}
         i.before==0&&i.size==c.lots&&p.reserve_micro>0&&
         p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
         positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
@@ -322,7 +352,7 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
         prepared.stop_micro=Some(stop as i64);
         prepared.body["bracket_stop_loss_price"]=json!(format!("{}.{:06}",stop/1_000_000,stop%1_000_000));
     }
-    Some(prepared)
+    with_marketable_ioc(p,s,prepared)
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
@@ -421,7 +451,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(a.body["size"],1);assert_eq!(a.body["reduce_only"],false);
         #[cfg(feature="live-orders")]{
             assert!(submission_shape(&a,t));
-            for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("limit_order")),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
+            for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("market_order")),("post_only",json!(true)),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
                 let mut bad=a.clone();bad.body[key]=value;assert!(!submission_shape(&bad,t),"{key}");
             }
             let mut expired=a.clone();expired.valid_until_ns=0;
