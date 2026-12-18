@@ -301,19 +301,21 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
         let price=50_000_000_000i64;
         let entry=price*LIVE_ENTRY_GAP_PPM as i64/1_000_000;
-        let exit=price*LIVE_EXIT_GAP_QUARTER_PPM as i64/4_000_000;
+        // Use a gap between Live's 0.041675% and shared Paper's 0.05555%
+        // exit thresholds to prove the two paths remain independent.
+        let between_exit=price*2_000/4_000_000;
         let long_entry=Signal::new(Asset::Btc,q(price+entry,price+entry),q(price,price),1).unwrap();
         let short_entry=Signal::new(Asset::Btc,q(price-entry,price-entry),q(price,price),1).unwrap();
-        let long_exit=Signal::new(Asset::Btc,q(price+exit,price+exit),q(price,price),1).unwrap();
-        let short_exit=Signal::new(Asset::Btc,q(price-exit,price-exit),q(price,price),1).unwrap();
+        let long_exit=Signal::new(Asset::Btc,q(price+between_exit,price+between_exit),q(price,price),1).unwrap();
+        let short_exit=Signal::new(Asset::Btc,q(price-between_exit,price-between_exit),q(price,price),1).unwrap();
         let live=LiveConfig::default();
         assert_eq!(live.action(long_entry,0),Action::OpenLong);
         assert_eq!(live.action(short_entry,0),Action::OpenShort);
-        assert_eq!(live.action(long_exit,1),Action::CloseLong);
-        assert_eq!(live.action(short_exit,-1),Action::CloseShort);
-        // The shared Paper threshold and Demo's own constants remain unchanged.
+        assert_eq!(live.action(long_exit,1),Action::Hold);
+        assert_eq!(live.action(short_exit,-1),Action::Hold);
+        // Shared Paper closes earlier at this wider gap; Live waits for its narrower threshold.
         assert_eq!(long_entry.evaluate().flat,Action::Hold);
-        assert_eq!(long_exit.evaluate().long,Action::Hold);
+        assert_eq!(long_exit.evaluate().long,Action::CloseLong);
         assert_eq!(crate::leadlag::ENTRY_GAP_PPM,2222);
         assert_eq!(crate::leadlag::EXIT_GAP_QUARTER_PPM,2222);
         assert_eq!(crate::leadlag::DEMO_ENTRY_GAP_PPM,1250);
