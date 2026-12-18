@@ -1171,7 +1171,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         store.commit_worker(&mut s).await.unwrap();
         drop(s);drop(store); // crash before the attempted marker and before any POST
 
-        let store=Store::open(&d).unwrap();let mut disk=store.load().unwrap().unwrap();
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());let mut disk=store.load().unwrap().unwrap();
         assert_eq!(disk.pending.as_ref().unwrap().submission_attempted,Some(false));
         assert!(disk.discard_unsubmitted());
         store.commit_worker(&mut disk).await.unwrap();
