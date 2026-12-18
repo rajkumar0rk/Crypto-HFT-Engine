@@ -245,6 +245,87 @@ pub(crate) fn terminal_receipt(v:&Value,i:&Intent,account:u64,asset:Asset)->R<Te
     let receipt=TerminalReceipt{order:o,exchange_order_id:id,diagnostics:order_diagnostics(result(v)?)};
     if !receipt.matches(i){return Err("invalid terminal receipt".into())}Ok(receipt)
 }
+
+/// Live BTC uses a strictly bounded marketable limit IOC for both entries and
+/// reduce-only exits. Keep this validator separate from Demo's market-order
+/// contract so a Live format change cannot weaken Demo reconciliation.
+pub(crate) fn live_limit_ioc_terminal_receipt(
+    v:&Value,i:&Intent,account:u64,expected_body:&Value
+)->R<TerminalReceipt>{
+    let o=result(v)?;
+    if o.get("user_id").and_then(u)!=Some(account)||
+       o.get("product_symbol").and_then(Value::as_str)!=Some("BTCUSD"){
+        return Err("foreign Live BTC order evidence".into())
+    }
+    if o.get("order_type").and_then(Value::as_str)!=Some("limit_order")||
+       o.get("time_in_force").and_then(Value::as_str)!=Some("ioc")||
+       o.get("post_only").and_then(Value::as_bool)!=Some(false)||
+       o.get("reduce_only").and_then(Value::as_bool)!=Some(i.reduce_only){
+        return Err("Live BTC order is not the expected marketable limit IOC".into())
+    }
+    let fixed=|v:&Value|v.as_str().and_then(|s|crate::fixed(s,6)).filter(|p|*p>0);
+    let expected=fixed(expected_body.get("limit_price").ok_or("missing submitted Live limit price")?)
+        .ok_or("invalid submitted Live limit price")?;
+    let actual=fixed(o.get("limit_price").ok_or("exchange order missing limit price")?)
+        .ok_or("invalid exchange Live limit price")?;
+    if actual!=expected{return Err("exchange limit price differs from submitted Live intent".into())}
+    let evidence=terminal_evidence(o).ok_or("Live BTC order is not terminal")?;
+    if evidence.id!=i.id||evidence.product_id!=i.product_id||evidence.side!=i.side||
+       evidence.size!=i.size||evidence.reduce_only!=i.reduce_only{
+        return Err("Live BTC terminal order identity mismatch".into())
+    }
+    let receipt=TerminalReceipt{
+        order:evidence,
+        exchange_order_id:o.get("id").and_then(u).filter(|id|*id>0).ok_or("missing Live exchange order id")?,
+        diagnostics:order_diagnostics(o),
+    };
+    if !receipt.matches(i){return Err("invalid Live BTC terminal receipt".into())}
+    Ok(receipt)
+}
+
+#[cfg(test)]
+mod live_limit_ioc_receipt_tests{
+    use super::*;
+    use crate::leadlag_execution::{Direction,Intent};
+    use serde_json::json;
+    fn intent(reduce_only:bool)->Intent{
+        Intent{id:"live-ioc-1".into(),product_id:27,side:Direction::Sell,size:1,reduce_only,before:if reduce_only{1}else{0}}
+    }
+    fn body()->Value{
+        json!({"product_id":27,"size":1,"side":"sell","order_type":"limit_order",
+            "limit_price":"49999.500000","time_in_force":"ioc","post_only":false,
+            "reduce_only":false,"client_order_id":"live-ioc-1"})
+    }
+    fn response(i:&Intent)->Value{
+        json!({"success":true,"result":{"id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,
+            "client_order_id":i.id,"side":"sell","size":1,"unfilled_size":0,"reduce_only":i.reduce_only,
+            "order_type":"limit_order","limit_price":"49999.5","time_in_force":"ioc","post_only":false,"state":"closed"}})
+    }
+    #[test]
+    fn accepts_only_exact_terminal_live_limit_ioc_receipt(){
+        let i=intent(false);let receipt=live_limit_ioc_terminal_receipt(&response(&i),&i,42,&body()).unwrap();
+        assert_eq!(receipt.exchange_order_id,123);assert_eq!(receipt.order.filled,1);
+        let mut bad=response(&i);bad["result"]["order_type"]=json!("market_order");
+        assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
+        let mut bad=response(&i);bad["result"]["time_in_force"]=json!("gtc");
+        assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
+        let mut bad=response(&i);bad["result"]["post_only"]=json!(true);
+        assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
+        let mut bad=response(&i);bad["result"]["limit_price"]=json!("49999.4");
+        assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
+        let mut bad=response(&i);bad["result"]["user_id"]=json!(43);
+        assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
+        let mut bad=response(&i);bad["result"]["state"]=json!("open");
+        assert!(live_limit_ioc_terminal_receipt(&bad,&i,42,&body()).is_err());
+    }
+    #[test]
+    fn live_reduce_only_ioc_receipt_is_not_confused_with_demo_market_exit(){
+        let i=intent(true);let mut b=body();b["reduce_only"]=json!(true);
+        let mut v=response(&i);v["result"]["reduce_only"]=json!(true);
+        assert!(live_limit_ioc_terminal_receipt(&v,&i,42,&b).is_ok());
+        assert!(terminal_receipt(&v,&i,42,Asset::Btc).is_err());
+    }
+}
 #[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
 pub(crate) struct ExecutionProof{
     pub receipt:TerminalReceipt,pub actual_lots:i32,pub observed_ns:u64,pub zero_fills_verified:bool,
