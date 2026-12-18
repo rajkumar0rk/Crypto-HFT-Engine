@@ -89,7 +89,7 @@ jobs:
                   if trade is None:
                       continue
                   asset=("BTC","ETH")[record["asset"]]
-                  if gap in (1250,2222):
+                  if gap in (1250,1667,2222):
                       paper_trades.append({"gap_ppm":gap,"asset":asset,"side":trade.get("side"),"entry_signal_id":trade.get("entry_signal_id"),
                           "exit_signal_id":trade.get("exit_signal_id"),"entry_at_ns":trade.get("entry_at"),"exit_at_ns":trade.get("exit_at"),
                           "entry_price":trade.get("entry"),"exit_price":trade.get("exit"),
