@@ -68,6 +68,35 @@ fn result(v:&Value)->R<&Value>{if v["success"]!=true{return Err("unsuccessful re
 fn complete(v:&Value)->bool{match v.get("meta").and_then(|v|v.get("after")){None|Some(Value::Null)=>true,Some(Value::String(s))=>s.is_empty(),_=>false}}
 fn rows(v:&Value)->R<&Vec<Value>>{if !complete(v){return Err("incomplete account response".into())}result(v)?.as_array().ok_or_else(||"invalid account response".into())}
 fn positive_fixed(v:&Value,d:u32)->Option<i64>{crate::fixed(v.as_str()?,d).filter(|p|*p>0)}
+/// Convert a Live BTC intent into a price-capped, marketable limit IOC.
+/// The 5 bp cap is measured from the Delta BBO carried by the accepted signal.
+/// No Demo payload builder or Demo order settings are modified.
+pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Prepared>{
+    if p.asset!=Asset::Btc||s.asset!=Asset::Btc||prepared.intent.product_id!=p.id||
+        p.tick_micro<=0||s.delta.bid<=0||s.delta.ask<s.delta.bid{return None}
+    let tick=p.tick_micro as i128;
+    let (raw,limit)=if prepared.intent.side==Direction::Buy{
+        let raw=(s.delta.ask as i128).checked_mul(10_005)?/10_000;
+        (raw,raw/tick*tick)
+    }else{
+        let raw=(s.delta.bid as i128).checked_mul(9_995)?.checked_add(9_999)?/10_000;
+        let rounded=raw.checked_add(tick-1)?/tick*tick;
+        (raw,rounded)
+    };
+    if raw<=0||limit<=0||limit>i64::MAX as i128||
+        (prepared.intent.side==Direction::Buy&&limit<s.delta.ask as i128)||
+        (prepared.intent.side==Direction::Sell&&limit>s.delta.bid as i128){return None}
+    let price=format!("{}.{:06}",limit/1_000_000,limit%1_000_000);
+    prepared.limit_micro=i64::try_from(limit).ok()?;
+    prepared.reference_bid_micro=s.delta.bid;
+    prepared.reference_ask_micro=s.delta.ask;
+    prepared.price_cap_ppm=500;
+    prepared.body["order_type"]=json!("limit_order");
+    prepared.body["limit_price"]=json!(price);
+    prepared.body["time_in_force"]=json!("ioc");
+    prepared.body["post_only"]=json!(false);
+    Some(prepared)
+}
 fn percent_ppm(v:&Value)->Option<u32>{let n=number(v)?;if !(0.0..100.0).contains(&n){return None}Some((n*10_000.0).ceil()as u32)}
 pub fn product(v:&Value)->R<Product>{
     let p=result(v)?;
@@ -211,7 +240,11 @@ impl Reader{
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
-        // Preserve IOC, size, price protection and the existing no-retry rule.
+        // Refuse stale, malformed or uncapped orders before creating a signature.
+        let validation_now=crate::journal::utc_ns()?;
+        if validation_now>=p.valid_until_ns||!submission_shape_config(p,validation_now,self.config){
+            return Err("invalid or stale live marketable-limit IOC intent".into())
+        }
         let total=Instant::now();
         let serialize_start=Instant::now();
         let body=p.body.to_string();
@@ -279,13 +312,24 @@ fn submission_shape(p:&Prepared,now:u64)->bool{submission_shape_config(p,now,Liv
 fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
     let i=&p.intent;let buy=i.side==Direction::Buy;
     if i.product_id==0||i.size<=0||i.size>c.lots||p.body["size"]!=i.size||p.body["product_id"]!=i.product_id||
-        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id{return false}
+        p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
+        p.limit_micro<=0||positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro)||
+        p.price_cap_ppm!=500||p.reference_bid_micro<=0||p.reference_ask_micro<p.reference_bid_micro{return false}
+    let limit=p.limit_micro as i128;
+    let bid=p.reference_bid_micro as i128;
+    let ask=p.reference_ask_micro as i128;
+    let cap=p.price_cap_ppm as i128;
+    let within_price_cap=if buy{
+        limit>=ask&&limit*1_000_000<=ask*(1_000_000+cap)
+    }else{
+        limit<=bid&&limit*1_000_000>=bid*(1_000_000-cap)
+    };
+    if !within_price_cap||p.body["order_type"]!="limit_order"||
+       p.body["time_in_force"]!="ioc"||p.body["post_only"]!=false{return false}
     if i.reduce_only{
-        i.before==if buy{-i.size}else{i.size}&&p.limit_micro==0&&p.body["order_type"]=="market_order"&&
-            p.body.get("limit_price").is_none()&&p.body["time_in_force"]=="ioc"&&p.reserve_micro==0&&p.stop_micro.is_none()&&
+        i.before==if buy{-i.size}else{i.size}&&p.reserve_micro==0&&p.stop_micro.is_none()&&
             p.body.get("bracket_stop_loss_price").is_none()&&p.body.get("bracket_stop_trigger_method").is_none()
     }else{
-        if p.body["order_type"]!="market_order"||p.body.get("time_in_force").is_some()||p.body.get("limit_price").is_some(){return false}
         i.before==0&&i.size==c.lots&&p.reserve_micro>0&&
         p.stop_micro.is_some_and(|stop|stop>0&&(if buy{stop<p.limit_micro}else{stop>p.limit_micro}))&&
         positive_fixed(&p.body["bracket_stop_loss_price"],6)==p.stop_micro&&p.body["bracket_stop_trigger_method"]=="mark_price"
@@ -322,7 +366,9 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
         prepared.stop_micro=Some(stop as i64);
         prepared.body["bracket_stop_loss_price"]=json!(format!("{}.{:06}",stop/1_000_000,stop%1_000_000));
     }
-    Some(prepared)
+    let prepared=with_marketable_ioc(p,s,prepared)?;
+    // Do not reserve or journal an intent whose accepted quote has already expired.
+    (now<prepared.valid_until_ns).then_some(prepared)
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
@@ -413,6 +459,47 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"10"})),12).is_ok());
         assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"100"})),12).is_err());
     }
+    #[test]fn all_live_directions_use_bounded_marketable_limit_ioc(){
+        let p=Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
+        let t=1_000_000_000;
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let higher=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let lower=Signal::new(Asset::Btc,crate::Quote{bid:q.bid-150_000_000,ask:q.ask-150_000_000,..q},q,t).unwrap();
+        let flat=Signal::new(Asset::Btc,q,q,t).unwrap();
+        let config=LiveConfig::default();
+        let buy=plan_config(p,higher,t,CAPITAL_MICRO,0,false,"ioc-buy",config).unwrap();
+        let sell=plan_config(p,lower,t,CAPITAL_MICRO,0,false,"ioc-sell",config).unwrap();
+        let close_long=plan_config(p,flat,t,CAPITAL_MICRO,1,false,"ioc-close-long",config).unwrap();
+        let close_short=plan_config(p,flat,t,CAPITAL_MICRO,-1,false,"ioc-close-short",config).unwrap();
+        for order in [&buy,&sell,&close_long,&close_short]{
+            assert_eq!(order.body["order_type"],"limit_order");
+            assert_eq!(order.body["time_in_force"],"ioc");
+            assert_eq!(order.body["post_only"],false);
+            assert_eq!(positive_fixed(&order.body["limit_price"],6),Some(order.limit_micro));
+            assert!(order.limit_micro>0);
+            #[cfg(feature="live-orders")]assert!(submission_shape_config(order,t,config));
+        }
+        // A buy must cross the current ask, but cannot pay more than the 5 bp cap.
+        assert_eq!(buy.intent.side,Direction::Buy);
+        assert!(!buy.intent.reduce_only);
+        assert!(buy.limit_micro>=q.ask);
+        assert!((buy.limit_micro as i128)<=q.ask as i128*10_005/10_000);
+        // A sell must cross the current bid, while staying within the same cap.
+        assert_eq!(sell.intent.side,Direction::Sell);
+        assert!(!sell.intent.reduce_only);
+        assert!(sell.limit_micro<=q.bid);
+        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_995+9_999)/10_000));
+        assert_eq!(close_long.intent.side,Direction::Sell);
+        assert!(close_long.intent.reduce_only);
+        assert_eq!(close_long.body["reduce_only"],true);
+        assert!(close_long.limit_micro<=q.bid);
+        assert_eq!(close_short.intent.side,Direction::Buy);
+        assert!(close_short.intent.reduce_only);
+        assert_eq!(close_short.body["reduce_only"],true);
+        assert!(close_short.limit_micro>=q.ask);
+        assert!(close_long.body.get("bracket_stop_loss_price").is_none());
+        assert!(close_short.body.get("bracket_stop_loss_price").is_none());
+    }
     #[test]fn signal_plan_uses_only_btc_and_one_lot(){
         let p=Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
         let t=1_000_000_000;let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
@@ -421,7 +508,11 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(a.body["size"],1);assert_eq!(a.body["reduce_only"],false);
         #[cfg(feature="live-orders")]{
             assert!(submission_shape(&a,t));
-            for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("limit_order")),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
+            let mut wrong_cap=a.clone();wrong_cap.price_cap_ppm=501;
+            assert!(!submission_shape(&wrong_cap,t));
+            let mut non_marketable=a.clone();non_marketable.reference_ask_micro=a.limit_micro+1;
+            assert!(!submission_shape(&non_marketable,t));
+            for (key,value) in [("size",json!(2)),("side",json!("sell")),("time_in_force",json!("gtc")),("order_type",json!("market_order")),("post_only",json!(true)),("bracket_stop_trigger_method",json!("last_traded_price")),("bracket_stop_loss_price",json!("1")),("limit_price",json!("1"))]{
                 let mut bad=a.clone();bad.body[key]=value;assert!(!submission_shape(&bad,t),"{key}");
             }
             let mut expired=a.clone();expired.valid_until_ns=0;
@@ -430,8 +521,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert!(a.limit_micro-a.stop_micro.unwrap()<=1_000_000_000);
         assert!(plan(p,s,t,CAPITAL_MICRO,0,true,"live-test").is_none());
         assert!(plan(p,s,t,1,0,false,"live-test").is_some()); // cached availability is not a pre-entry gate
-        // The IPC receiver already validated this signal; the hot-path planner does not recheck its age.
-        assert!(plan(p,s,t+crate::leadlag::MAX_AGE_NS+1,CAPITAL_MICRO,0,false,"live-test").is_some());
+        // A quote that expired before admission is not journaled or submitted.
+        assert!(plan(p,s,t+crate::leadlag::MAX_AGE_NS+1,CAPITAL_MICRO,0,false,"live-test").is_none());
         let x=Signal::new(Asset::Btc,q,q,t).unwrap();
         assert_eq!(plan(p,x,t,0,1,false,"live-exit").unwrap().body["reduce_only"],true);
         assert!(plan(p,Signal{asset:Asset::Eth,..s},t,CAPITAL_MICRO,0,false,"live-test").is_none());

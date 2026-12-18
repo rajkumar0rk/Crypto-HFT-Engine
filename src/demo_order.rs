@@ -35,7 +35,13 @@ pub struct Product{pub asset:Asset,pub id:u64,pub tick_micro:i64,pub maintenance
 #[derive(Clone,Copy,Debug,serde::Serialize,serde::Deserialize)]
 pub struct DemoQuote{pub quote:Quote,pub mark_micro:i64,pub mark_at:u64}
 #[derive(Clone,Debug)]
-pub struct Prepared{pub intent:Intent,pub body:Value,pub limit_micro:i64,pub stop_micro:Option<i64>,pub valid_until_ns:u64,pub reserve_micro:i64}
+pub struct Prepared{
+    pub intent:Intent,pub body:Value,pub limit_micro:i64,pub stop_micro:Option<i64>,
+    pub valid_until_ns:u64,pub reserve_micro:i64,
+    // Reference quote and cap are retained for the final Live pre-sign guard.
+    // Shared Demo preparation sets cap to zero and does not change its payload.
+    pub reference_bid_micro:i64,pub reference_ask_micro:i64,pub price_cap_ppm:u32,
+}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum SignalPriceSource{DemoBbo,ProductionSignalBbo}
 impl SignalPriceSource{
@@ -89,8 +95,8 @@ impl Product{
         if i.reduce_only{
             if !((i.before>0&&!buy&&i.size==i.before)||(i.before<0&&buy&&i.size==-i.before)){return None}
         }else if i.before!=0||i.size!=lots{return None}
-        // Entries remain bounded limit IOC. Exits use reduce-only market orders:
-        // no price cap can strand the position when the market moves.
+        // The shared base payload uses market execution for Demo. Live BTC
+        // replaces it with a separately validated bounded marketable limit IOC.
         let limit=if i.reduce_only{0}else if buy{down(q.ask as i128*10005/10000,tick)}else{up((q.bid as i128*9995+9999)/10000,tick)};
         if !i.reduce_only&&(limit<=0||limit>i64::MAX as i128||(buy&&limit<q.ask as i128)||(!buy&&limit>q.bid as i128)){return None}
         let mut body=if i.reduce_only{
@@ -128,7 +134,8 @@ impl Product{
             stop=Some(p as i64);
         }
         let valid_until=q.exchange_ns.min(reference_at).saturating_add(MAX_AGE_NS);
-        Some(Prepared{intent:i.clone(),body,limit_micro:limit as i64,stop_micro:stop,valid_until_ns:valid_until,reserve_micro})
+        Some(Prepared{intent:i.clone(),body,limit_micro:limit as i64,stop_micro:stop,valid_until_ns:valid_until,reserve_micro,
+            reference_bid_micro:q.bid,reference_ask_micro:q.ask,price_cap_ppm:0})
     }
     // Native stop must be reduce-only, correct instrument, full owned size,
     // opposite direction, mark triggered, and outside the liquidation buffer.

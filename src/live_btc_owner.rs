@@ -123,6 +123,9 @@ fn wallet_balance_config(v:&Value,account:u64,c:LiveConfig)->R<(i128,i64)>{
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Pending{
     intent:Intent,started_ns:u64,body:Value,
+    // None is a legacy record whose POST may already have happened.
+    // Some(false) is durably staged but never submitted; Some(true) may have been sent.
+    #[serde(default)] submission_attempted:Option<bool>,
     #[serde(default)] trace:ExecutionTrace,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -204,22 +207,40 @@ impl State{
         let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
-            trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
+            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
         Some(prepared)
+    }
+    fn mark_submission_attempted(&mut self,prepared:&Prepared)->R<()>{
+        let pending=self.pending.as_mut().ok_or("no pending Live intent to submit")?;
+        if pending.intent!=prepared.intent||pending.body!=prepared.body||pending.submission_attempted!=Some(false){
+            return Err("Live intent does not match durable pre-submit record".into())
+        }
+        pending.submission_attempted=Some(true);Ok(())
+    }
+    // A persisted Some(false) record proves that the POST was never started.
+    // Legacy None and Some(true) records are ambiguous and must be reconciled.
+    fn discard_unsubmitted(&mut self)->bool{
+        if !self.pending.as_ref().is_some_and(|p|p.submission_attempted==Some(false)){return false}
+        let pending=self.pending.take().unwrap();
+        if pending.intent.reduce_only{self.exit_requested=true;}
+        else if self.owned==0{self.exit_requested=false;}
+        true
     }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned==0||s.observed_ns<=self.last_signal_ns{return None}
         let intent=Intent{id:format!("lb-{:016x}",self.seq.checked_add(1)?),product_id:p.id,size:self.owned.abs(),
             side:if self.owned>0{Direction::Sell}else{Direction::Buy},reduce_only:true,before:self.owned};
-        p.prepare_live_btc_config(&intent,s,now,0,self.config.capital_micro,self.config.leverage,self.config.lots)
+        let prepared=p.prepare_live_btc_config(&intent,s,now,0,self.config.capital_micro,self.config.leverage,self.config.lots)?;
+        let prepared=live_btc::with_marketable_ioc(p,s,prepared)?;
+        (now<prepared.valid_until_ns).then_some(prepared)
     }
     fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
         if self.pending.is_some()||p.intent.product_id!=self.pid||p.intent.size<=0||p.intent.size>self.config.lots||
            s.observed_ns<=self.last_signal_ns{return Err("duplicate or malformed live intent".into())}
         if p.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone(),
-            trace:ExecutionTrace::strategy(s,now,"strategy_signal")});self.last_signal_ns=s.observed_ns;Ok(())
+            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});self.last_signal_ns=s.observed_ns;Ok(())
     }
     // Execution ownership depends on terminal IOC and independent position,
     // not availability of fee history. Zero fills still require a complete
@@ -271,7 +292,7 @@ impl State{
         let receipt=demo_reconcile::terminal_receipt(&evidence,&intent,self.account,Asset::Btc)?;
         if receipt.order.filled!=self.owned.abs()-actual.abs(){return Err("stop fill quantity not verified".into())}
         self.pending=Some(Pending{intent,started_ns:start,body:json!({"source":"verified_exchange_stop","exchange_order_id":id}),
-            trace:ExecutionTrace::protective_stop(id,now)});
+            submission_attempted:Some(true),trace:ExecutionTrace::protective_stop(id,now)});
         self.confirm(&receipt,actual,false,None,now)?;
         if actual!=0{self.stop_id=None;self.stop_verified=false;self.integrity_halted=true;}
         Ok(())
@@ -532,7 +553,14 @@ async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
 async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
-    let receipt=demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?;
+    // Preserve reconciliation for a legacy market-order intent already
+    // in the durable journal. Every new intent is limit IOC and uses the
+    // stricter Live-specific receipt validator.
+    let receipt=if pend.body["order_type"]=="market_order"{
+        demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?
+    }else{
+        demo_reconcile::live_limit_ioc_terminal_receipt(&v,&pend.intent,s.account,&pend.body)?
+    };
     let a=actual(r,p).await?;
     if a.unsigned_abs()>s.config.lots as u32{return Err("position exceeds configured lots".into())}
     let expected=if pend.intent.reduce_only{s.expected_stop_micro}else{stop_price_micro(&pend.body["bracket_stop_loss_price"])};
@@ -632,6 +660,7 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
+       "pending_submission_attempted":s.pending.as_ref().and_then(|p|p.submission_attempted),
        "entry_execution_trace":s.entry_execution_trace,"entry_fill_timestamps":s.entry_fill_stamps,
        "exit_execution_traces":s.exit_execution_traces,"exit_fill_timestamps":s.exit_fill_stamps,
        "deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
@@ -688,6 +717,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
         let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit_worker(&mut s).await?;s
     };
+    // A Some(false) pending record is a write-ahead intent for which this
+    // process never started the POST. It is safe to retire after a crash.
+    if s.discard_unsubmitted(){store.commit_worker(&mut s).await?;}
     if s.config!=config{
         if !s.can_change_config(){return Err("configuration change requires flat reconciled state".into())}
         reader.preflight(account).await?;
@@ -703,6 +735,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>>=None;
     let mut post_timing:Option<(u64,u64,bool)>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
+    // Retain the exact prepared body between durable write-ahead and POST.
+    // The second durable phase marks an attempted submission before network I/O.
+    let mut pending_submission:Option<Prepared>=None;
+    let mut attempted_marker_committed=false;
+    let mut pending_owner_started:Option<Instant>=None;
     let mut exit_latch_pending=false;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
@@ -750,12 +787,66 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=journal_task.take().unwrap();
-                s=h.await??; // POST may already be accepted; fail closed if durable commit fails
-                if exit_latch_pending&&s.pending.is_some()&&!s.exit_requested{
-                    let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
+                s=h.await??; // Every order POST is gated by both durable phases.
+                if let Some(prepared)=pending_submission.clone(){
+                    // If an exit signal superseded an entry while it was still
+                    // only being persisted, do not submit an already-obsolete entry.
+                    let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
+                        p.intent==prepared.intent&&!p.intent.reduce_only);
+                    if cancel_entry{
+                        let mut next=s.clone();next.pending=None;next.exit_requested=false;
+                        store.commit_worker(&mut next).await?;s=next;
+                        pending_submission=None;attempted_marker_committed=false;
+                        pending_owner_started=None;exit_latch_pending=false;
+                        state="entry_cancelled_before_post";
+                    }else if !attempted_marker_committed{
+                        // Persist the "may have been submitted" marker before
+                        // touching the network. A crash after this point is
+                        // reconciled by client_order_id and is never re-POSTed.
+                        let mut next=s.clone();next.mark_submission_attempted(&prepared)?;
+                        let journal_store=store.clone();let mut journal_state=next;
+                        journal_task=Some(tokio::task::spawn_local(async move{
+                            journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                        }));
+                        attempted_marker_committed=true;
+                        state="marking_live_submission_attempt";
+                    }else{
+                        pending_submission=None;attempted_marker_committed=false;
+                        if exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
+                            p.intent==prepared.intent&&!p.intent.reduce_only){
+                            let mut next=s.clone();next.pending=None;next.exit_requested=false;
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_owner_started=None;exit_latch_pending=false;
+                            state="entry_cancelled_before_post";
+                        }else if journal::utc_ns()?>=prepared.valid_until_ns{
+                            // The quote expired during the durable pre-submit
+                            // sequence. Since this process has not sent the POST,
+                            // retire the intent rather than submit stale pricing.
+                            let mut next=s.clone();next.pending=None;
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_owner_started=None;exit_latch_pending=false;
+                            state="prepared_signal_expired_before_post";
+                        }else{
+                            let pending=s.pending.as_ref().ok_or("durable Live intent disappeared before POST")?;
+                            if pending.intent!=prepared.intent||pending.submission_attempted!=Some(true){
+                                return Err("durable Live submission marker mismatch".into())
+                            }
+                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone()));
+                            if let Some(started)=pending_owner_started.take(){
+                                hot_path.owner_to_post_launch_ns=Some(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                            }
+                            exit_latch_pending=false;
+                            state=if prepared.intent.reduce_only{"reduce_only_post_submitted_reconcile_required"}else{"post_submitted_reconcile_required"};
+                        }
+                    }
+                }else{
+                    if exit_latch_pending&&s.pending.is_some()&&!s.exit_requested{
+                        let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
+                    }
+                    exit_latch_pending=false;
                 }
-                exit_latch_pending=false;
-                last_reconcile=Instant::now()-Duration::from_millis(500);
+                if journal_task.is_none(){last_reconcile=Instant::now()-Duration::from_millis(500);}
             }
             if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=reconcile_task.take().unwrap();
@@ -764,7 +855,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     Err(_)=>{last_reconcile=Instant::now();}
                 }
             }
-            if post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
+            if s.pending.is_some()&&pending_submission.is_none()&&post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
                 if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
                     if let Some(pending)=s.pending.as_mut(){
@@ -807,15 +898,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if journal::utc_ns()?>=prepared.valid_until_ns{
                                 state="emergency_exit_signal_expired";
                             }else{
-                                // Give the exchange POST the first scheduling opportunity;
-                                // persist the exact same pending intent concurrently.
-                                s=next.clone();
-                                post_task=Some(spawn_timed_post(reader.clone(),prepared));
+                                // Emergency exits use the same durable
+                                // write-ahead phases; never POST before identity is recoverable.
+                                s=next.clone();pending_submission=Some(prepared);
+                                attempted_marker_committed=false;pending_owner_started=None;
                                 let journal_store=store.clone();let mut journal_state=next;
                                 journal_task=Some(tokio::task::spawn_local(async move{
                                     journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
                                 }));
-                                state="emergency_reduce_only_submitted_reconcile_required";
+                                state="emergency_exit_intent_persisting";
                             }
                         }
                     }
@@ -880,13 +971,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         if journal::utc_ns()?>=prepared.valid_until_ns{
                             state="queued_exit_signal_expired";
                         }else{
-                            s=next.clone();
-                            post_task=Some(spawn_timed_post(reader.clone(),prepared));
+                            s=next.clone();pending_submission=Some(prepared);
+                            attempted_marker_committed=false;pending_owner_started=None;
                             let journal_store=store.clone();let mut journal_state=next;
                             journal_task=Some(tokio::task::spawn_local(async move{
                                 journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
                             }));
-                            state="queued_exit_submitted_reconcile_required";
+                            state="queued_exit_intent_persisting";
                         }
                     }
                 }
@@ -899,20 +990,17 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let prepared=next.admit_and_begin(signal,t,p);
                 let admission_ns=admission_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 if let Some(prepared)=prepared{
-                    // Local duplicate guard + RAM reservation are complete.
-                    // Launch the POST first; journaling remains concurrent.
+                    // RAM reservation is immediate, but no network write can
+                    // start until the pending identity and attempted marker are durable.
                     hot_path=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
                     hot_path.local_admission_ns=Some(admission_ns);
-                    s=next.clone();
-                    post_task=Some(spawn_timed_post(reader.clone(),prepared));
-                    hot_path.owner_to_post_launch_ns=Some(owner_to_post_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-                    // Poll the POST future before starting any lower-priority work.
-                    tokio::task::yield_now().await;
+                    s=next.clone();pending_submission=Some(prepared);
+                    attempted_marker_committed=false;pending_owner_started=Some(owner_to_post_started);
                     let journal_store=store.clone();let mut journal_state=next;
                     journal_task=Some(tokio::task::spawn_local(async move{
                         journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
                     }));
-                    state="submitted_reconcile_required";
+                    state="intent_persisting_before_post";
                 }
             }
         }
@@ -1025,51 +1113,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // journal worker, but the transport is exclusively a mock. There is no
     // production route, environment flag or credential access in this test.
     #[tokio::test(flavor="current_thread")]
-    async fn live_ram_first_mock_post_then_disk_worker_then_terminal_verification(){
+    async fn live_write_ahead_intent_and_attempt_marker_precede_mock_post(){
         let t=1_775_000_000_000_000_000u64;
-        let d=std::env::temp_dir().join(format!("live-ram-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
-        let store=std::sync::Arc::new(Store::open(&d).unwrap());
-        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
-        store.commit_worker(&mut s).await.unwrap();
-        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
-        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
-        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
-        let p=s.admit(sig,t,product,10_000_000).unwrap();
-        let mut stages=Vec::new();
-        s.begin(&p,sig,t).unwrap();stages.push("ram_duplicate_check");
-        assert!(s.admit(sig,t,product,10_000_000).is_none());
-        // Mock the exchange accepting a request but losing the response.
-        // The live journal must still be at the initial sequence here.
-        let mock_post=|intent:&Intent| {
-            let disk=store.load().unwrap().unwrap();
-            assert!(disk.pending.is_none());assert_eq!(disk.seq,1);
-            assert_eq!(intent.id,p.intent.id);
-            Err::<(),&str>("mock response timeout")
-        };
-        assert!(mock_post(&p.intent).is_err());stages.push("post_returned");
-        // After a response (including timeout), persist the pending identity.
-        store.commit_worker(&mut s).await.unwrap();stages.push("background_journal");
-        drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
-        let mut s=store.load().unwrap().unwrap();
-        assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
-        assert!(s.admit(sig,t,product,10_000_000).is_none());
-        let receipt=demo_reconcile::terminal_receipt(&json!({"success":true,"result":{
-            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
-            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"state":"closed"}}),&p.intent,42,Asset::Btc).unwrap();
-        assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
-        s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
-        store.commit_worker(&mut s).await.unwrap();stages.push("post_order_verification");
-        assert_eq!(stages,["ram_duplicate_check","post_returned","background_journal","post_order_verification"]);
-        assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
-        assert_eq!(s.deferred.len(),1);
-        drop(store);fs::remove_dir_all(d).unwrap();
-    }
-    // Demonstrate the exact unresolved crash window rather than treating a
-    // flat-looking journal as evidence that a missing POST never occurred.
-    #[tokio::test(flavor="current_thread")]
-    async fn live_mock_crash_before_post_journal_cannot_recover_intent_from_disk(){
-        let t=1_775_000_000_000_000_000u64;
-        let d=std::env::temp_dir().join(format!("live-ram-crash-gap-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let d=std::env::temp_dir().join(format!("live-wal-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
         let store=std::sync::Arc::new(Store::open(&d).unwrap());
         let mut s=State::new(42,27,1_000_000_000,t).unwrap();
         store.commit_worker(&mut s).await.unwrap();
@@ -1078,13 +1124,71 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let p=s.admit(sig,t,product,10_000_000).unwrap();
         s.begin(&p,sig,t).unwrap();
-        let mock_exchange_accepted=p.intent.clone();
-        drop(s);drop(store); // crash before post-return journal
-        let store=Store::open(&d).unwrap();let disk=store.load().unwrap().unwrap();
-        assert!(disk.pending.is_none());assert_eq!(disk.owned,0);
-        assert_eq!(disk.admit(sig,t,product,10_000_000).unwrap().intent.id,mock_exchange_accepted.id);
-        // Reusing the ID without conclusive exchange evidence is not
-        // safe: this test intentionally makes no second mock POST.
+        assert!(s.admit(sig,t,product,10_000_000).is_none());
+
+        // Phase 1: the exact intent is durable, but a crash here proves no POST began.
+        store.commit_worker(&mut s).await.unwrap();
+        let staged=store.load().unwrap().unwrap();
+        assert_eq!(staged.pending.as_ref().unwrap().submission_attempted,Some(false));
+
+        // Phase 2: durably record that the next operation may reach the exchange.
+        s.mark_submission_attempted(&p).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let attempted=store.load().unwrap().unwrap();
+        assert_eq!(attempted.pending.as_ref().unwrap().submission_attempted,Some(true));
+
+        // Only now may the mock transport see the request. A lost response
+        // retains an ambiguous, non-resubmittable pending identity.
+        let mock_post=|intent:&Intent| {
+            let disk=store.load().unwrap().unwrap();
+            assert_eq!(disk.pending.as_ref().unwrap().intent,*intent);
+            assert_eq!(disk.pending.as_ref().unwrap().submission_attempted,Some(true));
+            Err::<(),&str>("mock response timeout")
+        };
+        assert!(mock_post(&p.intent).is_err());
+
+        drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=store.load().unwrap().unwrap();
+        assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
+        assert!(!s.discard_unsubmitted());
+        assert!(s.admit(sig,t,product,10_000_000).is_none());
+        let exchange_order=json!({"success":true,"result":{
+            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
+            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"order_type":"limit_order",
+            "limit_price":p.body["limit_price"],"time_in_force":"ioc","post_only":false,"state":"closed"}});
+        let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&exchange_order,&p.intent,42,&p.body).unwrap();
+        assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
+        s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
+        assert_eq!(s.deferred.len(),1);
+        drop(store);fs::remove_dir_all(d).unwrap();
+    }
+    // A crash after write-ahead but before the attempted marker proves
+    // the transport was never invoked, so restart can safely retire the intent.
+    #[tokio::test(flavor="current_thread")]
+    async fn live_crash_before_attempt_marker_discards_never_submitted_intent(){
+        let t=1_775_000_000_000_000_000u64;
+        let d=std::env::temp_dir().join(format!("live-wal-crash-gap-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let p=s.admit(sig,t,product,10_000_000).unwrap();
+        s.begin(&p,sig,t).unwrap();
+        store.commit_worker(&mut s).await.unwrap();
+        drop(s);drop(store); // crash before the attempted marker and before any POST
+
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());let mut disk=store.load().unwrap().unwrap();
+        assert_eq!(disk.pending.as_ref().unwrap().submission_attempted,Some(false));
+        assert!(disk.discard_unsubmitted());
+        store.commit_worker(&mut disk).await.unwrap();
+        let recovered=store.load().unwrap().unwrap();
+        assert!(recovered.pending.is_none());assert_eq!(recovered.owned,0);
+        assert!(!recovered.exit_requested);
+        assert!(recovered.seq>=3);
         drop(store);fs::remove_dir_all(d).unwrap();
     }
     #[tokio::test(flavor="current_thread")]
@@ -1099,6 +1203,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let p=s.admit(sig,t,product,10_000_000).unwrap();
         s.begin(&p,sig,t).unwrap();
+        s.mark_submission_attempted(&p).unwrap();
         store.commit_worker(&mut s).await.unwrap();
         let seq=s.seq;assert_eq!(seq,2);
         assert_eq!(store.load().unwrap().unwrap().pending.unwrap().intent,p.intent);
@@ -1191,7 +1296,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         s.recover_stop_observed(&stop,2,t).unwrap();
         assert_eq!((s.owned,s.closed,s.deferred.len()),(2,0,2));assert!(s.integrity_halted);assert!(!s.stop_verified);assert!(s.stop_id.is_none());
         let t=t+1_000_000;let q=crate::Quote{exchange_ns:t,received_ns:t,sequence:t,..q};
-        let sig=Signal::new(Asset::Btc,q,q,t).unwrap();let a=s.emergency_exit(sig,t,p).unwrap();assert_eq!(a.intent.size,2);assert!(a.intent.reduce_only);
+        let sig=Signal::new(Asset::Btc,q,q,t).unwrap();let a=s.emergency_exit(sig,t,p).unwrap();assert_eq!(a.intent.size,2);assert!(a.intent.reduce_only);assert_eq!(a.body["order_type"],"limit_order");assert_eq!(a.body["time_in_force"],"ioc");assert_eq!(a.body["post_only"],false);assert!(a.limit_micro>0);
     }
     #[test]fn configuration_changes_preserve_history_and_require_flat(){
         let t=1_775_000_000_000_000_000;let mut s=State::new(42,27,2_000_000_000,t).unwrap();
