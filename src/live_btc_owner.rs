@@ -709,6 +709,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
         let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit_worker(&mut s).await?;s
     };
+    // A Some(false) pending record is a write-ahead intent for which this
+    // process never started the POST. It is safe to retire after a crash.
+    if s.discard_unsubmitted(){store.commit_worker(&mut s).await?;}
     if s.config!=config{
         if !s.can_change_config(){return Err("configuration change requires flat reconciled state".into())}
         reader.preflight(account).await?;
@@ -724,6 +727,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>>=None;
     let mut post_timing:Option<(u64,u64,bool)>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
+    // Retain the exact prepared body between durable write-ahead and POST.
+    // The second durable phase marks an attempted submission before network I/O.
+    let mut pending_submission:Option<Prepared>=None;
+    let mut attempted_marker_committed=false;
+    let mut pending_owner_started:Option<Instant>=None;
     let mut exit_latch_pending=false;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
@@ -771,12 +779,66 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=journal_task.take().unwrap();
-                s=h.await??; // POST may already be accepted; fail closed if durable commit fails
-                if exit_latch_pending&&s.pending.is_some()&&!s.exit_requested{
-                    let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
+                s=h.await??; // Every order POST is gated by both durable phases.
+                if let Some(prepared)=pending_submission.clone(){
+                    // If an exit signal superseded an entry while it was still
+                    // only being persisted, do not submit an already-obsolete entry.
+                    let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
+                        p.intent==prepared.intent&&!p.intent.reduce_only);
+                    if cancel_entry{
+                        let mut next=s.clone();next.pending=None;next.exit_requested=false;
+                        store.commit_worker(&mut next).await?;s=next;
+                        pending_submission=None;attempted_marker_committed=false;
+                        pending_owner_started=None;exit_latch_pending=false;
+                        state="entry_cancelled_before_post";
+                    }else if !attempted_marker_committed{
+                        // Persist the "may have been submitted" marker before
+                        // touching the network. A crash after this point is
+                        // reconciled by client_order_id and is never re-POSTed.
+                        let mut next=s.clone();next.mark_submission_attempted(&prepared)?;
+                        let journal_store=store.clone();let mut journal_state=next;
+                        journal_task=Some(tokio::task::spawn_local(async move{
+                            journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                        }));
+                        attempted_marker_committed=true;
+                        state="marking_live_submission_attempt";
+                    }else{
+                        pending_submission=None;attempted_marker_committed=false;
+                        if exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
+                            p.intent==prepared.intent&&!p.intent.reduce_only){
+                            let mut next=s.clone();next.pending=None;next.exit_requested=false;
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_owner_started=None;exit_latch_pending=false;
+                            state="entry_cancelled_before_post";
+                        }else if journal::utc_ns()?>=prepared.valid_until_ns{
+                            // The quote expired during the durable pre-submit
+                            // sequence. Since this process has not sent the POST,
+                            // retire the intent rather than submit stale pricing.
+                            let mut next=s.clone();next.pending=None;
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_owner_started=None;exit_latch_pending=false;
+                            state="prepared_signal_expired_before_post";
+                        }else{
+                            let pending=s.pending.as_ref().ok_or("durable Live intent disappeared before POST")?;
+                            if pending.intent!=prepared.intent||pending.submission_attempted!=Some(true){
+                                return Err("durable Live submission marker mismatch".into())
+                            }
+                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone()));
+                            if let Some(started)=pending_owner_started.take(){
+                                hot_path.owner_to_post_launch_ns=Some(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+                            }
+                            exit_latch_pending=false;
+                            state=if prepared.intent.reduce_only{"reduce_only_post_submitted_reconcile_required"}else{"post_submitted_reconcile_required"};
+                        }
+                    }
+                }else{
+                    if exit_latch_pending&&s.pending.is_some()&&!s.exit_requested{
+                        let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;
+                    }
+                    exit_latch_pending=false;
                 }
-                exit_latch_pending=false;
-                last_reconcile=Instant::now()-Duration::from_millis(500);
+                if journal_task.is_none(){last_reconcile=Instant::now()-Duration::from_millis(500);}
             }
             if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=reconcile_task.take().unwrap();
@@ -785,7 +847,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     Err(_)=>{last_reconcile=Instant::now();}
                 }
             }
-            if post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
+            if s.pending.is_some()&&pending_submission.is_none()&&post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
                 if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
                     if let Some(pending)=s.pending.as_mut(){
@@ -828,15 +890,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if journal::utc_ns()?>=prepared.valid_until_ns{
                                 state="emergency_exit_signal_expired";
                             }else{
-                                // Give the exchange POST the first scheduling opportunity;
-                                // persist the exact same pending intent concurrently.
-                                s=next.clone();
-                                post_task=Some(spawn_timed_post(reader.clone(),prepared));
+                                // Emergency exits use the same durable
+                                // write-ahead phases; never POST before identity is recoverable.
+                                s=next.clone();pending_submission=Some(prepared);
+                                attempted_marker_committed=false;pending_owner_started=None;
                                 let journal_store=store.clone();let mut journal_state=next;
                                 journal_task=Some(tokio::task::spawn_local(async move{
                                     journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
                                 }));
-                                state="emergency_reduce_only_submitted_reconcile_required";
+                                state="emergency_exit_intent_persisting";
                             }
                         }
                     }
@@ -901,13 +963,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         if journal::utc_ns()?>=prepared.valid_until_ns{
                             state="queued_exit_signal_expired";
                         }else{
-                            s=next.clone();
-                            post_task=Some(spawn_timed_post(reader.clone(),prepared));
+                            s=next.clone();pending_submission=Some(prepared);
+                            attempted_marker_committed=false;pending_owner_started=None;
                             let journal_store=store.clone();let mut journal_state=next;
                             journal_task=Some(tokio::task::spawn_local(async move{
                                 journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
                             }));
-                            state="queued_exit_submitted_reconcile_required";
+                            state="queued_exit_intent_persisting";
                         }
                     }
                 }
@@ -920,20 +982,17 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let prepared=next.admit_and_begin(signal,t,p);
                 let admission_ns=admission_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 if let Some(prepared)=prepared{
-                    // Local duplicate guard + RAM reservation are complete.
-                    // Launch the POST first; journaling remains concurrent.
+                    // RAM reservation is immediate, but no network write can
+                    // start until the pending identity and attempted marker are durable.
                     hot_path=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
                     hot_path.local_admission_ns=Some(admission_ns);
-                    s=next.clone();
-                    post_task=Some(spawn_timed_post(reader.clone(),prepared));
-                    hot_path.owner_to_post_launch_ns=Some(owner_to_post_started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-                    // Poll the POST future before starting any lower-priority work.
-                    tokio::task::yield_now().await;
+                    s=next.clone();pending_submission=Some(prepared);
+                    attempted_marker_committed=false;pending_owner_started=Some(owner_to_post_started);
                     let journal_store=store.clone();let mut journal_state=next;
                     journal_task=Some(tokio::task::spawn_local(async move{
                         journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
                     }));
-                    state="submitted_reconcile_required";
+                    state="intent_persisting_before_post";
                 }
             }
         }
