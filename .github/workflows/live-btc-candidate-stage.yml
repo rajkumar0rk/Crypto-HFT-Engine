@@ -135,3 +135,5 @@ jobs:
 # Trigger a fresh checksummed no-restart stage for the percentage-gap release.
 # Re-stage current traced Live and Paper binaries with checksums; existing services remain running.
 # Deployment request: stage the latest 0.2222% / 0.05555% release for guarded activation.
+
+# Stage the exact Live BTC threshold release currently committed on main; do not restart here.
