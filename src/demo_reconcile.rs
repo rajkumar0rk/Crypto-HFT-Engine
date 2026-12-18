@@ -341,6 +341,30 @@ mod live_limit_ioc_receipt_tests{
         assert!(live_limit_ioc_terminal_receipt(&v,&i,42,&b).is_ok());
         assert!(terminal_receipt(&v,&i,42,Asset::Btc).is_err());
     }
+    #[test]
+    fn live_ioc_receipts_cover_partial_and_zero_fill_cancellations(){
+        let mut i=intent(false);i.size=3;
+        let mut b=body();b["size"]=json!(3);
+        let mut partial=response(&i);
+        partial["result"]["size"]=json!(3);
+        partial["result"]["unfilled_size"]=json!(2);
+        partial["result"]["state"]=json!("cancelled");
+        let receipt=live_limit_ioc_terminal_receipt(&partial,&i,42,&b).unwrap();
+        assert_eq!(receipt.order.filled,1);
+        let mut zero=partial.clone();zero["result"]["unfilled_size"]=json!(3);
+        let receipt=live_limit_ioc_terminal_receipt(&zero,&i,42,&b).unwrap();
+        assert_eq!(receipt.order.filled,0);
+    }
+    #[test]
+    fn live_short_reduce_only_ioc_is_identity_checked(){
+        let i=Intent{id:"live-ioc-2".into(),product_id:27,side:Direction::Buy,size:1,reduce_only:true,before:-1};
+        let mut b=body();b["side"]=json!("buy");b["client_order_id"]=json!("live-ioc-2");b["reduce_only"]=json!(true);
+        let mut v=response(&i);v["result"]["side"]=json!("buy");
+        v["result"]["client_order_id"]=json!("live-ioc-2");v["result"]["reduce_only"]=json!(true);
+        assert!(live_limit_ioc_terminal_receipt(&v,&i,42,&b).is_ok());
+        v["result"]["side"]=json!("sell");
+        assert!(live_limit_ioc_terminal_receipt(&v,&i,42,&b).is_err());
+    }
 }
 #[derive(Debug,Clone,serde::Serialize,serde::Deserialize)]
 pub(crate) struct ExecutionProof{
