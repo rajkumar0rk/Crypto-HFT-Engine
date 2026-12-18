@@ -112,10 +112,144 @@ jobs:
           journalctl --user -u "$unit" -n 160 --no-pager -o cat | grep -Ei 'error|fail|timeout|wallet|position|preflight|cashflow|verification|account|restart' | tail -50 || true
           echo "RECENT_LIVE_BTC_DIAGNOSTIC_LOGS_END"
           systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p ExecMainStartTimestamp --no-pager
+          echo "DELTA_PUBLIC_API_NETWORK_TIMING_BEGIN"
+          python3 - <<'PY'
+          import http.client, json, math, socket, ssl, statistics, time
+          HOST = "api.india.delta.exchange"
+          PATH = "/v2/tickers/BTCUSD"
+          TIMEOUT = 5
+
+          class TimedHTTPSConnection(http.client.HTTPSConnection):
+              def __init__(self, host, timeout):
+                  super().__init__(host, timeout=timeout, context=ssl.create_default_context())
+                  self.dns_ms = self.tcp_ms = self.tls_ms = None
+                  self.peer_ip = None
+                  self.connect_count = 0
+              def connect(self):
+                  self.connect_count += 1
+                  t0 = time.perf_counter_ns()
+                  addresses = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+                  t1 = time.perf_counter_ns()
+                  self.dns_ms = (t1-t0)/1e6
+                  last_error = None
+                  raw = None
+                  for family, socktype, proto, _, sockaddr in addresses:
+                      candidate = socket.socket(family, socktype, proto)
+                      candidate.settimeout(self.timeout)
+                      try:
+                          candidate.connect(sockaddr)
+                          raw = candidate
+                          break
+                      except OSError as exc:
+                          last_error = exc
+                          candidate.close()
+                  if raw is None:
+                      raise last_error or OSError("TCP connect failed")
+                  t2 = time.perf_counter_ns()
+                  self.tcp_ms = (t2-t1)/1e6
+                  self.peer_ip = raw.getpeername()[0]
+                  try:
+                      self.sock = self._context.wrap_socket(raw, server_hostname=self.host)
+                  except Exception:
+                      raw.close()
+                      raise
+                  t3 = time.perf_counter_ns()
+                  self.tls_ms = (t3-t2)/1e6
+
+          def request_once(conn):
+              start = time.perf_counter_ns()
+              conn.request("GET", PATH, headers={
+                  "Accept":"application/json",
+                  "User-Agent":"crypto-hft-vps-readonly-network-diagnostic",
+                  "Connection":"keep-alive"
+              })
+              response = conn.getresponse()
+              headers_done = time.perf_counter_ns()
+              body = response.read(65536)
+              done = time.perf_counter_ns()
+              if response.status != 200:
+                  raise RuntimeError("HTTP status "+str(response.status))
+              doc = json.loads(body)
+              if doc.get("success") is not True:
+                  raise RuntimeError("Delta public ticker response not successful")
+              return {
+                  "headers_ms":(headers_done-start)/1e6,
+                  "total_ms":(done-start)/1e6,
+                  "body_ms":(done-headers_done)/1e6,
+                  "status":response.status
+              }
+
+          def percentile(values, p):
+              values=sorted(values)
+              return values[min(len(values)-1, max(0, math.ceil(p*len(values))-1))]
+
+          def report(label, rows, fields):
+              print(label+"_SAMPLES="+str(len(rows)))
+              for field in fields:
+                  values=[r[field] for r in rows if r.get(field) is not None]
+                  if values:
+                      print(label+"_"+field.upper()+"_MIN_MS="+f"{min(values):.3f}")
+                      print(label+"_"+field.upper()+"_P50_MS="+f"{percentile(values,.50):.3f}")
+                      print(label+"_"+field.upper()+"_P95_MS="+f"{percentile(values,.95):.3f}")
+                      print(label+"_"+field.upper()+"_MAX_MS="+f"{max(values):.3f}")
+
+          fresh=[]
+          connections=[]
+          for _ in range(8):
+              c=TimedHTTPSConnection(HOST,TIMEOUT)
+              try:
+                  sample=request_once(c)
+                  sample.update(dns_ms=c.dns_ms,tcp_ms=c.tcp_ms,tls_ms=c.tls_ms)
+                  fresh.append(sample)
+                  if c.peer_ip: connections.append(c.peer_ip)
+              except Exception as exc:
+                  print("FRESH_REQUEST_ERROR="+type(exc).__name__+":"+str(exc)[:120])
+              finally:
+                  c.close()
+              time.sleep(.08)
+
+          warm=TimedHTTPSConnection(HOST,TIMEOUT)
+          warm_rows=[]
+          warmup_ok=False
+          try:
+              first=request_once(warm)
+              warmup_ok=True
+              print("PERSISTENT_CONNECTION_WARMUP=PASS")
+              for _ in range(20):
+                  try:
+                      warm_rows.append(request_once(warm))
+                  except Exception as exc:
+                      print("PERSISTENT_REQUEST_ERROR="+type(exc).__name__+":"+str(exc)[:120])
+                      break
+                  time.sleep(.05)
+          except Exception as exc:
+              print("PERSISTENT_CONNECTION_WARMUP=FAIL:"+type(exc).__name__+":"+str(exc)[:120])
+          finally:
+              warm.close()
+
+          print("DELTA_API_HOST="+HOST)
+          print("DELTA_API_PATH="+PATH)
+          print("DELTA_API_PEER_IPS="+",".join(sorted(set(connections))))
+          print("FRESH_CONNECTION_TESTS=8")
+          report("FRESH",fresh,["dns_ms","tcp_ms","tls_ms","headers_ms","body_ms","total_ms"])
+          print("PERSISTENT_WARMUP_SUCCESS="+str(warmup_ok).lower())
+          print("PERSISTENT_RECONNECT_COUNT="+str(max(0,warm.connect_count-1)))
+          print("PERSISTENT_CONNECTION_REUSED="+str(warm.connect_count==1 and warmup_ok and len(warm_rows)>0).lower())
+          report("PERSISTENT",warm_rows,["headers_ms","body_ms","total_ms"])
+          print("TIMING_NOTE=request_to_headers includes client send, network round trip and Delta HTTP/API processing; not exchange order-create latency")
+          print("TIMING_NOTE=DNS/TCP/TLS numbers are collected only for fresh connections; persistent samples reuse one HTTPS connection when server allows")
+          assert len(fresh)>=5, "Too few successful fresh-connection samples"
+          assert len(warm_rows)>=10, "Too few successful persistent-connection samples"
+          PY
+          echo "DELTA_PUBLIC_API_NETWORK_TIMING_END"
+          test "$pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
+          echo "LIVE_SERVICE_PID_UNCHANGED=YES"
           echo "LIVE_BTC_STATUS_DIAGNOSTIC=PASS"
-          echo "READ_ONLY_CHECK_ONLY; NO RESTART OR CONFIGURATION CHANGE"
+          echo "READ_ONLY_CHECK_ONLY; NO ORDER, SERVICE OR CONFIGURATION CHANGE"
           REMOTE
 
 # One-time diagnostic trigger: verify Live BTC after the guarded activation attempt; read-only only.
 
 # One-time diagnostic trigger: verify Live BTC after user-reported manual restart; read-only only.
+
+# One-time VPS read-only measurement of Delta India DNS, TCP, TLS and persistent HTTPS timing; no trading writes 2026-12-18.
