@@ -166,6 +166,35 @@ jobs:
                   "exchange_created_at":o.get("created_at"),"exchange_updated_at":o.get("updated_at"),
                   "exchange_filled_at":o.get("filled_at"),"exchange_cancelled_at":o.get("cancelled_at"),
                   "state":o.get("state"),"limit":limit,"improve":improve,"tif":o.get("time_in_force"),"fills":ff})
+          # Classify every strategy-owned marketable-limit IOC after its Live activation.
+          # IOC residuals are cancelled by design; zero/partial fills are reported explicitly.
+          ioc_cutover_us=timestamp_us("2026-12-18T15:09:27Z")
+          ioc_counts={"full_fill":0,"partial_fill":0,"zero_fill":0}
+          ioc_rows=[]
+          for oid,o in relevant.items():
+              if o.get("time_in_force")!="ioc" or o.get("order_type")!="limit_order":
+                  continue
+              created=timestamp_us(o.get("created_at"))
+              if created<ioc_cutover_us:
+                  continue
+              size=I(o.get("size")); unfilled=I(o.get("unfilled_size"))
+              filled=size-unfilled
+              if filled<0 or filled>size:
+                  raise ValueError("invalid IOC fill quantity")
+              outcome="zero_fill" if filled==0 else ("partial_fill" if filled<size else "full_fill")
+              ioc_counts[outcome]+=1
+              row={"exchange_order_id":oid,"client_order_id":o.get("client_order_id"),
+                   "created_at":o.get("created_at"),"updated_at":o.get("updated_at"),
+                   "side":o.get("side"),"reduce_only":o.get("reduce_only"),
+                   "size":size,"filled":filled,"unfilled":unfilled,"outcome":outcome,
+                   "state":o.get("state"),"limit_price":o.get("limit_price"),
+                   "average_fill_price":o.get("average_fill_price"),
+                   "cancellation_reason":o.get("cancellation_reason")}
+              ioc_rows.append(row)
+          print("LIVE_IOC_CUTOVER_UTC=2026-12-18T15:09:27Z",flush=True)
+          print("LIVE_IOC_OUTCOME_SUMMARY",json.dumps({"orders":len(ioc_rows),**ioc_counts},separators=(",",":")),flush=True)
+          for row in ioc_rows:
+              print("LIVE_IOC_ORDER",json.dumps(row,separators=(",",":")),flush=True)
           # Correlate local POST timestamps with Delta's exchange-created_at and fill timestamps.
           # Delta exposes created_at, not a separately documented request-received timestamp.
           def iso_ns(v):
