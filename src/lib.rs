@@ -54,6 +54,8 @@ pub mod execution;
 #[cfg(feature="testnet-execution")]
 pub mod live_btc;
 #[cfg(feature="live-orders")]
+pub mod live_btc_private;
+#[cfg(feature="live-orders")]
 pub mod live_btc_owner;
 
 pub const PRICE_SCALE: i64 = 1_000_000;

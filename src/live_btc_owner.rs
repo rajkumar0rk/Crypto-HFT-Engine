@@ -628,7 +628,7 @@ fn exit_position(s:&State)->i32{
 }
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
     json!({"mode":"live_btc_execution","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":state,"updated_ms":now/1_000_000,
-       "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_ppm":crate::leadlag::ENTRY_GAP_PPM,"entry_gap_pct":crate::leadlag::ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":crate::leadlag::EXIT_GAP_QUARTER_PPM,"exit_gap_pct":crate::leadlag::EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
+       "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_ppm":live_btc::LIVE_ENTRY_GAP_PPM,"entry_gap_pct":live_btc::LIVE_ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":live_btc::LIVE_EXIT_GAP_QUARTER_PPM,"exit_gap_pct":live_btc::LIVE_EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
@@ -660,6 +660,26 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let store=std::sync::Arc::new(Store::open(&root.join("data/live-btc/orders"))?);
     let out=root.join("public/live-btc.json");
     let p=reader.identity_product(account).await?;
+    // Pre-establish the isolated production order pool with a read-only
+    // product lookup. This cannot submit, cancel or alter account state.
+    if reader.warm_order_connection().await.is_err(){
+        eprintln!("LIVE_ORDER_POOL_WARMUP_FAILED");
+    }
+    // Refresh the dedicated connection every 30 seconds. The keepwarm GET
+    // is concurrent and never delays a real order POST.
+    let keepwarm_reader=reader.clone();
+    tokio::task::spawn_local(async move{
+        loop{
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if keepwarm_reader.warm_order_connection().await.is_err(){
+                eprintln!("LIVE_ORDER_POOL_KEEPWARM_FAILED");
+            }
+        }
+    });
+    // Authenticated production order/fill events wake REST reconciliation
+    // only; they never prove an order or position transition.
+    let private_wake=std::sync::Arc::new(tokio::sync::Notify::new());
+    let mut private_ws=crate::live_btc_private::start(account,p.id,private_wake.clone());
     let loaded=store.load()?;
     let mut recovery=RestartRecovery::new(Instant::now(),loaded.is_some());
     let mut s=if let Some(s)=loaded{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
@@ -953,6 +973,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["pre_order_durable_ack_required"]=json!(false);
             v["order_submit_priority"]=json!("exchange_post_first_parallel_journal");
             v["execution_latency"]=hot_path.report();
+            v["order_pool_warmed"]=json!(reader.order_pool_warmed());
+            let private_status=*private_ws.borrow_and_update();
+            v["private_ws"]=private_status.report(crate::status::unix_ms());
+            v["private_ws_ready"]=json!(private_status.ready(crate::status::unix_ms()));
             v["ram_first_enabled"]=json!(true);
             v["pending_order_recovery_required"]=json!(s.pending.is_some());
             v["restart_recovery_verified"]=json!(recovery.complete);
@@ -970,7 +994,17 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             last_status=Instant::now();
         }
-        tokio::select!{_=events.changed()=>{},_=accounting_notify.notified()=>{},_=tokio::time::sleep(Duration::from_millis(100))=>{}}
+        tokio::select!{
+            _=events.changed()=>{},
+            _=accounting_notify.notified()=>{},
+            _=private_wake.notified()=>{
+                // Wake the existing REST reconciler immediately. This is a
+                // hint only: it cannot clear pending state or confirm a fill.
+                last_reconcile=Instant::now()-Duration::from_millis(500);
+            },
+            _=private_ws.changed()=>{},
+            _=tokio::time::sleep(Duration::from_millis(100))=>{}
+        }
     }
 }
 #[cfg(test)]mod tests{

@@ -125,7 +125,6 @@ fn verify_leverage_config(v:&Value,pid:u64,c:LiveConfig)->R<()>{
 pub struct Reader{
     client:reqwest::Client,
     order_client:reqwest::Client,
-    order_guard:tokio::sync::Mutex<()>,
     order_pool_warmed:AtomicBool,
     key:String,secret:String,config:LiveConfig
 }
@@ -148,10 +147,9 @@ impl Reader{
         let order_client=reqwest::Client::builder().https_only(true).no_proxy()
             .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5))
-            .pool_max_idle_per_host(1).pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(2).pool_idle_timeout(Duration::from_secs(90))
             .tcp_keepalive(Duration::from_secs(30)).tcp_nodelay(true).build()?;
-        Ok(Self{client,order_client,order_guard:tokio::sync::Mutex::new(()),
-            order_pool_warmed:AtomicBool::new(false),key,secret,config})
+        Ok(Self{client,order_client,order_pool_warmed:AtomicBool::new(false),key,secret,config})
     }
     // Errors never expose signed request metadata, API responses or credentials.
     pub(crate) async fn get(&self,path:&str,query:&str,public:bool)->R<Value>{
@@ -183,10 +181,12 @@ impl Reader{
         verify_leverage_config(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id,self.config)?;
         Ok(p)
     }
+    pub(crate) fn order_pool_warmed(&self)->bool{
+        self.order_pool_warmed.load(Ordering::Relaxed)
+    }
     /// Warm the dedicated production order pool using only a public BTC
     /// product read. This does not authenticate a write or submit/cancel an order.
     pub(crate) async fn warm_order_connection(&self)->R<()>{
-        let _guard=self.order_guard.lock().await;
         let started=Instant::now();
         let mut response=self.order_client.get(format!("{BASE}/v2/products/BTCUSD"))
             .header("User-Agent","crypto-hft-live-order-warmup")
@@ -217,15 +217,12 @@ impl Reader{
         let body=p.body.to_string();
         let serialize_us=serialize_start.elapsed().as_micros();
         let path="/v2/orders";
+        let warm_before=self.order_pool_warmed.load(Ordering::Relaxed);
         let sign_start=Instant::now();
         let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
         let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
         let sign_us=sign_start.elapsed().as_micros();
-        // A short mutex prevents the keep-warm GET from occupying the
-        // dedicated connection at the same instant as an order POST.
-        let lock_start=Instant::now();
-        let _guard=self.order_guard.lock().await;
-        let lock_wait_us=lock_start.elapsed().as_micros();
+        // Keep-warm GETs are independent and never gate an order POST.
         let build_start=Instant::now();
         let request=self.order_client.post(format!("{BASE}{path}"))
             .header("User-Agent","crypto-hft-live-btc")
@@ -253,9 +250,9 @@ impl Reader{
         let json_parse_us=parse_start.elapsed().as_micros();
         if value["success"]!=true{return Err("live order outcome unknown".into())}
         self.order_pool_warmed.store(true,Ordering::Relaxed);
-        println!("LIVE_POST_HTTP status={} serialize_us={} sign_us={} order_pool_wait_us={} request_build_us={} send_to_headers_us={} body_read_us={} json_parse_us={} total_us={} warm_pool={}",
-            status.as_u16(),serialize_us,sign_us,lock_wait_us,request_build_us,send_to_headers_us,
-            body_read_us,json_parse_us,total.elapsed().as_micros(),self.order_pool_warmed.load(Ordering::Relaxed));
+        println!("LIVE_POST_HTTP status={} serialize_us={} sign_us={} request_build_us={} send_to_headers_us={} body_read_us={} json_parse_us={} total_us={} warm_pool_before={}",
+            status.as_u16(),serialize_us,sign_us,request_build_us,send_to_headers_us,
+            body_read_us,json_parse_us,total.elapsed().as_micros(),warm_before);
         Ok(value)
     }
     #[cfg(feature="live-orders")]

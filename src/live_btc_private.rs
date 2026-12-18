@@ -10,7 +10,7 @@ use tokio_tungstenite::{connect_async_with_config,tungstenite::{Message,protocol
 
 pub const ENDPOINT:&str="wss://socket.india.delta.exchange";
 
-#[derive(Clone,Copy,Debug,Default,serde::Serialize,serde::Deserialize)]
+#[derive(Clone,Copy,Debug,Default,serde::Serialize)]
 pub struct Status{
     pub authenticated:bool,
     pub orders_subscribed:bool,
@@ -98,11 +98,11 @@ impl Tracker{
     fn order_matches(&self,v:&Value)->bool{
         if num(&v["user_id"]).is_some_and(|id|id!=self.account){return false}
         let product=num(&v["product_id"]);
-        let symbol=["symbol","product_symbol","sy"].iter()
-            .filter_map(|k|v.get(*k).and_then(Value::as_str)).next();
-        let product_ok=product==Some(self.product_id);
-        let symbol_ok=symbol==Some("BTCUSD");
-        (product.is_none()&&symbol.is_none()) || product_ok || symbol_ok
+        let symbols=["symbol","product_symbol","sy"].iter()
+            .filter_map(|k|v.get(*k).and_then(Value::as_str)).collect::<Vec<_>>();
+        if product.is_some_and(|id|id!=self.product_id)||
+            symbols.iter().any(|symbol|*symbol!="BTCUSD"){return false}
+        product==Some(self.product_id)||symbols.iter().any(|symbol|*symbol=="BTCUSD")
     }
     fn ingest(&mut self,v:&Value,wake:&Notify)->bool{
         match v["type"].as_str(){
@@ -188,13 +188,19 @@ pub fn start(account:u64,product_id:u64,wake:Arc<Notify>)->watch::Receiver<Statu
                                         tracker.status.diagnostic="awaiting_subscriptions";
                                         let mut sent=true;
                                         for request in sub_requests(){
-                                            if !matches!(tokio::time::timeout(Duration::from_secs(5),ws.send(Message::Text(request.to_string().into())).await,Ok(Ok(()))){sent=false;break}
+                                            if !matches!(
+                                                tokio::time::timeout(
+                                                    Duration::from_secs(5),
+                                                    ws.send(Message::Text(request.to_string().into()))
+                                                ).await,
+                                                Ok(Ok(()))
+                                            ){sent=false;break}
                                         }
                                         if !sent{total=tracker.status;total.diagnostic="subscription_send_failed";break}
                                     }else if !tracker.ingest(&v,&wake){
                                         total=tracker.status;total.diagnostic="private_event_validation_failed";break
                                     }
-                                    if tracker.status.heartbeats>0{heartbeat=Instant::now()}
+                                    if v["type"]=="heartbeat"{heartbeat=Instant::now()}
                                     total=tracker.status;
                                     let _=tx.send(total);
                                 },
@@ -212,6 +218,7 @@ pub fn start(account:u64,product_id:u64,wake:Arc<Notify>)->watch::Receiver<Statu
                                     total=tracker.status;total.heartbeat_timeouts=total.heartbeat_timeouts.saturating_add(1);
                                     total.diagnostic="heartbeat_timeout";break
                                 }
+                                if connected.elapsed()>=Duration::from_secs(60){backoff=5;}
                                 if connected.elapsed()>Duration::from_secs(20)&&
                                     !(tracker.status.orders_subscribed&&tracker.status.user_trades_subscribed){
                                     total=tracker.status;total.diagnostic="subscription_ack_timeout";break
