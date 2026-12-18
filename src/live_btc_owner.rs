@@ -123,6 +123,9 @@ fn wallet_balance_config(v:&Value,account:u64,c:LiveConfig)->R<(i128,i64)>{
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Pending{
     intent:Intent,started_ns:u64,body:Value,
+    // None is a legacy record whose POST may already have happened.
+    // Some(false) is durably staged but never submitted; Some(true) may have been sent.
+    #[serde(default)] submission_attempted:Option<bool>,
     #[serde(default)] trace:ExecutionTrace,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -204,9 +207,25 @@ impl State{
         let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
-            trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
+            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
         Some(prepared)
+    }
+    fn mark_submission_attempted(&mut self,prepared:&Prepared)->R<()>{
+        let pending=self.pending.as_mut().ok_or("no pending Live intent to submit")?;
+        if pending.intent!=prepared.intent||pending.body!=prepared.body||pending.submission_attempted!=Some(false){
+            return Err("Live intent does not match durable pre-submit record".into())
+        }
+        pending.submission_attempted=Some(true);Ok(())
+    }
+    // A persisted Some(false) record proves that the POST was never started.
+    // Legacy None and Some(true) records are ambiguous and must be reconciled.
+    fn discard_unsubmitted(&mut self)->bool{
+        if !self.pending.as_ref().is_some_and(|p|p.submission_attempted==Some(false)){return false}
+        let pending=self.pending.take().unwrap();
+        if pending.intent.reduce_only{self.exit_requested=true;}
+        else if self.owned==0{self.exit_requested=false;}
+        true
     }
     fn emergency_exit(&self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||self.owned==0||s.observed_ns<=self.last_signal_ns{return None}
@@ -220,7 +239,7 @@ impl State{
            s.observed_ns<=self.last_signal_ns{return Err("duplicate or malformed live intent".into())}
         if p.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone(),
-            trace:ExecutionTrace::strategy(s,now,"strategy_signal")});self.last_signal_ns=s.observed_ns;Ok(())
+            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});self.last_signal_ns=s.observed_ns;Ok(())
     }
     // Execution ownership depends on terminal IOC and independent position,
     // not availability of fee history. Zero fills still require a complete
@@ -272,7 +291,7 @@ impl State{
         let receipt=demo_reconcile::terminal_receipt(&evidence,&intent,self.account,Asset::Btc)?;
         if receipt.order.filled!=self.owned.abs()-actual.abs(){return Err("stop fill quantity not verified".into())}
         self.pending=Some(Pending{intent,started_ns:start,body:json!({"source":"verified_exchange_stop","exchange_order_id":id}),
-            trace:ExecutionTrace::protective_stop(id,now)});
+            submission_attempted:Some(true),trace:ExecutionTrace::protective_stop(id,now)});
         self.confirm(&receipt,actual,false,None,now)?;
         if actual!=0{self.stop_id=None;self.stop_verified=false;self.integrity_halted=true;}
         Ok(())
@@ -533,7 +552,7 @@ async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
 async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
-    let receipt=demo_reconcile::terminal_receipt(&v,&pend.intent,s.account,Asset::Btc)?;
+    let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&v,&pend.intent,s.account,&pend.body)?;
     let a=actual(r,p).await?;
     if a.unsigned_abs()>s.config.lots as u32{return Err("position exceeds configured lots".into())}
     let expected=if pend.intent.reduce_only{s.expected_stop_micro}else{stop_price_micro(&pend.body["bracket_stop_loss_price"])};
@@ -633,6 +652,7 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
+       "pending_submission_attempted":s.pending.as_ref().and_then(|p|p.submission_attempted),
        "entry_execution_trace":s.entry_execution_trace,"entry_fill_timestamps":s.entry_fill_stamps,
        "exit_execution_traces":s.exit_execution_traces,"exit_fill_timestamps":s.exit_fill_stamps,
        "deferred_accounting":s.deferred.len(),"stop_verified":s.stop_verified,"exit_requested":s.exit_requested,"daily_loss_halted":s.day_halted,"integrity_halted":s.integrity_halted,"net_basis":"verified_posted_wallet_cashflows","last_trade":s.last_trade})
