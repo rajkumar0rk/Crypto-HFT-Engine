@@ -49,6 +49,13 @@ jobs:
             test "$before_pid" -gt 0
             before_hash="$(sha256sum "/proc/$before_pid/exe" | awk '{print $1}')"
           fi
+          if [[ "$before_state" == "active" ]]; then
+            echo "LIVE_SYSTEMD_DETAILS_BEGIN"
+            systemctl --user show "$unit" -p ActiveState -p SubState -p MainPID -p NRestarts -p ExecMainStartTimestamp
+            echo "LIVE_RECENT_RUNTIME_WARNINGS_BEGIN"
+            journalctl --user -u "$unit" --since "45 minutes ago" -n 250 --no-pager -o short-iso 2>/dev/null | grep -Ei 'signal|stale|error|warn|market|feed|halt|reject|reconnect|timeout|recovery|waiting' | tail -n 80 || true
+            echo "LIVE_RECENT_RUNTIME_WARNINGS_END"
+          fi
           tmp="$(mktemp -d "$HOME/.hft-live-loss-audit-XXXXXX")"
           trap 'rm -rf "$tmp"' EXIT
           cat > "$tmp/audit.py" <<'PY'
@@ -93,6 +100,8 @@ jobs:
           try:
               snap=json.loads((root/"public/live-btc.json").read_text())
               print("DASHBOARD",json.dumps({k:snap.get(k) for k in ("actual_entries","actual_closed","actual_net_micro","owned_lots","pending","deferred_accounting","stop_verified")},separators=(",",":")),flush=True)
+              safe={k:v for k,v in snap.items() if not any(x in k.lower() for x in ("secret","token","credential","signature","api_key","api_secret"))}
+              print("LIVE_RUNTIME_STATUS",json.dumps(safe,separators=(",",":"),default=str)[:14000],flush=True)
           except Exception: pass
           def api(path,params=None,public=False):
               pairs=list((params or {}).items()); out=[]
