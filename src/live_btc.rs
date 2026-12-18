@@ -1,6 +1,6 @@
 //! Production BTC readiness. Writes require an explicit separate build feature
 //! and runtime arm. Never shares Demo keys.
-use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal,ENTRY_GAP_PPM,EXIT_GAP_QUARTER_PPM},leadlag_execution::{Direction,Intent}};
+use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal},leadlag_execution::{Direction,Intent}};
 use serde_json::{Value,json};
 use std::time::Duration;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
@@ -10,6 +10,10 @@ pub const LOTS:i32=1;
 // Shared receipt and risk validators currently support at most five lots.
 pub const MAX_LIVE_LOTS:i32=crate::leadlag_execution::LOTS;
 pub const LEVERAGE:u32=10;
+// Live BTC-only thresholds: 0.1667% entry and 0.041675% exit.
+// Exit uses the quarter-ppm denominator in the evaluator below.
+pub const LIVE_ENTRY_GAP_PPM:i128=1667;
+pub const LIVE_EXIT_GAP_QUARTER_PPM:i128=1667;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
@@ -38,7 +42,7 @@ impl LiveConfig {
         if let Some(v)=get("HFT_LIVE_LEVERAGE")?{c.leverage=v.parse().map_err(|_|"invalid leverage")?;}
         if let Some(v)=get("HFT_LIVE_LOTS")?{c.lots=v.parse().map_err(|_|"invalid lots")?;}
         // Legacy absolute-dollar entry/exit gap variables are intentionally not read.
-        // Live thresholds use the shared constants: 0.2222% entry and 0.05555% exit.
+        // Live BTC thresholds are pinned to LIVE_ENTRY_GAP_PPM / LIVE_EXIT_GAP_QUARTER_PPM.
         if let Some(v)=get("HFT_LIVE_DAILY_LOSS_USD")?{c.daily_loss_micro=fixed(v)?;}
         if get("HFT_LIVE_MARGIN_MODE")?.is_some_and(|v|v!="isolated"){return Err("isolated margin required".into())}
         if !c.valid(){return Err("unsupported live configuration".into())}Ok(c)
@@ -50,10 +54,10 @@ impl LiveConfig {
         let ask=s.delta.ask as i128;
         let bid=s.delta.bid as i128;
         match owned{
-            0 if l*1_000_000>=ask*ENTRY_GAP_PPM=>Action::OpenLong,
-            0 if sh*1_000_000<=-bid*ENTRY_GAP_PPM=>Action::OpenShort,
-            n if n>0&&sh*4_000_000<=bid*EXIT_GAP_QUARTER_PPM=>Action::CloseLong,
-            n if n<0&&l*4_000_000>=-ask*EXIT_GAP_QUARTER_PPM=>Action::CloseShort,
+            0 if l*1_000_000>=ask*LIVE_ENTRY_GAP_PPM=>Action::OpenLong,
+            0 if sh*1_000_000<=-bid*LIVE_ENTRY_GAP_PPM=>Action::OpenShort,
+            n if n>0&&sh*4_000_000<=bid*LIVE_EXIT_GAP_QUARTER_PPM=>Action::CloseLong,
+            n if n<0&&l*4_000_000>=-ask*LIVE_EXIT_GAP_QUARTER_PPM=>Action::CloseShort,
             _=>Action::Hold,
         }
     }
@@ -251,7 +255,7 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
     // Keep UI percentages derived from the same integer thresholds used by execution.
-    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_ppm":ENTRY_GAP_PPM,"entry_gap_pct":ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":EXIT_GAP_QUARTER_PPM,"exit_gap_pct":EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
+    json!({"mode":"live_btc_preflight","exchange":"delta_india_production","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":reason,"updated_ns":now.to_string(),"updated_ms":now/1_000_000,"capital_micro":c.capital_micro,"minimum_available_micro":c.capital_micro,"lots":c.lots,"leverage":c.leverage,"entry_gap_ppm":LIVE_ENTRY_GAP_PPM,"entry_gap_pct":LIVE_ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":LIVE_EXIT_GAP_QUARTER_PPM,"exit_gap_pct":LIVE_EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":c.daily_loss_micro,"margin_mode":"isolated","account_preflight_verified":ready,"available_micro":available,"signal_fresh":fresh,"order_candidate":preview.map(|p|json!({"size":p.intent.size,"side":p.body["side"],"reduce_only":p.intent.reduce_only,"reserve_micro":p.reserve_micro,"limit_micro":p.limit_micro,"stop_micro":p.stop_micro})),"orders_enabled":false,"actual_entries":null,"actual_closed":null,"actual_net_micro":null,"execution_validation_required":true})
 }
 #[cfg(test)]mod tests{
     use super::*;
@@ -280,8 +284,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
         let price=50_000_000_000i64;
         let delta=q(price,price);
-        let entry=price*ENTRY_GAP_PPM as i64/1_000_000;
-        let exit=price*EXIT_GAP_QUARTER_PPM as i64/4_000_000;
+        let entry=price*LIVE_ENTRY_GAP_PPM as i64/1_000_000;
+        let exit=price*LIVE_EXIT_GAP_QUARTER_PPM as i64/4_000_000;
         let signal=|offset|Signal::new(Asset::Btc,q(price+offset,price+offset),delta,1).unwrap();
         let c=LiveConfig::default();
         assert_eq!(c.action(signal(entry),0),Action::OpenLong);
@@ -293,16 +297,27 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(c.action(signal(-exit),-1),Action::CloseShort);
         assert_eq!(c.action(signal(-exit-1),-1),Action::Hold);
     }
-    #[test]fn live_and_shared_demo_rules_match_for_btc(){
+    #[test]fn live_btc_gap_isolated_from_shared_paper_and_demo_thresholds(){
         let q=|bid,ask|crate::Quote{bid,ask,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:1,received_ns:1,sequence:1};
         let price=50_000_000_000i64;
-        for offset in [-90_000_000,-83_350_000,-83_349_999,-20_837_500,-20_837_499,0,20_837_500,20_837_501,83_349_999,83_350_000,90_000_000]{
-            let s=Signal::new(Asset::Btc,q(price+offset,price+offset),q(price,price),1).unwrap();
-            for owned in [-1,0,1]{
-                let side=match owned{-1=>Some(crate::Side::Short),1=>Some(crate::Side::Long),_=>None};
-                assert_eq!(LiveConfig::default().action(s,owned),s.evaluate().for_position(side));
-            }
-        }
+        let entry=price*LIVE_ENTRY_GAP_PPM as i64/1_000_000;
+        let exit=price*LIVE_EXIT_GAP_QUARTER_PPM as i64/4_000_000;
+        let long_entry=Signal::new(Asset::Btc,q(price+entry,price+entry),q(price,price),1).unwrap();
+        let short_entry=Signal::new(Asset::Btc,q(price-entry,price-entry),q(price,price),1).unwrap();
+        let long_exit=Signal::new(Asset::Btc,q(price+exit,price+exit),q(price,price),1).unwrap();
+        let short_exit=Signal::new(Asset::Btc,q(price-exit,price-exit),q(price,price),1).unwrap();
+        let live=LiveConfig::default();
+        assert_eq!(live.action(long_entry,0),Action::OpenLong);
+        assert_eq!(live.action(short_entry,0),Action::OpenShort);
+        assert_eq!(live.action(long_exit,1),Action::CloseLong);
+        assert_eq!(live.action(short_exit,-1),Action::CloseShort);
+        // The shared Paper threshold and Demo's own constants remain unchanged.
+        assert_eq!(long_entry.evaluate().flat,Action::Hold);
+        assert_eq!(long_exit.evaluate().long,Action::Hold);
+        assert_eq!(crate::leadlag::ENTRY_GAP_PPM,2222);
+        assert_eq!(crate::leadlag::EXIT_GAP_QUARTER_PPM,2222);
+        assert_eq!(crate::leadlag::DEMO_ENTRY_GAP_PPM,1250);
+        assert_eq!(crate::leadlag::DEMO_EXIT_GAP_QUARTER_PPM,1250);
     }
     fn ok(v:Value)->Value{json!({"success":true,"result":v})}
     #[test]fn preflight_refuses_mixed_identity_margin_and_balance(){
