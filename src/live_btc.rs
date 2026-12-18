@@ -2,7 +2,7 @@
 //! and runtime arm. Never shares Demo keys.
 use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal},leadlag_execution::{Direction,Intent}};
 use serde_json::{Value,json};
-use std::time::Duration;
+use std::{time::{Duration,Instant},sync::atomic::{AtomicBool,Ordering}};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 pub const BASE:&str="https://api.india.delta.exchange";
 pub const CAPITAL_MICRO:i64=10_000_000;
@@ -122,7 +122,13 @@ fn verify_leverage_config(v:&Value,pid:u64,c:LiveConfig)->R<()>{
     let r=result(v)?;
     if u(&r["product_id"])!=Some(pid)||number(&r["leverage"])!=Some(c.leverage as f64){return Err("live leverage differs from configured leverage".into())}Ok(())
 }
-pub struct Reader{client:reqwest::Client,key:String,secret:String,config:LiveConfig}
+pub struct Reader{
+    client:reqwest::Client,
+    order_client:reqwest::Client,
+    order_guard:tokio::sync::Mutex<()>,
+    order_pool_warmed:AtomicBool,
+    key:String,secret:String,config:LiveConfig
+}
 impl Reader{
     pub fn from_env()->R<Self>{Self::with_config(LiveConfig::from_env()?)}
     pub fn with_config(config:LiveConfig)->R<Self>{
@@ -131,8 +137,21 @@ impl Reader{
         let secret=std::env::var("HFT_LIVE_API_SECRET")?;
         if key.is_empty()||secret.is_empty(){return Err("missing live credentials".into())}
         if std::env::var("HFT_TESTNET_API_KEY").ok().as_ref()==Some(&key){return Err("Demo key reuse prohibited".into())}
-        let client=reqwest::Client::builder().https_only(true).no_proxy().redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never()).connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5)).build()?;
-        Ok(Self{client,key,secret,config})
+        let client=reqwest::Client::builder().https_only(true).no_proxy()
+            .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(8).pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30)).tcp_nodelay(true).build()?;
+        // Production order traffic uses an isolated persistent pool. This
+        // prevents background account/preflight reads from occupying its
+        // idle connection slots.
+        let order_client=reqwest::Client::builder().https_only(true).no_proxy()
+            .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(3)).timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(1).pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30)).tcp_nodelay(true).build()?;
+        Ok(Self{client,order_client,order_guard:tokio::sync::Mutex::new(()),
+            order_pool_warmed:AtomicBool::new(false),key,secret,config})
     }
     // Errors never expose signed request metadata, API responses or credentials.
     pub(crate) async fn get(&self,path:&str,query:&str,public:bool)->R<Value>{
@@ -164,24 +183,80 @@ impl Reader{
         verify_leverage_config(&self.get(&format!("/v2/products/{}/orders/leverage",p.id),"",false).await?,p.id,self.config)?;
         Ok(p)
     }
+    /// Warm the dedicated production order pool using only a public BTC
+    /// product read. This does not authenticate a write or submit/cancel an order.
+    pub(crate) async fn warm_order_connection(&self)->R<()>{
+        let _guard=self.order_guard.lock().await;
+        let started=Instant::now();
+        let mut response=self.order_client.get(format!("{BASE}/v2/products/BTCUSD"))
+            .header("User-Agent","crypto-hft-live-order-warmup")
+            .header("Accept","application/json").send().await
+            .map_err(|_|"live order connection warmup transport failed")?;
+        let status=response.status();
+        if !status.is_success(){self.order_pool_warmed.store(false,Ordering::Relaxed);return Err("live order connection warmup HTTP failure".into())}
+        let mut buf=Vec::new();
+        while let Some(chunk)=response.chunk().await.map_err(|_|"live order connection warmup response interrupted")?{
+            if buf.len()+chunk.len()>262_144{return Err("live order warmup response too large".into())}
+            buf.extend_from_slice(&chunk);
+        }
+        let value:Value=serde_json::from_slice(&buf).map_err(|_|"live order warmup JSON invalid")?;
+        if value["success"]!=true||value["result"]["symbol"]!="BTCUSD"||
+            value["result"]["state"]!="live"||u(&value["result"]["id"]).is_none(){
+            self.order_pool_warmed.store(false,Ordering::Relaxed);
+            return Err("live order warmup product verification failed".into())
+        }
+        self.order_pool_warmed.store(true,Ordering::Relaxed);
+        println!("LIVE_ORDER_POOL_WARM status={} elapsed_us={}",status.as_u16(),started.elapsed().as_micros());
+        Ok(())
+    }
     #[cfg(feature="live-orders")]
     pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
-        // Live write permission is checked once during owner startup. The
-        // immutable Prepared order was constructed and validated locally;
-        // do not repeat admission or payload checks on the signal hot path.
-        let body=p.body.to_string();let path="/v2/orders";
+        // Preserve IOC, size, price protection and the existing no-retry rule.
+        let total=Instant::now();
+        let serialize_start=Instant::now();
+        let body=p.body.to_string();
+        let serialize_us=serialize_start.elapsed().as_micros();
+        let path="/v2/orders";
+        let sign_start=Instant::now();
         let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
         let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
-        // No retry, redirect, proxy, or arbitrary write route. Pending state
-        // is reserved in memory before this request is launched.
-        let mut resp=self.client.post(format!("{BASE}{path}")).header("User-Agent","crypto-hft-live-btc")
+        let sign_us=sign_start.elapsed().as_micros();
+        // A short mutex prevents the keep-warm GET from occupying the
+        // dedicated connection at the same instant as an order POST.
+        let lock_start=Instant::now();
+        let _guard=self.order_guard.lock().await;
+        let lock_wait_us=lock_start.elapsed().as_micros();
+        let build_start=Instant::now();
+        let request=self.order_client.post(format!("{BASE}{path}"))
+            .header("User-Agent","crypto-hft-live-btc")
             .header("api-key",&self.key).header("timestamp",ts).header("signature",sig)
-            .header("Content-Type","application/json").header("Accept","application/json").body(body).send().await.map_err(|_|"live order outcome unknown")?;
-        if !resp.status().is_success(){return Err("live order outcome unknown".into())}
+            .header("Content-Type","application/json").header("Accept","application/json")
+            .body(body).build().map_err(|_|"live order outcome unknown")?;
+        let request_build_us=build_start.elapsed().as_micros();
+        let send_start=Instant::now();
+        let mut resp=match self.order_client.execute(request).await{
+            Ok(response)=>response,
+            Err(_)=>{self.order_pool_warmed.store(false,Ordering::Relaxed);return Err("live order outcome unknown".into())}
+        };
+        let status=resp.status();
+        let send_to_headers_us=send_start.elapsed().as_micros();
+        if !status.is_success(){self.order_pool_warmed.store(false,Ordering::Relaxed);return Err("live order outcome unknown".into())}
+        let body_start=Instant::now();
         let mut buf=Vec::new();
-        while let Some(c)=resp.chunk().await.map_err(|_|"live order outcome unknown")?{if buf.len()+c.len()>1_048_576{return Err("live order response exceeds limit".into())}buf.extend_from_slice(&c);}
-        let v:Value=serde_json::from_slice(&buf).map_err(|_|"live order outcome unknown")?;
-        if v["success"]!=true{return Err("live order outcome unknown".into())}Ok(v)
+        while let Some(chunk)=resp.chunk().await.map_err(|_|"live order outcome unknown")?{
+            if buf.len()+chunk.len()>1_048_576{return Err("live order response exceeds limit".into())}
+            buf.extend_from_slice(&chunk);
+        }
+        let body_read_us=body_start.elapsed().as_micros();
+        let parse_start=Instant::now();
+        let value:Value=serde_json::from_slice(&buf).map_err(|_|"live order outcome unknown")?;
+        let json_parse_us=parse_start.elapsed().as_micros();
+        if value["success"]!=true{return Err("live order outcome unknown".into())}
+        self.order_pool_warmed.store(true,Ordering::Relaxed);
+        println!("LIVE_POST_HTTP status={} serialize_us={} sign_us={} order_pool_wait_us={} request_build_us={} send_to_headers_us={} body_read_us={} json_parse_us={} total_us={} warm_pool={}",
+            status.as_u16(),serialize_us,sign_us,lock_wait_us,request_build_us,send_to_headers_us,
+            body_read_us,json_parse_us,total.elapsed().as_micros(),self.order_pool_warmed.load(Ordering::Relaxed));
+        Ok(value)
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn all(&self,path:&str,query:&str)->R<Vec<Value>>{
