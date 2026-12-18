@@ -402,4 +402,4 @@ jobs:
                   exchange_order("https://api.india.delta.exchange",live_key,live_secret,live_account,oid,"LIVE_EXCHANGE_ORDER_DETAIL")
           PY
           REMOTE
-
+# Read-only refresh for latest Live versus Paper trade comparison 2026-12-18 18:58 IST.
