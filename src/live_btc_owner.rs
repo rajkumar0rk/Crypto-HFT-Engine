@@ -1192,7 +1192,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         s.recover_stop_observed(&stop,2,t).unwrap();
         assert_eq!((s.owned,s.closed,s.deferred.len()),(2,0,2));assert!(s.integrity_halted);assert!(!s.stop_verified);assert!(s.stop_id.is_none());
         let t=t+1_000_000;let q=crate::Quote{exchange_ns:t,received_ns:t,sequence:t,..q};
-        let sig=Signal::new(Asset::Btc,q,q,t).unwrap();let a=s.emergency_exit(sig,t,p).unwrap();assert_eq!(a.intent.size,2);assert!(a.intent.reduce_only);
+        let sig=Signal::new(Asset::Btc,q,q,t).unwrap();let a=s.emergency_exit(sig,t,p).unwrap();assert_eq!(a.intent.size,2);assert!(a.intent.reduce_only);assert_eq!(a.body["order_type"],"limit_order");assert_eq!(a.body["time_in_force"],"ioc");assert_eq!(a.body["post_only"],false);assert!(a.limit_micro>0);
     }
     #[test]fn configuration_changes_preserve_history_and_require_flat(){
         let t=1_775_000_000_000_000_000;let mut s=State::new(42,27,2_000_000_000,t).unwrap();
