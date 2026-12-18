@@ -1,3 +1,4 @@
+# Read-only Live activation follow-up: service state and runtime inspection
 name: Read-only VPS deployment state check
 on:
   push:
