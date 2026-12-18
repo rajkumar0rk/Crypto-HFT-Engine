@@ -6,7 +6,7 @@ use serde::{Serialize,Deserialize};
 use std::{io,path::{Path,PathBuf},os::unix::{net::UnixDatagram,fs::{PermissionsExt,FileTypeExt}},fs::{self,File,OpenOptions}};
 const MAX_PACKET:usize=4096;
 pub const DEMO_REFRESH_NS:u64=2_000_000;
-const LIVE_REFRESH_NS:u64=1_000_000;
+const LIVE_REFRESH_NS:u64=5_000_000;
 fn due(last:u64,now:u64,changed:bool,interval:u64)->bool{
     changed||last==0||now<last||now-last>=interval
 }
@@ -24,7 +24,7 @@ impl Publisher{
     fn publish(&mut self,payload:Payload,now:u64,changed:bool){
         let i=match payload{Payload::Production(_)=>0,Payload::Demo(_)=>1};
         let demo_due=due(self.last_ns[i],now,changed,DEMO_REFRESH_NS);
-        // Production-live refresh falls back to 1ms; signal-action changes
+        // Production-live refresh falls back to 5ms; signal-action changes
         // are still published immediately.
         let live_due=i==0&&due(self.live_last_ns,now,changed,LIVE_REFRESH_NS);
         if !demo_due&&!live_due{return}
@@ -134,7 +134,7 @@ impl Receiver{
 impl Drop for Receiver{fn drop(&mut self){self.task.abort();let _=fs::remove_file(&self.path);}}
 #[cfg(test)]mod tests{
     use super::*;
-    #[test]fn demo_cadence_is_independent_and_live_refresh_is_one_ms(){
+    #[test]fn demo_cadence_is_independent_and_live_refresh_is_five_ms(){
         let t=10_000_000_000;
         assert!(!due(t,t+DEMO_REFRESH_NS-1,false,DEMO_REFRESH_NS));
         assert!(due(t,t+DEMO_REFRESH_NS,false,DEMO_REFRESH_NS));

@@ -1,9 +1,6 @@
 name: Deploy latency telemetry and warm connection optimization
 # Refresh: isolated Demo order pool, connection warmup and POST stage timing (2026-12-18)
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/activate-latency-optimization.yml']
   workflow_dispatch:
 permissions:
   contents: read

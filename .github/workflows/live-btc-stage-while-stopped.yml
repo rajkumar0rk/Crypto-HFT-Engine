@@ -1,17 +1,5 @@
 name: Stage Live BTC IOC binary while execution stays stopped
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/live-btc-stage-while-stopped.yml'
-      - 'src/demo_order.rs'
-      - 'src/demo_writer.rs'
-      - 'src/demo_reconcile.rs'
-      - 'src/live_btc.rs'
-      - 'src/live_btc_owner.rs'
-      - 'src/leadlag.rs'
-      - 'src/leadlag_trace.rs'
-      - 'src/lib.rs'
   workflow_dispatch:
 permissions:
   contents: read

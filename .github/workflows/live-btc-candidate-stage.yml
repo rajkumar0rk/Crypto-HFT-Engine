@@ -1,4 +1,5 @@
 name: Deploy BTC production binary (no restart)
+# Live-only latency candidate: isolated order pool, POST stage timing and REST reconciliation wake hints.
 on:
   push:
     branches: [main]
