@@ -443,6 +443,47 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"10"})),12).is_ok());
         assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"100"})),12).is_err());
     }
+    #[test]fn all_live_directions_use_bounded_marketable_limit_ioc(){
+        let p=Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
+        let t=1_000_000_000;
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let higher=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let lower=Signal::new(Asset::Btc,crate::Quote{bid:q.bid-150_000_000,ask:q.ask-150_000_000,..q},q,t).unwrap();
+        let flat=Signal::new(Asset::Btc,q,q,t).unwrap();
+        let config=LiveConfig::default();
+        let buy=plan_config(p,higher,t,CAPITAL_MICRO,0,false,"ioc-buy",config).unwrap();
+        let sell=plan_config(p,lower,t,CAPITAL_MICRO,0,false,"ioc-sell",config).unwrap();
+        let close_long=plan_config(p,flat,t,CAPITAL_MICRO,1,false,"ioc-close-long",config).unwrap();
+        let close_short=plan_config(p,flat,t,CAPITAL_MICRO,-1,false,"ioc-close-short",config).unwrap();
+        for order in [&buy,&sell,&close_long,&close_short]{
+            assert_eq!(order.body["order_type"],"limit_order");
+            assert_eq!(order.body["time_in_force"],"ioc");
+            assert_eq!(order.body["post_only"],false);
+            assert_eq!(positive_fixed(&order.body["limit_price"],6),Some(order.limit_micro));
+            assert!(order.limit_micro>0);
+            #[cfg(feature="live-orders")]assert!(submission_shape_config(order,t,config));
+        }
+        // A buy must cross the current ask, but cannot pay more than the 5 bp cap.
+        assert_eq!(buy.intent.side,Direction::Buy);
+        assert!(!buy.intent.reduce_only);
+        assert!(buy.limit_micro>=q.ask);
+        assert!((buy.limit_micro as i128)<=q.ask as i128*10_005/10_000);
+        // A sell must cross the current bid, while staying within the same cap.
+        assert_eq!(sell.intent.side,Direction::Sell);
+        assert!(!sell.intent.reduce_only);
+        assert!(sell.limit_micro<=q.bid);
+        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_995+9_999)/10_000));
+        assert_eq!(close_long.intent.side,Direction::Sell);
+        assert!(close_long.intent.reduce_only);
+        assert_eq!(close_long.body["reduce_only"],true);
+        assert!(close_long.limit_micro<=q.bid);
+        assert_eq!(close_short.intent.side,Direction::Buy);
+        assert!(close_short.intent.reduce_only);
+        assert_eq!(close_short.body["reduce_only"],true);
+        assert!(close_short.limit_micro>=q.ask);
+        assert!(close_long.body.get("bracket_stop_loss_price").is_none());
+        assert!(close_short.body.get("bracket_stop_loss_price").is_none());
+    }
     #[test]fn signal_plan_uses_only_btc_and_one_lot(){
         let p=Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
         let t=1_000_000_000;let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
