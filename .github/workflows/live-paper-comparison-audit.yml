@@ -78,7 +78,7 @@ jobs:
                   row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
                   print("PERCENT_VARIANT_ASSET",json.dumps(row,separators=(",",":")))
           paper_trades=[]
-          for gap in (1250,2222):
+          for gap in (1250,1667,2222):
               directory=native.parent/f"native-paper-{gap}"
               if not (directory/"active").is_file():
                   print("PERCENT_VARIANT_UNAVAILABLE",json.dumps({"gap_ppm":gap,"reason":"paper lane inactive or missing"}));continue
@@ -189,7 +189,7 @@ jobs:
                   "gross_usd":None if closed.get("gross_e8") is None else closed.get("gross_e8")/1e8,
                   "net_before_funding_tax_usd":closed.get("net_before_funding_tax_usd"),
                   "net_status":closed.get("net_pnl_status")},separators=(",",":")))
-          for gap in (1250,2222):
+          for gap in (1250,1667,2222):
               cohort=[trade for trade in paper_trades if trade.get("gap_ppm")==gap]
               correlations=[]
               for trade in cohort:
@@ -403,3 +403,4 @@ jobs:
           PY
           REMOTE
 # Read-only refresh for latest Live versus Paper trade comparison 2026-12-18 18:58 IST.
+# Include active 1667-ppm Paper lane in signal-level correlation 2026-12-18 19:00 IST.
