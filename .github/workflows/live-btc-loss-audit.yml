@@ -295,7 +295,7 @@ jobs:
             echo "VPS_NTP_DETAIL=chronyc_or_ntpq_not_installed"
           fi
           echo "VPS_CLOCK_SYNC_END"
-          systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \\
+          systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \
             --property="EnvironmentFile=$envfile" \
             --property=NoNewPrivileges=yes \
             /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py" "$root"
