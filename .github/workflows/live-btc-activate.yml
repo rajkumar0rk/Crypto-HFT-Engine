@@ -1,10 +1,6 @@
 # Explicitly run the guarded Live BTC stop/start activation via this commit.
 name: Activate and verify Live BTC binary
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/live-btc-activate.yml'
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -139,8 +135,8 @@ jobs:
           assert last.get("exit_gap_quarter_ppm")==1667, f"wrong Live exit threshold: {last.get('exit_gap_quarter_ppm')}"
           print("POST_RESTART_GAPS_VERIFIED=entry 0.1667%, exit 0.041675%")
           print("POST_RESTART_STATE="+str(last.get("state")))
-           print("POST_RESTART_ORDER_POOL_WARM="+str(last.get("order_pool_warmed")))
-           print("POST_RESTART_PRIVATE_WS_READY="+str(last.get("private_ws_ready")))
+          print("POST_RESTART_ORDER_POOL_WARM="+str(last.get("order_pool_warmed")))
+          print("POST_RESTART_PRIVATE_WS_READY="+str(last.get("private_ws_ready")))
           for k in ("orders_enabled","account_preflight_verified","restart_recovery_verified",
                     "restart_recovery_checks","verification_failure","signal_fresh","pending",
                     "owned_lots","integrity_halted","daily_loss_halted","available_micro",
