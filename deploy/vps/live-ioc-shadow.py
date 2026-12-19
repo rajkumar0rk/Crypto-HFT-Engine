@@ -314,6 +314,7 @@ def run(args: argparse.Namespace) -> int:
     status_path = out_dir / "status.json"
     capture_log = (out_dir / "capture.log").open("a", buffering=1)
     stopped_for_budget = False
+    stop_requested = False
     print("LIVE_IOC_SHADOW_STARTED read_only=true live_orders=false demo_changes=false", flush=True)
     try:
         while True:
@@ -378,6 +379,7 @@ def run(args: argparse.Namespace) -> int:
                         last_status = now_mono
                     time.sleep(0.05)
             except KeyboardInterrupt:
+                stop_requested = True
                 proc.send_signal(signal.SIGINT)
             finally:
                 try:
@@ -417,6 +419,9 @@ def run(args: argparse.Namespace) -> int:
             })
             if stopped_for_budget:
                 print("LIVE_IOC_SHADOW_STOPPED disk_budget_guard=true", flush=True)
+                break
+            if stop_requested:
+                print("LIVE_IOC_SHADOW_STOPPED graceful_signal=true", flush=True)
                 break
             if proc.returncode not in (0, -signal.SIGINT):
                 print(f"RAW_CAPTURE_SEGMENT_EXIT={proc.returncode}; rotating and retrying", flush=True)
