@@ -218,6 +218,12 @@ def state_intents(state_dir: Path, capture_start_ns: int, seen: dict[str, dict[s
             continue
 
 
+def price_text(micro: int | None) -> str | None:
+    if micro is None:
+        return None
+    return f"{micro // 1_000_000}.{micro % 1_000_000:06d}"
+
+
 def make_shadow(signal: dict[str, Any], quotes: collections.deque) -> dict[str, Any]:
     observed = signal["signal_observed_ns"]
     arrival = signal.get("post_completed_ns") or signal.get("exchange_ack_ns")
@@ -227,11 +233,32 @@ def make_shadow(signal: dict[str, Any], quotes: collections.deque) -> dict[str, 
     caps = []
     for cap in CAPS_PPM:
         limit = limit_price_micro(side, ref, cap) if ref else None
+        status = simulate_top_of_book(side, lots, at_arrival, limit)
+        execution_micro = None
+        slippage_bps = None
+        fee_usd = None
+        if at_arrival is not None and ref is not None:
+            execution_micro = at_arrival["ask_micro"] if side == "buy" else at_arrival["bid_micro"]
+            reference_micro = ref["ask_micro"] if side == "buy" else ref["bid_micro"]
+            if reference_micro > 0:
+                signed_move = execution_micro - reference_micro if side == "buy" else reference_micro - execution_micro
+                slippage_bps = round(signed_move / reference_micro * 10_000, 4)
+            if status == "top_level_fillable":
+                # BTCUSD contract value is 0.001 BTC; 590 ppm approximates
+                # 0.05% taker commission plus 18% GST, per side.
+                fee = (decimal.Decimal(execution_micro) / decimal.Decimal(1_000_000)
+                       * decimal.Decimal("0.001") * decimal.Decimal(lots)
+                       * decimal.Decimal(590) / decimal.Decimal(1_000_000))
+                fee_usd = format(fee, "f")
         caps.append({
             "cap_ppm": cap,
             "cap_pct": cap / 10_000,
-            "limit_price": None if limit is None else f"{limit / 1_000_000:.6f}",
-            "status": simulate_top_of_book(side, lots, at_arrival, limit),
+            "limit_price": price_text(limit),
+            "status": status,
+            "arrival_executable_price": price_text(execution_micro) if status == "top_level_fillable" else None,
+            "slippage_bps_vs_signal_quote": slippage_bps,
+            "estimated_taker_fee_usd": fee_usd,
+            "fee_assumption_ppm_per_side": 590,
         })
     return {
         "schema": "live-ioc-shadow-v1",
@@ -255,6 +282,7 @@ def make_shadow(signal: dict[str, Any], quotes: collections.deque) -> dict[str, 
         "post_completion_quote_proxy": at_arrival,
         "quote_timing_note": "post_completed_ns is local HTTP completion, not a measured exchange receive timestamp",
         "execution_model": "top_of_book_only; deeper levels are not inferred",
+        "fee_model_note": "estimated 590 ppm per side incl GST; verify account fee tier; no net PnL until paired exit",
         "caps": caps,
     }
 
