@@ -419,6 +419,53 @@ jobs:
           top=sorted((x.name for x in data.iterdir()),key=str.lower)[:100] if data.is_dir() else []
           print("DATA_TOP_LEVEL_DIRS",json.dumps(top),flush=True)
           PY
+          echo "RAW_TICK_COVERAGE_BEGIN"
+          python3 - "$root" <<'PY'
+          import gzip, json, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+          root=Path(sys.argv[1]); data=root/"data"
+          def stamp(ns):
+              try: return datetime.fromtimestamp(int(ns)/1e9,tz=timezone.utc).isoformat()
+              except Exception: return None
+          for base in (data/"live",data/"sessions"):
+              dirs=sorted((p for p in base.iterdir() if p.is_dir()),key=lambda p:p.name) if base.is_dir() else []
+              print("TICK_BASE",str(base.relative_to(root)),"session_dirs",len(dirs),flush=True)
+              for d in dirs:
+                  files=sorted(d.rglob("raw.ticks.gz"))
+                  if not files: continue
+                  sizes=sum(p.stat().st_size for p in files)
+                  mtimes=[p.stat().st_mtime for p in files]
+                  print("TICK_SESSION",json.dumps({
+                      "path":str(d.relative_to(root)),"session_start_ns":d.name.split("-")[-1] if d.name.startswith("live-") else None,
+                      "session_start_utc":stamp(d.name.split("-")[-1]) if d.name.startswith("live-") else None,
+                      "segments":len(files),"total_bytes":sizes,
+                      "first_segment_mtime_utc":datetime.fromtimestamp(min(mtimes),tz=timezone.utc).isoformat(),
+                      "last_segment_mtime_utc":datetime.fromtimestamp(max(mtimes),tz=timezone.utc).isoformat()
+                  },separators=(",",":")),flush=True)
+          candidates=[]
+          for base in (data/"live",data/"sessions"):
+              if base.is_dir(): candidates.extend(base.rglob("raw.ticks.gz"))
+          candidates=sorted(candidates,key=lambda p:p.stat().st_mtime,reverse=True)[:3]
+          for p in candidates:
+              row={"path":str(p.relative_to(root))}
+              try:
+                  with gzip.open(p,"rt",encoding="utf-8",errors="replace") as f:
+                      sample=[]
+                      for _ in range(3):
+                          line=f.readline()
+                          if not line: break
+                          line=line.strip()
+                          try:
+                              obj=json.loads(line)
+                              sample.append({"type":type(obj).__name__,"keys":sorted(obj.keys()) if isinstance(obj,dict) else None,
+                                             "sample":{k:obj.get(k) for k in list(obj)[:20]} if isinstance(obj,dict) else str(obj)[:300]})
+                          except Exception: sample.append({"raw_prefix":line[:400]})
+                  row["sample_records"]=sample
+              except Exception as e: row["read_error"]=type(e).__name__
+              print("RAW_TICK_SCHEMA",json.dumps(row,separators=(",",":")),flush=True)
+          PY
+          echo "RAW_TICK_COVERAGE_END"
           echo "HISTORICAL_MARKET_DATA_INVENTORY_END"
           systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \
             --property="EnvironmentFile=$envfile" \
