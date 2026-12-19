@@ -175,10 +175,13 @@ def raw_tail(path: Path, process: subprocess.Popen, quotes: collections.deque,
         errors.append(type(e).__name__ + ":" + str(e)[:160])
 
 
-def state_intents(state_dir: Path, capture_start_ns: int, seen: dict[str, dict[str, Any]]) -> None:
+def state_intents(state_dir: Path, capture_start_ns: int, seen: dict[str, dict[str, Any]], scanned: set[str]) -> None:
     if not state_dir.is_dir():
         return
     for path in sorted(state_dir.glob("*.state.json")):
+        if path.name in scanned:
+            continue
+        scanned.add(path.name)
         try:
             state = json.loads(path.read_text())
             pending = state.get("pending")
@@ -278,6 +281,7 @@ def run(args: argparse.Namespace) -> int:
     quotes: collections.deque = collections.deque()
     seen: dict[str, dict[str, Any]] = {}
     completed: set[str] = set()
+    scanned_state_files: set[str] = set()
     output = out_dir / "shadow.jsonl"
     status_path = out_dir / "status.json"
     capture_log = (out_dir / "capture.log").open("a", buffering=1)
@@ -302,12 +306,21 @@ def run(args: argparse.Namespace) -> int:
             segment_started = time.monotonic()
             last_scan = 0.0
             last_status = 0.0
+            last_budget_check = 0.0
             emitted = 0
             try:
                 while proc.poll() is None:
                     now_mono = time.monotonic()
+                    if now_mono - last_budget_check >= 10.0:
+                        usage = shutil.disk_usage(out_dir)
+                        current_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
+                        if usage.free < MIN_FREE_BYTES or current_bytes >= MAX_RAW_DIR_BYTES:
+                            stopped_for_budget = True
+                            proc.send_signal(signal.SIGINT)
+                            break
+                        last_budget_check = now_mono
                     if now_mono - last_scan >= 0.20:
-                        state_intents(state_dir, capture_start_ns, seen)
+                        state_intents(state_dir, capture_start_ns, seen, scanned_state_files)
                         last_scan = now_mono
                     for sid, signal_row in list(seen.items()):
                         if sid in completed:
@@ -346,7 +359,7 @@ def run(args: argparse.Namespace) -> int:
                     proc.wait(timeout=5)
                 stop.set()
                 reader.join(timeout=5)
-            state_intents(state_dir, capture_start_ns, seen)
+            state_intents(state_dir, capture_start_ns, seen, scanned_state_files)
             for sid, signal_row in list(seen.items()):
                 if sid in completed or signal_row.get("post_completed_ns") is None:
                     continue
@@ -359,8 +372,9 @@ def run(args: argparse.Namespace) -> int:
             if raw_path.exists() and raw_path.stat().st_size > 16:
                 compressed = raw_path.with_suffix(raw_path.suffix + ".gz")
                 tmp = compressed.with_suffix(compressed.suffix + ".tmp")
-                with raw_path.open("rb") as src, gzip.open(tmp, "wb", compresslevel=3, mtime=0) as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                with raw_path.open("rb") as src, tmp.open("wb") as packed:
+                    with gzip.GzipFile(fileobj=packed, mode="wb", compresslevel=3, mtime=0) as dst:
+                        shutil.copyfileobj(src, dst, length=1024 * 1024)
                 os.replace(tmp, compressed)
                 raw_path.unlink()
             elif raw_path.exists():
