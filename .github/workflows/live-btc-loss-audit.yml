@@ -214,6 +214,26 @@ jobs:
                       scan_local(value,inherited)
           for state in states:
               scan_local(state,{})
+          wal_seen=set()
+          for state in states:
+              pending=state.get("pending")
+              if not isinstance(pending,dict):
+                  continue
+              intent=pending.get("intent") or {}
+              cid=intent.get("id")
+              if cid not in target_client_ids or cid in wal_seen:
+                  continue
+              wal_seen.add(cid)
+              trace=pending.get("trace") or {}
+              print("LIVE_IOC_SIGNAL_LINK",json.dumps({
+                  "seq":state.get("seq"),"client_order_id":cid,
+                  "signal_id":trace.get("signal_id"),
+                  "signal_observed_ns":trace.get("signal_observed_ns"),
+                  "admitted_ns":trace.get("admitted_ns"),
+                  "source":trace.get("source"),
+                  "side":intent.get("side"),"reduce_only":intent.get("reduce_only"),
+                  "size":intent.get("size")
+              },separators=(",",":")),flush=True)
           # Correlate local POST timestamps with Delta's exchange-created_at and fill timestamps.
           # Delta exposes created_at, not a separately documented request-received timestamp.
           def iso_ns(v):
