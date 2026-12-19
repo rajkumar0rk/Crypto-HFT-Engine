@@ -363,6 +363,63 @@ jobs:
             echo "VPS_NTP_DETAIL=chronyc_or_ntpq_not_installed"
           fi
           echo "VPS_CLOCK_SYNC_END"
+          echo "HISTORICAL_MARKET_DATA_INVENTORY_BEGIN"
+          python3 - "$root" <<'PY'
+          import json, os, re, sqlite3, sys
+          from pathlib import Path
+          root=Path(sys.argv[1]); data=root/"data"
+          status={}
+          for name in ("status.json","live-btc.json"):
+              p=root/"public"/name
+              if p.is_file():
+                  try:
+                      s=json.loads(p.read_text())
+                      status[name]={k:s.get(k) for k in ("state","updated_ms","raw_tick_recording","strategies","active_paper_configurations")}
+                      if name=="status.json":
+                          nl=s.get("native_leadlag") or {}
+                          ps=nl.get("paper_shadow") or {}
+                          status[name]["paper_shadow"]={k:ps.get(k) for k in ("authoritative","journal_failed","orders_enabled","last_event_ms")}
+                  except Exception as e: status[name]={"read_error":type(e).__name__}
+          print("MARKET_DATA_STATUS",json.dumps(status,separators=(",",":")),flush=True)
+          pats=re.compile(r"(order.?book|depth|book.?snapshot|bbo|best.?bid|best.?ask|bid.?ask|tick|market.?data|quote)",re.I)
+          exts={".db",".sqlite",".sqlite3",".parquet",".csv",".jsonl",".ndjson",".json",".bin",".zst",".gz"}
+          found=[]; scanned=0
+          if data.is_dir():
+              for base,dirs,files in os.walk(data):
+                  dirs[:]=[d for d in dirs if d not in {".git","target","node_modules"}]
+                  for fn in files:
+                      p=Path(base)/fn; scanned+=1
+                      if p.suffix.lower() in exts and pats.search(str(p.relative_to(root))):
+                          try: st=p.stat()
+                          except OSError: continue
+                          found.append((p,st.st_size,int(st.st_mtime)))
+                          if len(found)>=200: break
+                  if len(found)>=200: break
+          print("MARKET_DATA_FILES_SCANNED",scanned,flush=True)
+          for p,size,mtime in found:
+              rel=str(p.relative_to(root))
+              row={"path":rel,"bytes":size,"mtime_epoch":mtime}
+              if p.suffix.lower() in {".db",".sqlite",".sqlite3"}:
+                  try:
+                      con=sqlite3.connect("file:"+str(p)+"?mode=ro",uri=True,timeout=2)
+                      tabs=con.execute("select name from sqlite_master where type='table' order by name").fetchall()
+                      schemas=[]
+                      for (t,) in tabs[:40]:
+                          cols=[x[1] for x in con.execute("pragma table_info("+json.dumps(t)+")").fetchall()]
+                          schemas.append({"table":t,"columns":cols[:80]})
+                      row["sqlite_tables"]=schemas; con.close()
+                  except Exception as e: row["sqlite_inspection_error"]=type(e).__name__
+              elif p.suffix.lower() in {".csv",".jsonl",".ndjson",".json"}:
+                  try:
+                      with p.open("rb") as f: sample=f.read(4096).decode("utf-8","replace")
+                      row["sample_prefix"]=sample[:500]
+                  except Exception as e: row["sample_error"]=type(e).__name__
+              print("MARKET_DATA_FILE",json.dumps(row,separators=(",",":")),flush=True)
+          print("MARKET_DATA_MATCHING_FILES",len(found),flush=True)
+          top=sorted((x.name for x in data.iterdir()),key=str.lower)[:100] if data.is_dir() else []
+          print("DATA_TOP_LEVEL_DIRS",json.dumps(top),flush=True)
+          PY
+          echo "HISTORICAL_MARKET_DATA_INVENTORY_END"
           systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \
             --property="EnvironmentFile=$envfile" \
             --property=NoNewPrivileges=yes \
