@@ -110,17 +110,12 @@ def simulate_top_of_book(side: str, lots: int, quote: dict[str, Any] | None,
 
 
 def nearest_quote(quotes: collections.deque, timestamp_ns: int) -> dict[str, Any] | None:
-    best = None
-    best_delta = None
+    # Causal lookup only: never use a quote received after the event timestamp.
     for q in reversed(quotes):
-        delta = abs(q["received_utc_ns"] - timestamp_ns)
-        if best_delta is None or delta < best_delta:
-            best, best_delta = q, delta
-        if q["received_utc_ns"] < timestamp_ns and delta > QUOTE_MAX_AGE_NS:
-            break
-    if best is None or best_delta is None or best_delta > QUOTE_MAX_AGE_NS:
-        return None
-    return best
+        received = q["received_utc_ns"]
+        if received <= timestamp_ns:
+            return q if timestamp_ns - received <= QUOTE_MAX_AGE_NS else None
+    return None
 
 
 def raw_tail(path: Path, process: subprocess.Popen, quotes: collections.deque,
