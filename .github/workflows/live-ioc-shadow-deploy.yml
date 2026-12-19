@@ -1,0 +1,83 @@
+name: Deploy read-only Live IOC shadow capture
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type INSTALL_READ_ONLY_SHADOW to install the separate capture service
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: live-ioc-shadow-deployment
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: ${{ inputs.confirm == 'INSTALL_READ_ONLY_SHADOW' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Upload isolated shadow service files
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ && "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          scp "${opts[@]}" deploy/vps/live-ioc-shadow.py "$VPS_USER@$VPS_HOST:.hft-live-ioc-shadow.py"
+          scp "${opts[@]}" deploy/vps/crypto-hft-engine-live-ioc-shadow.service "$VPS_USER@$VPS_HOST:.hft-live-ioc-shadow.service"
+          scp "${opts[@]}" deploy/vps/install-live-ioc-shadow.sh "$VPS_USER@$VPS_HOST:.hft-install-live-ioc-shadow.sh"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          live=crypto-hft-engine-live-btc-execution.service
+          demo=crypto-hft-engine-demo-execution.service
+          shadow=crypto-hft-engine-live-ioc-shadow.service
+          test "$(systemctl --user is-active "$live")" = active
+          live_pid_before="$(systemctl --user show "$live" -p MainPID --value)"
+          test "$live_pid_before" -gt 0
+          live_hash_before="$(sha256sum "/proc/$live_pid_before/exe" | awk '{print $1}')"
+          demo_before="$(systemctl --user is-active "$demo" 2>/dev/null || true)"
+          test -x "$root/bin/crypto-hft-engine"
+          "$root/bin/crypto-hft-engine" 2>&1 | grep -q 'raw-capture'
+          install -d -m 0700 "$root/bin"
+          install -m 0700 "$HOME/.hft-live-ioc-shadow.py" "$root/bin/live-ioc-shadow.py.new"
+          install -m 0600 "$HOME/.hft-live-ioc-shadow.service" "$root/crypto-hft-engine-live-ioc-shadow.service.new"
+          bash "$HOME/.hft-install-live-ioc-shadow.sh"
+          for n in $(seq 1 20); do
+            if test -s "$root/data/live-ioc-shadow/status.json"; then break; fi
+            sleep 1
+          done
+          systemctl --user is-active --quiet "$shadow"
+          live_pid_after="$(systemctl --user show "$live" -p MainPID --value)"
+          test "$live_pid_after" = "$live_pid_before"
+          live_hash_after="$(sha256sum "/proc/$live_pid_after/exe" | awk '{print $1}')"
+          test "$live_hash_after" = "$live_hash_before"
+          test "$(systemctl --user is-active "$live")" = active
+          demo_after="$(systemctl --user is-active "$demo" 2>/dev/null || true)"
+          test "$demo_after" = "$demo_before"
+          python3 - "$root/data/live-ioc-shadow/status.json" <<'PY'
+          import json,sys
+          s=json.load(open(sys.argv[1]))
+          assert s["read_only"] is True and s["orders_enabled"] is False and s["demo_modified"] is False
+          print("SHADOW_STATUS",json.dumps(s,separators=(",",":")))
+          PY
+          echo "LIVE_SERVICE_UNCHANGED=YES pid=$live_pid_after sha256=$live_hash_after"
+          echo "DEMO_SERVICE_UNCHANGED=YES state=$demo_after"
+          echo "LIVE_IOC_SHADOW_DEPLOYED_SEPARATELY=YES"
+          rm -f "$HOME/.hft-live-ioc-shadow.py" "$HOME/.hft-live-ioc-shadow.service" "$HOME/.hft-install-live-ioc-shadow.sh"
+          REMOTE
