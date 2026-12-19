@@ -12,6 +12,9 @@ rm -f "$root/bin/live-ioc-shadow.py.new"
 install -m 0600 "$root/crypto-hft-engine-live-ioc-shadow.service.new" "$HOME/.config/systemd/user/$unit"
 rm -f "$root/crypto-hft-engine-live-ioc-shadow.service.new"
 systemctl --user daemon-reload
+# Clear any failed/restarting instance from an earlier deployment attempt.
+systemctl --user stop "$unit" 2>/dev/null || true
+systemctl --user reset-failed "$unit" 2>/dev/null || true
 systemctl --user enable "$unit"
 
 diagnostics() {
