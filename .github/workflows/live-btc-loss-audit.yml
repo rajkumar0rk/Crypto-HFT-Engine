@@ -195,6 +195,25 @@ jobs:
           print("LIVE_IOC_OUTCOME_SUMMARY",json.dumps({"orders":len(ioc_rows),**ioc_counts},separators=(",",":")),flush=True)
           for row in ioc_rows:
               print("LIVE_IOC_ORDER",json.dumps(row,separators=(",",":")),flush=True)
+          # Link each exchange IOC attempt back to its durable local signal intent.
+          target_client_ids={row["client_order_id"] for row in ioc_rows if row.get("client_order_id")}
+          def scan_local(node, inherited):
+              if isinstance(node,dict):
+                  ctx=dict(inherited)
+                  for key in ("seq","kind","type","signal_id","signal_observed_ns","asset","side","client_order_id",
+                              "exchange_order_id","limit_price","price","size","reduce_only","source","state","created_ns"):
+                      if key in node and isinstance(node[key],(str,int,bool)):
+                          ctx[key]=node[key]
+                  cid=node.get("client_order_id")
+                  if cid in target_client_ids:
+                      print("LIVE_IOC_LOCAL_WAL_MATCH",json.dumps(ctx,separators=(",",":")),flush=True)
+                  for value in node.values():
+                      scan_local(value,ctx)
+              elif isinstance(node,list):
+                  for value in node:
+                      scan_local(value,inherited)
+          for state in states:
+              scan_local(state,{})
           # Correlate local POST timestamps with Delta's exchange-created_at and fill timestamps.
           # Delta exposes created_at, not a separately documented request-received timestamp.
           def iso_ns(v):
