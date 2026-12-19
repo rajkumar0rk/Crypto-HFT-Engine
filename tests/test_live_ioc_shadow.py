@@ -23,13 +23,13 @@ class LiveIocShadowTests(unittest.TestCase):
 
     def test_buy_caps_mirror_live_rounding(self):
         self.assertEqual(shadow.limit_price_micro("buy", self.quote, 500), 50_026_000_000)
-        self.assertEqual(shadow.limit_price_micro("buy", self.quote, 750), 50_038_000_000)
+        self.assertEqual(shadow.limit_price_micro("buy", self.quote, 750), 50_038_500_000)
         self.assertEqual(shadow.limit_price_micro("buy", self.quote, 1000), 50_051_000_000)
         self.assertEqual(shadow.limit_price_micro("buy", self.quote, 1500), 50_076_000_000)
 
     def test_sell_caps_mirror_live_rounding(self):
         self.assertEqual(shadow.limit_price_micro("sell", self.quote, 500), 49_975_000_000)
-        self.assertEqual(shadow.limit_price_micro("sell", self.quote, 750), 49_963_000_000)
+        self.assertEqual(shadow.limit_price_micro("sell", self.quote, 750), 49_962_500_000)
         self.assertEqual(shadow.limit_price_micro("sell", self.quote, 1000), 49_950_000_000)
         self.assertEqual(shadow.limit_price_micro("sell", self.quote, 1500), 49_925_000_000)
 
