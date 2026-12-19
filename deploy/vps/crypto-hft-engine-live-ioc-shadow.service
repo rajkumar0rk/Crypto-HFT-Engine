@@ -1,0 +1,21 @@
+[Unit]
+Description=Read-only Live BTC market capture and IOC shadow evaluator
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+ExecStart=%h/.local/share/crypto-hft-engine/venv/bin/python %h/.local/share/crypto-hft-engine/bin/live-ioc-shadow.py --root %h/.local/share/crypto-hft-engine --binary %h/.local/share/crypto-hft-engine/bin/crypto-hft-engine --segment-seconds 1800
+Restart=on-failure
+RestartSec=15
+KillSignal=SIGINT
+TimeoutStopSec=45
+Nice=10
+CPUQuota=20%
+MemoryMax=192M
+IOWeight=50
+NoNewPrivileges=yes
+UMask=0077
+ReadOnlyPaths=%h/.local/share/crypto-hft-engine/data/live-btc/orders
+ReadWritePaths=%h/.local/share/crypto-hft-engine/data/live-ioc-shadow
+[Install]
+WantedBy=default.target
