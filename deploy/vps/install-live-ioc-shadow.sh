@@ -12,8 +12,29 @@ rm -f "$root/bin/live-ioc-shadow.py.new"
 install -m 0600 "$root/crypto-hft-engine-live-ioc-shadow.service.new" "$HOME/.config/systemd/user/$unit"
 rm -f "$root/crypto-hft-engine-live-ioc-shadow.service.new"
 systemctl --user daemon-reload
-systemctl --user enable --now "$unit"
-systemctl --user is-active --quiet "$unit"
+systemctl --user enable "$unit"
+
+diagnostics() {
+  echo "LIVE_IOC_SHADOW_STARTUP_DIAGNOSTICS_BEGIN"
+  systemctl --user show "$unit" \
+    -p LoadState -p ActiveState -p SubState -p Result \
+    -p ExecMainCode -p ExecMainStatus -p FragmentPath || true
+  systemctl --user status "$unit" --no-pager -l || true
+  journalctl --user -u "$unit" -n 100 --no-pager || true
+  echo "LIVE_IOC_SHADOW_STARTUP_DIAGNOSTICS_END"
+}
+
+if ! systemctl --user start "$unit"; then
+  diagnostics
+  exit 1
+fi
+if ! systemctl --user is-active --quiet "$unit"; then
+  diagnostics
+  exit 1
+fi
 pid="$(systemctl --user show "$unit" -p MainPID --value)"
-test "$pid" -gt 0
+if [[ ! "$pid" =~ ^[1-9][0-9]*$ ]]; then
+  diagnostics
+  exit 1
+fi
 echo "LIVE_IOC_SHADOW_SERVICE_ACTIVE pid=$pid"
