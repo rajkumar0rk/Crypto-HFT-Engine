@@ -6,8 +6,7 @@ unit=crypto-hft-engine-live-ioc-shadow.service
 test "$(hostname -s)" = delta-demo-trading
 test -x "$root/bin/crypto-hft-engine"
 test -d "$root/data/live-btc/orders"
-install -d -m 0700 "$root/bin" "$root/data/live-ioc-shadow" "$root/data/live-ioc-shadow/raw" "$HOME/.config/systemd/user" "$root/venv"
-python3 -m venv "$root/venv"
+install -d -m 0700 "$root/bin" "$root/data/live-ioc-shadow" "$root/data/live-ioc-shadow/raw" "$HOME/.config/systemd/user"
 install -m 0700 "$root/bin/live-ioc-shadow.py.new" "$root/bin/live-ioc-shadow.py"
 rm -f "$root/bin/live-ioc-shadow.py.new"
 install -m 0600 "$root/crypto-hft-engine-live-ioc-shadow.service.new" "$HOME/.config/systemd/user/$unit"
