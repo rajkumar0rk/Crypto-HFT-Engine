@@ -488,7 +488,6 @@ def run(args: argparse.Namespace) -> int:
                                 break
                             if output_bytes > MAX_MANAGED_OUTPUT_BYTES:
                                 rotate_bounded(output, MAX_SHADOW_FILE_BYTES, SHADOW_ROTATIONS)
-                                rotate_bounded(capture_log_path, MAX_CAPTURE_LOG_BYTES, CAPTURE_LOG_ROTATIONS)
                             last_budget_check = now_mono
 
                         if now_mono - last_scan >= 0.20:
@@ -506,7 +505,7 @@ def run(args: argparse.Namespace) -> int:
                                 post_started + ESTIMATED_EXCHANGE_CREATE_OFFSET_NS + ARRIVAL_SETTLE_NS
                                 if post_started else post_done + ARRIVAL_SETTLE_NS
                             )
-                            if quotes and quotes[-1]["received_utc_ns"] < settle_target:
+                            if (not quotes or quotes[-1]["received_utc_ns"] < settle_target):
                                 if now_mono - segment_started < args.segment_seconds + 10:
                                     continue
                             append_shadow(output, make_shadow(signal_row, quotes))
