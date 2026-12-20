@@ -9,6 +9,7 @@ test -d "$root/data/live-btc/orders"
 install -d -m 0700 "$root/bin" "$root/data/live-ioc-shadow" "$root/data/live-ioc-shadow/raw" "$HOME/.config/systemd/user"
 install -m 0700 "$root/bin/live-ioc-shadow.py.new" "$root/bin/live-ioc-shadow.py"
 rm -f "$root/bin/live-ioc-shadow.py.new"
+python3 -m py_compile "$root/bin/live-ioc-shadow.py"
 install -m 0600 "$root/crypto-hft-engine-live-ioc-shadow.service.new" "$HOME/.config/systemd/user/$unit"
 rm -f "$root/crypto-hft-engine-live-ioc-shadow.service.new"
 systemctl --user daemon-reload
