@@ -52,6 +52,11 @@ jobs:
           echo "LIVE_SERVICE_PID_BEFORE=$live_pid_before"
           echo "SHADOW_SERVICE_STATE=$shadow_state"
           echo "SHADOW_SERVICE_PID=$shadow_pid"
+          echo "SHADOW_SYSTEMD_DETAILS_BEGIN"
+          systemctl --user show "$shadow" -p ActiveState -p SubState -p MainPID -p ExecStart -p NRestarts --no-pager || true
+          echo "SHADOW_SYSTEMD_DETAILS_END"
+          echo "SHADOW_SCRIPT_SHA256=$(sha256sum "$root/bin/live-ioc-shadow.py" | awk '{print $1}')"
+          grep -nE 'MAX_RAW_SEGMENT_SECONDS|recording_mode|MAX_SHADOW_FILE_BYTES|ESTIMATED_EXCHANGE_CREATE_OFFSET_NS|raw multi-venue frames are temporary' "$root/bin/live-ioc-shadow.py" | head -20 || true
           python3 - "$out" <<'PY'
           import datetime as dt
           import gzip
