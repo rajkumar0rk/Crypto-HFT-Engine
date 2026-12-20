@@ -1,0 +1,171 @@
+name: Read-only Live IOC shadow evidence audit
+
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-ioc-shadow-audit.yml']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: hft-live-readonly-audit
+  cancel-in-progress: false
+
+jobs:
+  audit-shadow:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Read recorder and match today's four cancelled IOC orders
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          out="$root/data/live-ioc-shadow"
+          live=crypto-hft-engine-live-btc-execution.service
+          shadow=crypto-hft-engine-live-ioc-shadow.service
+          live_state="$(systemctl --user is-active "$live" 2>/dev/null || true)"
+          live_pid_before="$(systemctl --user show "$live" -p MainPID --value 2>/dev/null || true)"
+          shadow_state="$(systemctl --user is-active "$shadow" 2>/dev/null || true)"
+          shadow_pid="$(systemctl --user show "$shadow" -p MainPID --value 2>/dev/null || true)"
+          echo "LIVE_SERVICE_STATE=$live_state"
+          echo "LIVE_SERVICE_PID_BEFORE=$live_pid_before"
+          echo "SHADOW_SERVICE_STATE=$shadow_state"
+          echo "SHADOW_SERVICE_PID=$shadow_pid"
+          python3 - "$out" <<'PY'
+          import datetime as dt
+          import gzip
+          import json
+          import sys
+          from pathlib import Path
+
+          out = Path(sys.argv[1])
+          targets = {
+              "lb-00000000000000e4",
+              "lb-00000000000000e9",
+              "lb-00000000000000ed",
+              "lb-00000000000000f2",
+          }
+          status_path = out / "status.json"
+          if status_path.is_file():
+              status = json.loads(status_path.read_text())
+              print("SHADOW_STATUS", json.dumps({
+                  k: status.get(k) for k in (
+                      "state", "read_only", "orders_enabled", "demo_modified",
+                      "capture_start_utc", "signals_seen", "signals_evaluated",
+                      "quotes_buffered", "caps_ppm", "raw_directory_bytes",
+                      "disk_free_bytes", "errors"
+                  )
+              }, separators=(",", ":")))
+          else:
+              status = {}
+              print("SHADOW_STATUS_MISSING=true")
+
+          raw_dir = out / "raw"
+          raw_files = sorted(p for p in raw_dir.glob("*.raw.gz") if p.is_file() and not p.is_symlink()) if raw_dir.is_dir() else []
+          raw_bytes = sum(p.stat().st_size for p in raw_files)
+          print("RAW_SEGMENTS", json.dumps({
+              "count": len(raw_files),
+              "compressed_bytes": raw_bytes,
+              "oldest_mtime_utc": dt.datetime.fromtimestamp(min((p.stat().st_mtime for p in raw_files), default=0), dt.timezone.utc).isoformat() if raw_files else None,
+              "newest_mtime_utc": dt.datetime.fromtimestamp(max((p.stat().st_mtime for p in raw_files), default=0), dt.timezone.utc).isoformat() if raw_files else None,
+          }, separators=(",", ":")))
+
+          shadow_path = out / "shadow.jsonl"
+          found = {}
+          total_rows = 0
+          if shadow_path.is_file() and not shadow_path.is_symlink():
+              with shadow_path.open("r", encoding="utf-8") as f:
+                  for line in f:
+                      total_rows += 1
+                      try:
+                          row = json.loads(line)
+                      except json.JSONDecodeError:
+                          continue
+                      client_id = row.get("client_order_id")
+                      if client_id in targets:
+                          found[client_id] = row
+          print("SHADOW_RECORD_COUNTS", json.dumps({
+              "total_rows": total_rows,
+              "matched_target_orders": len(found),
+              "missing_target_orders": sorted(targets - set(found)),
+          }, separators=(",", ":")))
+
+          for client_id in sorted(targets):
+              row = found.get(client_id)
+              if row is None:
+                  continue
+              ref = row.get("reference_quote") or {}
+              arrival = row.get("post_completion_quote_proxy") or {}
+              observed = row.get("signal_observed_ns")
+              post_done = row.get("post_completed_ns")
+              ref_age_ms = None if observed is None or ref.get("received_utc_ns") is None else round((observed - ref["received_utc_ns"]) / 1_000_000, 3)
+              arrival_age_ms = None if post_done is None or arrival.get("received_utc_ns") is None else round((post_done - arrival["received_utc_ns"]) / 1_000_000, 3)
+              result = {
+                  "client_order_id": client_id,
+                  "signal_id": row.get("signal_id"),
+                  "signal_observed_utc": row.get("signal_observed_utc"),
+                  "side": row.get("side"),
+                  "lots": row.get("lots"),
+                  "live_limit_price": row.get("live_limit_price"),
+                  "signal_to_post_start_ms": row.get("signal_to_post_start_ms"),
+                  "post_duration_ms": row.get("post_duration_ms"),
+                  "reference_quote": {
+                      "bid": None if ref.get("bid_micro") is None else ref["bid_micro"] / 1_000_000,
+                      "ask": None if ref.get("ask_micro") is None else ref["ask_micro"] / 1_000_000,
+                      "bid_size": ref.get("bid_size"),
+                      "ask_size": ref.get("ask_size"),
+                      "age_before_signal_ms": ref_age_ms,
+                  },
+                  "post_completion_quote_proxy": {
+                      "bid": None if arrival.get("bid_micro") is None else arrival["bid_micro"] / 1_000_000,
+                      "ask": None if arrival.get("ask_micro") is None else arrival["ask_micro"] / 1_000_000,
+                      "bid_size": arrival.get("bid_size"),
+                      "ask_size": arrival.get("ask_size"),
+                      "age_before_post_completion_ms": arrival_age_ms,
+                  },
+                  "quote_timing_note": row.get("quote_timing_note"),
+                  "cap_tests": [{
+                      "cap_pct": cap.get("cap_pct"),
+                      "limit_price": cap.get("limit_price"),
+                      "result": cap.get("status"),
+                      "arrival_executable_price": cap.get("arrival_executable_price"),
+                      "slippage_bps_vs_signal_quote": cap.get("slippage_bps_vs_signal_quote"),
+                      "estimated_taker_fee_usd": cap.get("estimated_taker_fee_usd"),
+                  } for cap in row.get("caps", [])],
+              }
+              print("SHADOW_MATCH", json.dumps(result, separators=(",", ":")))
+
+          capture_start = status.get("capture_start_utc")
+          print("CAPTURE_COVERS_TARGETS", str(bool(capture_start and capture_start <= "2026-12-19T21:08:54")).lower())
+          print("SHADOW_OUTPUT_EXISTS=" + str(shadow_path.is_file()).lower())
+          if (out / "capture.log").is_file():
+              tail = (out / "capture.log").read_text(errors="replace").splitlines()[-12:]
+              for line in tail:
+                  print("CAPTURE_LOG", line[:240])
+          PY
+          live_pid_after="$(systemctl --user show "$live" -p MainPID --value 2>/dev/null || true)"
+          test "$live_pid_after" = "$live_pid_before"
+          echo "LIVE_SERVICE_PID_UNCHANGED=YES"
+          echo "READ_ONLY_SHADOW_AUDIT_COMPLETE; NO_ORDERS_OR_SERVICE_CHANGES"
+          REMOTE
