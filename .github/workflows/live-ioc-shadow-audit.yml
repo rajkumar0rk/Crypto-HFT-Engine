@@ -146,18 +146,20 @@ jobs:
                       "ask_size": ref.get("ask_size"),
                       "age_before_signal_ms": ref_age_ms,
                   },
-                  "post_completion_quote_proxy": {
-                      "bid": None if arrival.get("bid_micro") is None else arrival["bid_micro"] / 1_000_000,
-                      "ask": None if arrival.get("ask_micro") is None else arrival["ask_micro"] / 1_000_000,
-                      "bid_size": arrival.get("bid_size"),
-                      "ask_size": arrival.get("ask_size"),
-                      "age_before_post_completion_ms": arrival_age_ms,
-                  },
+                  "post_start_quote_proxy": row.get("post_start_quote_proxy"),
+                  "estimated_exchange_create_utc": row.get("estimated_exchange_create_utc"),
+                  "estimated_exchange_create_quote_proxy": row.get("estimated_exchange_create_quote_proxy"),
+                  "post_completion_quote_proxy": row.get("post_completion_quote_proxy"),
+                  "exchange_ack_quote_proxy": row.get("exchange_ack_quote_proxy"),
                   "quote_timing_note": row.get("quote_timing_note"),
                   "cap_tests": [{
                       "cap_pct": cap.get("cap_pct"),
                       "limit_price": cap.get("limit_price"),
                       "result": cap.get("status"),
+                      "primary_quote_point": cap.get("primary_quote_point"),
+                      "status_at_post_start": cap.get("status_at_post_start"),
+                      "status_at_estimated_exchange_create": cap.get("status_at_estimated_exchange_create"),
+                      "status_at_post_completion": cap.get("status_at_post_completion"),
                       "arrival_executable_price": cap.get("arrival_executable_price"),
                       "slippage_bps_vs_signal_quote": cap.get("slippage_bps_vs_signal_quote"),
                       "estimated_taker_fee_usd": cap.get("estimated_taker_fee_usd"),
@@ -181,3 +183,5 @@ jobs:
           REMOTE
 
 # Read-only refresh: replay 2026-12-21 IST cancelled IOC orders.
+
+# Include precise quote timestamps and point-in-time IOC simulation statuses.
