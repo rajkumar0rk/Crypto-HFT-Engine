@@ -1,5 +1,13 @@
 name: Deploy read-only Live IOC shadow capture
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/vps/live-ioc-shadow.py'
+      - 'deploy/vps/test-live-ioc-shadow.py'
+      - 'deploy/vps/crypto-hft-engine-live-ioc-shadow.service'
+      - 'deploy/vps/install-live-ioc-shadow.sh'
+      - '.github/workflows/live-ioc-shadow-deploy.yml'
   workflow_dispatch:
     inputs:
       confirm:
@@ -13,13 +21,20 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
-    if: ${{ inputs.confirm == 'INSTALL_READ_ONLY_SHADOW' }}
+    if: ${{ github.event_name == 'push' || inputs.confirm == 'INSTALL_READ_ONLY_SHADOW' }}
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           ref: main
+      - name: Validate shadow recorder and replay calculations
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile deploy/vps/live-ioc-shadow.py deploy/vps/test-live-ioc-shadow.py
+          python3 deploy/vps/test-live-ioc-shadow.py
+
       - name: Upload isolated shadow service files
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -54,7 +69,12 @@ jobs:
           demo_before="$(systemctl --user is-active "$demo" 2>/dev/null || true)"
           test -x "$root/bin/crypto-hft-engine"
           "$root/bin/crypto-hft-engine" 2>&1 | grep -q 'raw-capture'
-          install -d -m 0700 "$root/bin"
+          install -d -m 0700 "$root/bin" "$root/data/live-ioc-shadow" "$root/data/live-ioc-shadow/raw"
+          # Preserve the previous status snapshot, then force a fresh v2 status from the new process.
+          if test -f "$root/data/live-ioc-shadow/status.json"; then
+            cp -p "$root/data/live-ioc-shadow/status.json" "$root/data/live-ioc-shadow/status.pre-compact.json"
+            rm -f "$root/data/live-ioc-shadow/status.json"
+          fi
           install -m 0700 "$HOME/.hft-live-ioc-shadow.py" "$root/bin/live-ioc-shadow.py.new"
           install -m 0600 "$HOME/.hft-live-ioc-shadow.service" "$root/crypto-hft-engine-live-ioc-shadow.service.new"
           bash "$HOME/.hft-install-live-ioc-shadow.sh"
@@ -74,6 +94,9 @@ jobs:
           import json,sys
           s=json.load(open(sys.argv[1]))
           assert s["read_only"] is True and s["orders_enabled"] is False and s["demo_modified"] is False
+          assert s["recording_mode"] == "compact_quotes_no_raw_archive"
+          assert s["state"] in ("running", "paused_for_disk_budget")
+          assert s["caps_ppm"] == [500,750,1000,1500]
           print("SHADOW_STATUS",json.dumps(s,separators=(",",":")))
           PY
           echo "LIVE_SERVICE_UNCHANGED=YES pid=$live_pid_after sha256=$live_hash_after"
