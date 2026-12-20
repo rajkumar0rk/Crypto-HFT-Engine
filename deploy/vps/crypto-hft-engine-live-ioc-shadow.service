@@ -4,7 +4,7 @@ After=network-online.target
 Wants=network-online.target
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/.local/share/crypto-hft-engine/bin/live-ioc-shadow.py --root %h/.local/share/crypto-hft-engine --binary %h/.local/share/crypto-hft-engine/bin/crypto-hft-engine --segment-seconds 1800
+ExecStart=/usr/bin/python3 %h/.local/share/crypto-hft-engine/bin/live-ioc-shadow.py --root %h/.local/share/crypto-hft-engine --binary %h/.local/share/crypto-hft-engine/bin/crypto-hft-engine --segment-seconds 180
 Restart=on-failure
 RestartSec=15
 KillSignal=SIGINT
