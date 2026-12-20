@@ -11,7 +11,6 @@ import argparse
 import collections
 import datetime as dt
 import decimal
-import gzip
 import json
 import os
 import shutil
@@ -27,10 +26,15 @@ CAPS_PPM = (500, 750, 1000, 1500)
 TICK_MICRO = 500_000  # BTCUSD tick size: USD 0.50, represented in micro-USD.
 QUOTE_MAX_AGE_NS = 500_000_000
 ARRIVAL_SETTLE_NS = 100_000_000
-MAX_RAW_SEGMENT_SECONDS = 1800
-MAX_RAW_DIR_BYTES = 1_073_741_824
-MIN_FREE_BYTES = 2_147_483_648
+MAX_RAW_SEGMENT_SECONDS = 180
+MIN_FREE_BYTES = 1_610_612_736  # pause below 1.5 GiB free; never delete existing evidence.
 MAX_QUOTES = 120_000
+ESTIMATED_EXCHANGE_CREATE_OFFSET_NS = 250_000_000
+MAX_SHADOW_FILE_BYTES = 8 * 1024 * 1024
+SHADOW_ROTATIONS = 3
+MAX_CAPTURE_LOG_BYTES = 2 * 1024 * 1024
+CAPTURE_LOG_ROTATIONS = 1
+MAX_MANAGED_OUTPUT_BYTES = 40 * 1024 * 1024
 
 
 def utc(ns: int | None) -> str | None:
@@ -219,44 +223,106 @@ def price_text(micro: int | None) -> str | None:
     return f"{micro // 1_000_000}.{micro % 1_000_000:06d}"
 
 
+def quote_proxy(quote: dict[str, Any] | None, timestamp_ns: int | None) -> dict[str, Any] | None:
+    if quote is None:
+        return None
+    age_ms = None if timestamp_ns is None else round(
+        (timestamp_ns - quote["received_utc_ns"]) / 1_000_000, 3
+    )
+    return {
+        **quote,
+        "received_utc": utc(quote["received_utc_ns"]),
+        "exchange_utc": utc(quote.get("exchange_ns")),
+        "age_before_event_ms": age_ms,
+    }
+
+
+def cap_result(side: str, lots: int, ref: dict[str, Any] | None,
+               arrival_quote: dict[str, Any] | None, cap_ppm: int) -> dict[str, Any]:
+    limit = limit_price_micro(side, ref, cap_ppm) if ref else None
+    status = simulate_top_of_book(side, lots, arrival_quote, limit)
+    execution_micro = None
+    slippage_bps = None
+    fee_usd = None
+    if arrival_quote is not None and ref is not None:
+        execution_micro = arrival_quote["ask_micro"] if side == "buy" else arrival_quote["bid_micro"]
+        reference_micro = ref["ask_micro"] if side == "buy" else ref["bid_micro"]
+        if reference_micro > 0:
+            signed_move = execution_micro - reference_micro if side == "buy" else reference_micro - execution_micro
+            slippage_bps = round(signed_move / reference_micro * 10_000, 4)
+        if status == "top_level_fillable":
+            # BTCUSD contract value is 0.001 BTC; 590 ppm approximates
+            # 0.05% taker commission plus 18% GST, per side.
+            fee = (decimal.Decimal(execution_micro) / decimal.Decimal(1_000_000)
+                   * decimal.Decimal("0.001") * decimal.Decimal(lots)
+                   * decimal.Decimal(590) / decimal.Decimal(1_000_000))
+            fee_usd = format(fee, "f")
+    return {
+        "cap_ppm": cap_ppm,
+        "cap_pct": cap_ppm / 10_000,
+        "limit_price": price_text(limit),
+        "status": status,
+        "arrival_executable_price": price_text(execution_micro) if status == "top_level_fillable" else None,
+        "slippage_bps_vs_signal_quote": slippage_bps,
+        "estimated_taker_fee_usd": fee_usd,
+        "fee_assumption_ppm_per_side": 590,
+    }
+
+
 def make_shadow(signal: dict[str, Any], quotes: collections.deque) -> dict[str, Any]:
     observed = signal["signal_observed_ns"]
-    arrival = signal.get("post_completed_ns") or signal.get("exchange_ack_ns")
+    post_started = signal.get("post_started_ns")
+    post_completed = signal.get("post_completed_ns")
+    post_ack = signal.get("exchange_ack_ns")
+
+    # Keep three distinct quote observations. The estimated exchange-create
+    # point is a proxy (POST start + 250 ms), not an exchange receive timestamp.
     ref = nearest_quote(quotes, observed)
-    at_arrival = nearest_quote(quotes, arrival) if arrival else None
+    at_post_start = nearest_quote(quotes, post_started) if post_started else None
+    estimated_create_ns = (
+        post_started + ESTIMATED_EXCHANGE_CREATE_OFFSET_NS
+        if post_started else None
+    )
+    at_estimated_create = nearest_quote(quotes, estimated_create_ns) if estimated_create_ns else None
+    at_post_completed = nearest_quote(quotes, post_completed) if post_completed else None
+    at_ack = nearest_quote(quotes, post_ack) if post_ack else None
+
+    # Prefer the estimated exchange-create proxy. Do not use a slow HTTP
+    # response timestamp as the primary execution quote when POST-start exists.
+    primary_quote = at_estimated_create or at_post_start or at_ack or at_post_completed
+    primary_event_ns = (
+        estimated_create_ns if at_estimated_create is not None else
+        post_started if at_post_start is not None else
+        post_ack if at_ack is not None else post_completed
+    )
+
     side, lots = signal["side"], signal["lots"]
     caps = []
     for cap in CAPS_PPM:
-        limit = limit_price_micro(side, ref, cap) if ref else None
-        status = simulate_top_of_book(side, lots, at_arrival, limit)
-        execution_micro = None
-        slippage_bps = None
-        fee_usd = None
-        if at_arrival is not None and ref is not None:
-            execution_micro = at_arrival["ask_micro"] if side == "buy" else at_arrival["bid_micro"]
-            reference_micro = ref["ask_micro"] if side == "buy" else ref["bid_micro"]
-            if reference_micro > 0:
-                signed_move = execution_micro - reference_micro if side == "buy" else reference_micro - execution_micro
-                slippage_bps = round(signed_move / reference_micro * 10_000, 4)
-            if status == "top_level_fillable":
-                # BTCUSD contract value is 0.001 BTC; 590 ppm approximates
-                # 0.05% taker commission plus 18% GST, per side.
-                fee = (decimal.Decimal(execution_micro) / decimal.Decimal(1_000_000)
-                       * decimal.Decimal("0.001") * decimal.Decimal(lots)
-                       * decimal.Decimal(590) / decimal.Decimal(1_000_000))
-                fee_usd = format(fee, "f")
-        caps.append({
-            "cap_ppm": cap,
-            "cap_pct": cap / 10_000,
-            "limit_price": price_text(limit),
-            "status": status,
-            "arrival_executable_price": price_text(execution_micro) if status == "top_level_fillable" else None,
-            "slippage_bps_vs_signal_quote": slippage_bps,
-            "estimated_taker_fee_usd": fee_usd,
-            "fee_assumption_ppm_per_side": 590,
-        })
+        result = cap_result(side, lots, ref, primary_quote, cap)
+        result["status_at_post_start"] = (
+            simulate_top_of_book(side, lots, at_post_start,
+                                 limit_price_micro(side, ref, cap) if ref else None)
+        )
+        result["status_at_estimated_exchange_create"] = (
+            simulate_top_of_book(side, lots, at_estimated_create,
+                                 limit_price_micro(side, ref, cap) if ref else None)
+        )
+        result["status_at_post_completion"] = (
+            simulate_top_of_book(side, lots, at_post_completed,
+                                 limit_price_micro(side, ref, cap) if ref else None)
+        )
+        result["primary_quote_point"] = (
+            "estimated_exchange_create" if at_estimated_create is not None else
+            "post_start" if at_post_start is not None else
+            "exchange_ack" if at_ack is not None else
+            "post_completion" if at_post_completed is not None else
+            "unavailable"
+        )
+        caps.append(result)
+
     return {
-        "schema": "live-ioc-shadow-v1",
+        "schema": "live-ioc-shadow-v2",
         "recorded_at_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "signal_id": signal["signal_id"],
         "client_order_id": signal["client_order_id"],
@@ -265,17 +331,30 @@ def make_shadow(signal: dict[str, Any], quotes: collections.deque) -> dict[str, 
         "signal_observed_ns": observed,
         "signal_observed_utc": utc(observed),
         "admitted_ns": signal.get("admitted_ns"),
-        "post_started_ns": signal.get("post_started_ns"),
-        "post_completed_ns": signal.get("post_completed_ns"),
-        "post_completed_utc": utc(signal.get("post_completed_ns")),
-        "signal_to_post_start_ms": None if not signal.get("post_started_ns") else
-            round((signal["post_started_ns"] - observed) / 1_000_000, 3),
-        "post_duration_ms": None if not signal.get("post_started_ns") or not signal.get("post_completed_ns") else
-            round((signal["post_completed_ns"] - signal["post_started_ns"]) / 1_000_000, 3),
+        "post_started_ns": post_started,
+        "post_completed_ns": post_completed,
+        "exchange_ack_ns": post_ack,
+        "post_completed_utc": utc(post_completed),
+        "estimated_exchange_create_ns": estimated_create_ns,
+        "estimated_exchange_create_utc": utc(estimated_create_ns),
+        "estimated_exchange_create_offset_ms": (
+            ESTIMATED_EXCHANGE_CREATE_OFFSET_NS / 1_000_000
+        ),
+        "signal_to_post_start_ms": None if not post_started else
+            round((post_started - observed) / 1_000_000, 3),
+        "post_duration_ms": None if not post_started or not post_completed else
+            round((post_completed - post_started) / 1_000_000, 3),
         "live_limit_price": signal.get("live_limit_price"),
-        "reference_quote": ref,
-        "post_completion_quote_proxy": at_arrival,
-        "quote_timing_note": "post_completed_ns is local HTTP completion, not a measured exchange receive timestamp",
+        "reference_quote": quote_proxy(ref, observed),
+        "post_start_quote_proxy": quote_proxy(at_post_start, post_started),
+        "estimated_exchange_create_quote_proxy": quote_proxy(at_estimated_create, estimated_create_ns),
+        "post_completion_quote_proxy": quote_proxy(at_post_completed, post_completed),
+        "exchange_ack_quote_proxy": quote_proxy(at_ack, post_ack),
+        "quote_timing_note": (
+            "estimated_exchange_create is post_started_ns + 250 ms; it is a local "
+            "analysis proxy, not a measured exchange receive timestamp. "
+            "post_completion is recorded separately because HTTP response latency can be delayed."
+        ),
         "execution_model": "top_of_book_only; deeper levels are not inferred",
         "fee_model_note": "estimated 590 ppm per side incl GST; verify account fee tier; no net PnL until paired exit",
         "caps": caps,
@@ -286,6 +365,48 @@ def atomic_json(path: Path, obj: dict[str, Any]) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(obj, separators=(",", ":"), sort_keys=True))
     os.replace(tmp, path)
+
+
+def rotate_bounded(path: Path, max_bytes: int, rotations: int) -> None:
+    if not path.is_file() or path.stat().st_size < max_bytes:
+        return
+    for index in range(rotations - 1, 0, -1):
+        src = path.with_name(path.name + f".{index}")
+        dst = path.with_name(path.name + f".{index + 1}")
+        if src.exists():
+            if dst.exists():
+                dst.unlink()
+            os.replace(src, dst)
+    if rotations > 0:
+        first = path.with_name(path.name + ".1")
+        if first.exists():
+            first.unlink()
+        os.replace(path, first)
+    else:
+        path.unlink()
+
+
+def managed_output_bytes(out_dir: Path) -> int:
+    # Historical *.raw.gz archives are deliberately excluded and preserved.
+    total = 0
+    for name in ("shadow.jsonl", "capture.log", "status.json"):
+        p = out_dir / name
+        if p.is_file():
+            total += p.stat().st_size
+        for index in range(1, 5):
+            rotated = out_dir / f"{name}.{index}"
+            if rotated.is_file():
+                total += rotated.stat().st_size
+    return total
+
+
+def append_shadow(path: Path, record: dict[str, Any]) -> None:
+    rotate_bounded(path, MAX_SHADOW_FILE_BYTES, SHADOW_ROTATIONS)
+    encoded = json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n"
+    with path.open("a", encoding="utf-8") as f:
+        f.write(encoded)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def run(args: argparse.Namespace) -> int:
@@ -300,6 +421,7 @@ def run(args: argparse.Namespace) -> int:
         raise RuntimeError("existing crypto-hft-engine binary missing or not executable")
     if not state_dir.is_dir():
         raise RuntimeError("Live order journal directory missing; refusing to start blind")
+
     capture_start_ns = time.time_ns()
     quotes: collections.deque = collections.deque()
     seen: dict[str, dict[str, Any]] = {}
@@ -307,122 +429,162 @@ def run(args: argparse.Namespace) -> int:
     scanned_state_files: set[str] = set()
     output = out_dir / "shadow.jsonl"
     status_path = out_dir / "status.json"
-    capture_log = (out_dir / "capture.log").open("a", buffering=1)
-    stopped_for_budget = False
+    capture_log_path = out_dir / "capture.log"
     stop_requested = False
-    print("LIVE_IOC_SHADOW_STARTED read_only=true live_orders=false demo_changes=false", flush=True)
+    paused_for_disk = False
+    raw_path: Path | None = None
+    print("LIVE_IOC_SHADOW_STARTED read_only=true live_orders=false demo_changes=false archive_mode=compact_quotes", flush=True)
+
     try:
-        while True:
+        while not stop_requested:
             usage = shutil.disk_usage(out_dir)
-            current_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
-            if usage.free < MIN_FREE_BYTES or current_bytes >= MAX_RAW_DIR_BYTES:
-                stopped_for_budget = True
-                break
+            if usage.free < MIN_FREE_BYTES:
+                atomic_json(status_path, {
+                    "state": "paused_for_disk_budget",
+                    "read_only": True, "orders_enabled": False, "demo_modified": False,
+                    "capture_start_utc": utc(capture_start_ns),
+                    "signals_seen": len(seen), "signals_evaluated": len(completed),
+                    "quotes_buffered": len(quotes), "last_quote_received_utc": utc(quotes[-1]["received_utc_ns"]) if quotes else None,
+                    "caps_ppm": list(CAPS_PPM), "recording_mode": "compact_quotes_no_raw_archive",
+                    "managed_output_bytes": managed_output_bytes(out_dir),
+                    "disk_free_bytes": usage.free,
+                    "errors": ["free_disk_below_1_5_gib; retrying_in_30s"],
+                })
+                time.sleep(30)
+                continue
+
+            rotate_bounded(capture_log_path, MAX_CAPTURE_LOG_BYTES, CAPTURE_LOG_ROTATIONS)
             stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
             raw_path = raw_dir / f"market-{stamp}-{os.getpid()}.raw"
-            proc = subprocess.Popen([str(args.binary), "raw-capture", str(raw_path),
-                                     str(min(args.segment_seconds, MAX_RAW_SEGMENT_SECONDS))],
-                                    stdout=capture_log, stderr=subprocess.STDOUT)
             errors: list[str] = []
             stop = threading.Event()
-            reader = threading.Thread(target=raw_tail, args=(raw_path, proc, quotes, stop, errors), daemon=True)
-            reader.start()
+            proc: subprocess.Popen | None = None
+            reader: threading.Thread | None = None
+            paused_for_disk = False
             segment_started = time.monotonic()
-            last_scan = 0.0
-            last_status = 0.0
-            last_budget_check = 0.0
-            emitted = 0
             try:
-                while proc.poll() is None:
-                    now_mono = time.monotonic()
-                    if now_mono - last_budget_check >= 10.0:
-                        usage = shutil.disk_usage(out_dir)
-                        current_bytes = sum(p.stat().st_size for p in out_dir.rglob("*") if p.is_file())
-                        if usage.free < MIN_FREE_BYTES or current_bytes >= MAX_RAW_DIR_BYTES:
-                            stopped_for_budget = True
-                            proc.send_signal(signal.SIGINT)
-                            break
-                        last_budget_check = now_mono
-                    if now_mono - last_scan >= 0.20:
-                        state_intents(state_dir, capture_start_ns, seen, scanned_state_files)
-                        last_scan = now_mono
-                    for sid, signal_row in list(seen.items()):
-                        if sid in completed:
-                            continue
-                        post_done = signal_row.get("post_completed_ns")
-                        if post_done is None:
-                            continue
-                        if quotes and quotes[-1]["received_utc_ns"] < post_done + ARRIVAL_SETTLE_NS:
-                            if now_mono - segment_started < args.segment_seconds + 10:
+                with capture_log_path.open("a", buffering=1) as capture_log:
+                    proc = subprocess.Popen(
+                        [str(args.binary), "raw-capture", str(raw_path),
+                         str(min(args.segment_seconds, MAX_RAW_SEGMENT_SECONDS))],
+                        stdout=capture_log, stderr=subprocess.STDOUT
+                    )
+                    reader = threading.Thread(
+                        target=raw_tail, args=(raw_path, proc, quotes, stop, errors), daemon=True
+                    )
+                    reader.start()
+                    last_scan = 0.0
+                    last_status = 0.0
+                    last_budget_check = 0.0
+
+                    while proc.poll() is None:
+                        now_mono = time.monotonic()
+                        if now_mono - last_budget_check >= 5.0:
+                            usage = shutil.disk_usage(out_dir)
+                            output_bytes = managed_output_bytes(out_dir)
+                            if usage.free < MIN_FREE_BYTES:
+                                paused_for_disk = True
+                                proc.send_signal(signal.SIGINT)
+                                break
+                            if output_bytes > MAX_MANAGED_OUTPUT_BYTES:
+                                rotate_bounded(output, MAX_SHADOW_FILE_BYTES, SHADOW_ROTATIONS)
+                                rotate_bounded(capture_log_path, MAX_CAPTURE_LOG_BYTES, CAPTURE_LOG_ROTATIONS)
+                            last_budget_check = now_mono
+
+                        if now_mono - last_scan >= 0.20:
+                            state_intents(state_dir, capture_start_ns, seen, scanned_state_files)
+                            last_scan = now_mono
+
+                        for sid, signal_row in list(seen.items()):
+                            if sid in completed:
                                 continue
-                        record = make_shadow(signal_row, quotes)
-                        with output.open("a", encoding="utf-8") as f:
-                            f.write(json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n")
-                            f.flush()
-                            os.fsync(f.fileno())
-                        completed.add(sid)
-                        emitted += 1
-                    if now_mono - last_status >= 1.0:
-                        atomic_json(status_path, {
-                            "state": "running", "read_only": True, "orders_enabled": False,
-                            "demo_modified": False, "capture_start_utc": utc(capture_start_ns),
-                            "signals_seen": len(seen), "signals_evaluated": len(completed),
-                            "quotes_buffered": len(quotes), "caps_ppm": list(CAPS_PPM),
-                            "raw_directory_bytes": current_bytes, "disk_free_bytes": usage.free,
-                            "errors": errors[-10:],
-                        })
-                        last_status = now_mono
-                    time.sleep(0.05)
+                            post_started = signal_row.get("post_started_ns")
+                            post_done = signal_row.get("post_completed_ns")
+                            if post_done is None:
+                                continue
+                            settle_target = (
+                                post_started + ESTIMATED_EXCHANGE_CREATE_OFFSET_NS + ARRIVAL_SETTLE_NS
+                                if post_started else post_done + ARRIVAL_SETTLE_NS
+                            )
+                            if quotes and quotes[-1]["received_utc_ns"] < settle_target:
+                                if now_mono - segment_started < args.segment_seconds + 10:
+                                    continue
+                            append_shadow(output, make_shadow(signal_row, quotes))
+                            completed.add(sid)
+
+                        if now_mono - last_status >= 1.0:
+                            usage = shutil.disk_usage(out_dir)
+                            atomic_json(status_path, {
+                                "state": "running", "read_only": True, "orders_enabled": False,
+                                "demo_modified": False, "capture_start_utc": utc(capture_start_ns),
+                                "signals_seen": len(seen), "signals_evaluated": len(completed),
+                                "quotes_buffered": len(quotes),
+                                "last_quote_received_utc": utc(quotes[-1]["received_utc_ns"]) if quotes else None,
+                                "caps_ppm": list(CAPS_PPM),
+                                "recording_mode": "compact_quotes_no_raw_archive",
+                                "active_raw_segment_bytes": raw_path.stat().st_size if raw_path.exists() else 0,
+                                "managed_output_bytes": managed_output_bytes(out_dir),
+                                "disk_free_bytes": usage.free,
+                                "errors": errors[-10:],
+                            })
+                            last_status = now_mono
+                        time.sleep(0.05)
+
             except KeyboardInterrupt:
                 stop_requested = True
-                proc.send_signal(signal.SIGINT)
+                if proc is not None and proc.poll() is None:
+                    proc.send_signal(signal.SIGINT)
             finally:
-                try:
-                    proc.wait(timeout=35)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
+                if proc is not None:
+                    try:
+                        proc.wait(timeout=35)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=5)
                 stop.set()
-                reader.join(timeout=5)
+                if reader is not None:
+                    reader.join(timeout=5)
+
             state_intents(state_dir, capture_start_ns, seen, scanned_state_files)
             for sid, signal_row in list(seen.items()):
                 if sid in completed or signal_row.get("post_completed_ns") is None:
                     continue
-                record = make_shadow(signal_row, quotes)
-                with output.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(record, separators=(",", ":"), sort_keys=True) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
+                append_shadow(output, make_shadow(signal_row, quotes))
                 completed.add(sid)
-            if raw_path.exists() and raw_path.stat().st_size > 16:
-                compressed = raw_path.with_suffix(raw_path.suffix + ".gz")
-                tmp = compressed.with_suffix(compressed.suffix + ".tmp")
-                with raw_path.open("rb") as src, tmp.open("wb") as packed:
-                    with gzip.GzipFile(fileobj=packed, mode="wb", compresslevel=3, mtime=0) as dst:
-                        shutil.copyfileobj(src, dst, length=1024 * 1024)
-                os.replace(tmp, compressed)
+
+            # Raw multi-venue frames are temporary transport input only.
+            # Keep compact decoded BTC quote snapshots and replay results; do not
+            # archive the large multi-feed raw segment on disk.
+            if raw_path is not None and raw_path.exists():
                 raw_path.unlink()
-            elif raw_path.exists():
-                raw_path.unlink()
+
+            usage = shutil.disk_usage(out_dir)
             atomic_json(status_path, {
-                "state": "stopped_for_disk_budget" if stopped_for_budget else "segment_rotated",
+                "state": "paused_for_disk_budget" if paused_for_disk else "running",
                 "read_only": True, "orders_enabled": False, "demo_modified": False,
                 "capture_start_utc": utc(capture_start_ns),
                 "signals_seen": len(seen), "signals_evaluated": len(completed),
-                "quotes_buffered": len(quotes), "caps_ppm": list(CAPS_PPM),
+                "quotes_buffered": len(quotes),
+                "last_quote_received_utc": utc(quotes[-1]["received_utc_ns"]) if quotes else None,
+                "caps_ppm": list(CAPS_PPM),
+                "recording_mode": "compact_quotes_no_raw_archive",
+                "managed_output_bytes": managed_output_bytes(out_dir),
+                "disk_free_bytes": usage.free,
                 "errors": errors[-10:],
             })
-            if stopped_for_budget:
-                print("LIVE_IOC_SHADOW_STOPPED disk_budget_guard=true", flush=True)
-                break
-            if stop_requested:
-                print("LIVE_IOC_SHADOW_STOPPED graceful_signal=true", flush=True)
-                break
-            if proc.returncode not in (0, -signal.SIGINT):
+
+            if paused_for_disk:
+                time.sleep(30)
+                continue
+            if proc is not None and proc.returncode not in (0, -signal.SIGINT):
                 print(f"RAW_CAPTURE_SEGMENT_EXIT={proc.returncode}; rotating and retrying", flush=True)
-            time.sleep(1)
+            if not stop_requested:
+                time.sleep(1)
+
     finally:
-        capture_log.close()
+        if raw_path is not None and raw_path.exists():
+            raw_path.unlink()
+
     return 0
 
 
@@ -433,7 +595,7 @@ def main() -> int:
     parser.add_argument("--segment-seconds", type=int, default=MAX_RAW_SEGMENT_SECONDS)
     args = parser.parse_args()
     if args.segment_seconds < 60 or args.segment_seconds > MAX_RAW_SEGMENT_SECONDS:
-        parser.error("segment-seconds must be 60..1800")
+        parser.error(f"segment-seconds must be 60..{MAX_RAW_SEGMENT_SECONDS}")
     try:
         return run(args)
     except Exception as e:
