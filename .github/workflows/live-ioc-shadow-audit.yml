@@ -78,8 +78,9 @@ jobs:
                   k: status.get(k) for k in (
                       "state", "read_only", "orders_enabled", "demo_modified",
                       "capture_start_utc", "signals_seen", "signals_evaluated",
-                      "quotes_buffered", "caps_ppm", "raw_directory_bytes",
-                      "disk_free_bytes", "errors"
+                      "quotes_buffered", "last_quote_received_utc", "caps_ppm",
+                      "recording_mode", "active_raw_segment_bytes",
+                      "managed_output_bytes", "disk_free_bytes", "errors"
                   )
               }, separators=(",", ":")))
           else:
@@ -96,10 +97,13 @@ jobs:
               "newest_mtime_utc": dt.datetime.fromtimestamp(max((p.stat().st_mtime for p in raw_files), default=0), dt.timezone.utc).isoformat() if raw_files else None,
           }, separators=(",", ":")))
 
-          shadow_path = out / "shadow.jsonl"
+          shadow_paths = sorted(
+              p for p in out.glob("shadow.jsonl*")
+              if p.is_file() and not p.is_symlink()
+          )
           found = {}
           total_rows = 0
-          if shadow_path.is_file() and not shadow_path.is_symlink():
+          for shadow_path in shadow_paths:
               with shadow_path.open("r", encoding="utf-8") as f:
                   for line in f:
                       total_rows += 1
@@ -163,7 +167,8 @@ jobs:
 
           capture_start = status.get("capture_start_utc")
           print("CAPTURE_COVERS_TARGETS", str(bool(capture_start and capture_start <= "2026-12-19T21:08:54")).lower())
-          print("SHADOW_OUTPUT_EXISTS=" + str(shadow_path.is_file()).lower())
+          print("SHADOW_OUTPUT_EXISTS=" + str(bool(shadow_paths)).lower())
+          print("SHADOW_OUTPUT_FILES", json.dumps([p.name for p in shadow_paths]))
           if (out / "capture.log").is_file():
               tail = (out / "capture.log").read_text(errors="replace").splitlines()[-12:]
               for line in tail:
