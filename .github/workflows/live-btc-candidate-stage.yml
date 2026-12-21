@@ -1,9 +1,6 @@
 name: Deploy BTC production binary (no restart)
 # Live-only latency candidate: isolated order pool, POST stage timing and REST reconciliation wake hints.
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/live-btc-candidate-stage.yml', 'src/live_btc_owner.rs', 'src/demo_order.rs', 'src/live_btc.rs', 'src/live_btc_private.rs', 'src/signal_ipc.rs', 'src/leadlag.rs', 'src/leadlag_trace.rs', 'src/lib.rs']
   workflow_dispatch:
 permissions:
   contents: read
