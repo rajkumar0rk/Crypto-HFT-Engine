@@ -209,12 +209,12 @@ pub fn flat_seed(manifest:&Value)->Option<[Lane;2]>{
     }
     #[test]fn percent_variant_has_own_zero_seed_and_restart_ledger(){
         let d=std::env::temp_dir().join(format!("paper-2222-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
-        let mut s=Shadow::open_percent(&d,2222).unwrap();assert!(!s.authoritative());
+        let mut s=Shadow::open_percent(&d,1667).unwrap();assert!(!s.authoritative());
         fs::write(d.join("active"),b"paper-only").unwrap();s.refresh_activation();
         assert!(s.authoritative());assert_eq!(s.runtime.paper,[Lane::default();2]);
         let before=s.runtime.paper;s.runtime.paper[1].halted=true;s.persist(before,1,None);drop(s);
-        let s=Shadow::open_percent(&d,2222).unwrap();assert!(s.authoritative());assert!(s.runtime.paper[1].halted);
-        assert!(!s.runtime.paper[0].halted);assert_eq!(s.report(1)["entry_gap_pct"],json!(0.2222));
+        let s=Shadow::open_percent(&d,1667).unwrap();assert!(s.authoritative());assert!(s.runtime.paper[1].halted);
+        assert!(!s.runtime.paper[0].halted);assert_eq!(s.report(1)["entry_gap_pct"],json!(0.1667));
         drop(s);fs::remove_dir_all(d).unwrap();
     }
     #[test]fn authoritative_seed_restart(){
