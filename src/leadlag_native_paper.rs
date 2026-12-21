@@ -179,7 +179,7 @@ impl Shadow{
                 "funding_fresh":e.rate.is_some_and(|f|f.at<=now&&now-f.at<=300*SEC&&f.due>now),
                 "terms_fresh":e.terms.is_some_and(|t|t.at<=now&&now-t.at<=600*SEC)})
         }).collect::<Vec<_>>();
-        json!({"strategy":self.gap_ppm.map(|gap|format!("leadlag-b-{gap}-paper")).unwrap_or_else(||"leadlag-b-original".into()),"entry_gap_ppm":self.gap_ppm,"entry_gap_pct":self.gap_ppm.map(|g|g as f64/10000.0),"exit_gap_pct":self.gap_ppm.map(|g|g as f64/40000.0),"lots_per_asset":5,"initial_capital_usd_per_asset":100,"leverage":10,"mode":if self.authoritative(){"native_paper"}else if self.journal.is_some(){"native_paper_staged"}else{"native_paper_shadow"},"authoritative":self.authoritative(),"journal_failed":self.failed,"orders_enabled":false,"assets":rows})
+        json!({"strategy":self.gap_ppm.map(|gap|format!("leadlag-b-{gap}-paper")).unwrap_or_else(||"leadlag-b-original".into()),"entry_gap_ppm":self.gap_ppm,"entry_gap_pct":self.gap_ppm.map(|g|g as f64/10000.0),"exit_gap_pct":self.gap_ppm.map(|g|g as f64/40000.0),"lots_per_asset":1,"initial_capital_usd_per_asset":10,"leverage":10,"mode":if self.authoritative(){"native_paper"}else if self.journal.is_some(){"native_paper_staged"}else{"native_paper_shadow"},"authoritative":self.authoritative(),"journal_failed":self.failed,"orders_enabled":false,"assets":rows})
     }
 }
 /// Validate a flat staged import. Existing paper balances are independent;
