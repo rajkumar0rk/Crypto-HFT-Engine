@@ -41,7 +41,7 @@ jobs:
           collector=crypto-hft-engine-collector.service
           binary="$root/bin/live-btc-execution"
           snapshot="$root/public/live-btc.json"
-          commit=5b2bc4d0e56dd5003f670b569a91023a913f099d
+          commit=3aa2e23fb10fce4adbc51b0dff088bc6c2d6d800
           candidate="$root/staged-live-btc/$commit"
           test -f "$candidate/live-btc-execution"
           test "$(cat "$candidate/COMMIT")" = "$commit"
@@ -79,6 +79,8 @@ jobs:
           assert s.get("restart_recovery_verified") is True
           assert s.get("restart_recovery_checks",0)>=3
           assert s.get("orders_enabled") is True
+          assert s.get("signal_fresh") is True, "Live feed/signal is stale before restart"
+          assert s.get("entry_gap_ppm")==1667 and s.get("exit_gap_quarter_ppm")==1667
           assert s.get("owned_lots")==0, "local journal reports an open position"
           assert s.get("pending") is False, "pending order exists"
           assert s.get("deferred_accounting")==0, "deferred accounting remains"
@@ -126,7 +128,7 @@ jobs:
                           print("ACCOUNT_VERIFICATION_FAILURE="+str(failure))
                           failed=True
                           break
-                      if s.get("account_preflight_verified") is True and s.get("restart_recovery_verified") is True and s.get("orders_enabled") is True and s.get("order_pool_warmed") is True and s.get("state")=="waiting_for_signal":
+                      if s.get("account_preflight_verified") is True and s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3 and s.get("orders_enabled") is True and s.get("order_pool_warmed") is True and s.get("signal_fresh") is True and s.get("state")=="waiting_for_signal":
                           ready=True
                           break
               except (OSError,ValueError,KeyError,json.JSONDecodeError):
@@ -146,6 +148,9 @@ jobs:
                     "entry_gap_ppm","exit_gap_quarter_ppm"):
               print(k.upper()+"="+str(last.get(k,"missing")))
           print("POST_RESTART_SNAPSHOT_AGE_MS="+str(round(time.time()*1000-float(last["updated_ms"]))))
+          assert last.get("restart_recovery_checks",0)>=3, "restart recovery has not completed three checks"
+          assert last.get("signal_fresh") is True, "Live signal feed is not fresh"
+          assert last.get("orders_enabled") is True and last.get("owned_lots")==0 and last.get("pending") is False
           if ready:
               print("LIVE_BTC_DEPLOYED_AND_READY=YES")
           elif failed:
