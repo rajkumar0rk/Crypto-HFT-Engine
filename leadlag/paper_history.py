@@ -11,7 +11,9 @@ def readonly(path):
     return sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.5)
 
 def native_trade(seq,asset,t):
-    return dict(id="native-"+str(seq),asset=asset,side=1 if t["side"]=="Long" else -1,lots=5,quantity=.005 if asset=="BTC" else .05,
+    # Native cutover paper uses one Delta contract per asset. Legacy SQLite
+    # rows retain their historical five-lot quantities in refresh().
+    return dict(id="native-"+str(seq),asset=asset,side=1 if t["side"]=="Long" else -1,lots=1,quantity=.001 if asset=="BTC" else .01,
         entry_at=t["entry_at"]/1e9,exit_at=t["exit_at"]/1e9,entry=t["entry"]/1e6,exit=t["exit"]/1e6,
         gross_usd=t["gross_micro"]/1e6,entry_fee_usd=None,exit_fee_usd=None,fees_usd=t["fees_micro"]/1e6,
         funding_usd=None if t["funding_micro"] is None else t["funding_micro"]/1e6,net_usd=None if t["net_micro"] is None else t["net_micro"]/1e6,
