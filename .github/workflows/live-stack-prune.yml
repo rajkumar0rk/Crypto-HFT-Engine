@@ -1,5 +1,8 @@
 name: Keep only Live BTC and matching BTC paper
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-stack-prune.yml']
   workflow_dispatch:
 permissions: {}
 concurrency:
