@@ -19,6 +19,13 @@ pub(crate) struct Frame { pub source:u8, pub at:u64, pub bytes:Vec<u8> }
 pub(crate) fn spawn_sources(start:Arc<Instant>,tx:mpsc::Sender<Frame>)->JoinSet<Result<(),String>>{
     let mut tasks=JoinSet::new();for s in SOURCES{tasks.spawn(source(s,start.clone(),tx.clone()));}tasks
 }
+pub(crate) fn spawn_live_sources(start:Arc<Instant>,tx:mpsc::Sender<Frame>)->JoinSet<Result<(),String>>{
+    const LIVE_SOURCES:[Source;2]=[
+        Source{id:0,url:"wss://public-socket.india.delta.exchange",sub:Some(r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD"]},{"name":"funding_rate","symbols":["BTCUSD"]}]}}"#)},
+        Source{id:1,url:"wss://fstream.binance.com/public/stream?streams=btcusdt@bookTicker",sub:None},
+    ];
+    let mut tasks=JoinSet::new();for s in LIVE_SOURCES{tasks.spawn(source(s,start.clone(),tx.clone()));}tasks
+}
 async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),String> {
     let mut delay=1;
     loop {
@@ -37,7 +44,11 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
             if ok {
                 loop {
                     // Reserve before reading; timestamp and enqueue synchronously on the one runtime thread.
-                    let permit=tokio::time::timeout(Duration::from_secs(2),tx.reserve()).await.map_err(|_|"raw ingress backpressure exceeded 2s")?.map_err(|e|format!("raw queue: {e}"))?;
+                    let permit=match tokio::time::timeout(Duration::from_secs(2),tx.reserve()).await{
+                        Ok(Ok(permit))=>permit,
+                        Ok(Err(e))=>return Err(format!("raw queue closed: {e}")),
+                        Err(_)=>{eprintln!("raw source {} ingress backpressure; reconnecting without terminating collector",s.id);break;}
+                    };
                     tokio::select! {
                         m=ws.next()=>{
                             let at=feed::ns(&start);
@@ -67,8 +78,11 @@ async fn source(s:Source,start:Arc<Instant>,tx:mpsc::Sender<Frame>)->Result<(),S
             }
         }
         // Zero-length frame is an explicit connection boundary; never bridge depth gaps.
-        let permit=tokio::time::timeout(Duration::from_secs(2),tx.reserve()).await.map_err(|_|"raw gap backpressure exceeded 2s")?.map_err(|e|format!("raw gap queue: {e}"))?;
-        permit.send(Frame{source:s.id,at:feed::ns(&start),bytes:Vec::new()});
+        match tokio::time::timeout(Duration::from_secs(2),tx.reserve()).await{
+            Ok(Ok(permit))=>permit.send(Frame{source:s.id,at:feed::ns(&start),bytes:Vec::new()}),
+            Ok(Err(e))=>return Err(format!("raw gap queue closed: {e}")),
+            Err(_)=>eprintln!("raw source {} gap marker deferred after backpressure",s.id),
+        }
         tokio::time::sleep(Duration::from_secs(delay)).await;
         delay=(delay*2).min(30);
     }
