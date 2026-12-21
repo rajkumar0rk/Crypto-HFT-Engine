@@ -3,8 +3,8 @@
 use crate::{Quote,Side,leadlag::{Action,Asset,Signal,MAX_AGE_NS}};
 use serde::{Deserialize,Serialize};
 const SEC:u64=1_000_000_000;
-const CAPITAL:i128=100_000_000;
-const LOT_DEPTH:i64=500_000_000;
+const CAPITAL:i128=10_000_000;
+const LOT_DEPTH:i64=100_000_000;
 #[derive(Clone,Copy,Debug)]
 pub struct Terms{pub at:u64,pub taker_gst_ppm:u32,pub maintenance_ppm:u32,pub initial_ppm:u32,pub max_notional_micro:i64}
 #[derive(Clone,Copy,Debug)]
@@ -36,7 +36,7 @@ impl Default for Lane{
     fn default()->Self{Self{cash_micro:Some(CAPITAL),position:None,entries:0,closed:0,wins:0,known_net_micro:0,unknown_trades:0,missing_funding:0,halted:false,last_ns:0}}
 }
 fn recent(t:u64,now:u64,age:u64)->bool{t<=now&&now-t<=age}
-fn notional(asset:Asset,price:i64)->i128{let divisor=match asset{Asset::Btc=>200,Asset::Eth=>20};price as i128/divisor}
+fn notional(asset:Asset,price:i64)->i128{let divisor=match asset{Asset::Btc=>1000,Asset::Eth=>100};price as i128/divisor}
 fn fee(asset:Asset,price:i64,ppm:u32)->i128{(notional(asset,price)*ppm as i128+999_999)/1_000_000}
 fn signed(side:Side)->i128{if side==Side::Long{1}else{-1}}
 fn fill(q:Quote,side:Side,now:u64)->Option<i64>{
@@ -175,7 +175,7 @@ impl Lane{
         assert_eq!(l.entries,1);
         let t=2*SEC;let d=q(50_201_000_000,50_202_000_000,t);let s=Signal::new(Asset::Btc,d,d,t).unwrap();
         let result=l.step(Asset::Btc,t,Some(s),Some(d),Some(terms(t)),Some(funding(t)),Some(Mark{at:t,price:d.bid})).unwrap();
-        assert_eq!(result.gross_micro,1_000_000);assert!(result.fees_micro>290_000);assert_eq!(l.cash_micro,Some(CAPITAL+result.net_micro.unwrap()));
+        assert_eq!(result.gross_micro,201_000);assert!(result.fees_micro>29_000);assert_eq!(l.cash_micro,Some(CAPITAL+result.net_micro.unwrap()));
     }
     #[test]fn unknown_funding_never_zero(){
         let mut l=Lane::default();open(&mut l,SEC);
