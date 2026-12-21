@@ -1,6 +1,7 @@
 //! Read-only Demo market data. The endpoint is hardcoded and is independent
 //! of the production collector. This module cannot submit exchange orders.
-use crate::{Quote,leadlag::{Asset,MAX_AGE_NS,decode_l1},demo_order::DemoQuote};
+use crate::{Quote,leadlag::{Asset,decode_l1},demo_order::DemoQuote};
+const MAX_AGE_NS:u64=2_000_000_000;
 use serde_json::{json,Value};
 pub const DEMO_PUBLIC:&str="wss://socket-ind-pub.testnet.deltaex.org";
 pub const SUBSCRIBE:&str=r#"{"type":"subscribe","payload":{"channels":[{"name":"ob_l1","symbols":["BTCUSD","ETHUSD"]},{"name":"mark_price","symbols":["MARK:BTCUSD","MARK:ETHUSD"]},{"name":"ticker","symbols":["BTCUSD","ETHUSD"]}]}}"#;
