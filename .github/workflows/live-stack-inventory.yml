@@ -125,3 +125,5 @@ jobs:
 # Read-only collector diagnostics after failed paper cutover rollback.
 
 # Final read-only verification after Live BTC + single paper cutover.
+
+# Refresh read-only service inventory.
