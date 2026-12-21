@@ -471,6 +471,24 @@ jobs:
             --property="EnvironmentFile=$envfile" \
             --property=NoNewPrivileges=yes \
             /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py" "$root"
+          echo "ACTIVE_USER_SERVICES_BEGIN"
+          systemctl --user list-units --type=service --state=running --no-legend --plain || true
+          echo "ACTIVE_USER_SERVICES_END"
+          echo "ACTIVE_USER_TIMERS_BEGIN"
+          systemctl --user list-units --type=timer --state=active --no-legend --plain || true
+          echo "ACTIVE_USER_TIMERS_END"
+          echo "USER_SERVICE_UNIT_FILES_BEGIN"
+          systemctl --user list-unit-files --type=service --no-legend --plain || true
+          echo "USER_SERVICE_UNIT_FILES_END"
+          echo "USER_TIMER_UNIT_FILES_BEGIN"
+          systemctl --user list-unit-files --type=timer --no-legend --plain || true
+          echo "USER_TIMER_UNIT_FILES_END"
+          echo "USER_PROCESSES_BEGIN"
+          ps -u "$USER" -o pid=,ppid=,stat=,comm= --sort pid | head -100
+          echo "USER_PROCESSES_END"
+          for candidate in crypto-hft-engine-live-btc-execution.service crypto-hft-engine-collector.service crypto-hft-engine-leadlag-paper.service crypto-hft-engine-live-ioc-shadow.service crypto-hft-engine-worker.service crypto-hft-engine-dashboard.service crypto-hft-engine-log-retention.service; do
+            systemctl --user show "$candidate" -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p FragmentPath -p DropInPaths --no-pager 2>/dev/null || true
+          done
           after_state="$(systemctl --user is-active "$unit" 2>/dev/null || true)"
           echo "LIVE_SERVICE_STATE_AFTER=$after_state"
           if [[ "$before_state" == "active" ]]; then
@@ -490,3 +508,5 @@ jobs:
 # Read-only audit refresh 2026-12-19 06:18 IST.
 
 # Read-only refresh for 2026-12-21 IST cancellation review.
+
+# Inventory active services and timers before the 2026-12-21 execution-stack cleanup.
