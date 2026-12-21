@@ -94,3 +94,5 @@ jobs:
           PY
           echo "COLLECTOR_STATUS_END"
           REMOTE
+
+# Read-only collector diagnostics after failed paper cutover rollback.
