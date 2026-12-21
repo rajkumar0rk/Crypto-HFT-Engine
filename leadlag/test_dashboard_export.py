@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from dashboard_export import demo_execution
+from dashboard_export import demo_execution,native_rows
 
 class DemoEntryCounts(unittest.TestCase):
     def test_receipt_based_entries(self):
@@ -111,6 +111,43 @@ class DemoEntryCounts(unittest.TestCase):
             self.assertTrue(v["write_armed"])
             self.assertFalse(v["orders_enabled"])
             self.assertEqual(v["state"],"idle_monitoring")
+
+
+class NativePaperDashboard(unittest.TestCase):
+    def test_native_paper_uses_live_matched_allocation_not_retired_values(self):
+        now=1800000000
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"public").mkdir()
+            asset=lambda name:dict(asset=name,entries=2,closed=1,wins=1,known_net_micro=125000,
+                unknown_trades=0,cash_micro=10125000,position=None,missing_funding=0,halted=False,
+                mark_fresh=(name=="BTC"),funding_fresh=(name=="BTC"),terms_fresh=(name=="BTC"))
+            paper=dict(authoritative=True,journal_failed=False,orders_enabled=False,
+                strategy="leadlag-b-1667-paper",initial_capital_usd_per_asset=10,
+                lots_per_asset=1,leverage=10,entry_gap_pct=0.1667,exit_gap_pct=0.041675,
+                assets=[asset("BTC"),asset("ETH")])
+            (root/"public/status.json").write_text(json.dumps(dict(updated_ms=now*1000,
+                native_leadlag=dict(paper_shadow=paper))))
+            rows=native_rows(root,now)
+            btc,eth=rows
+            self.assertEqual((btc["capital"],btc["lots"],btc["leverage"]),(10.0,1,10))
+            self.assertEqual((btc["entry_gap_pct"],btc["exit_gap_pct"]),(0.1667,0.041675))
+            self.assertEqual(btc["paper_state"],"ready")
+            self.assertEqual(eth["paper_state"],"inactive")
+            self.assertEqual(btc["exchange_orders_submitted"],0)
+            self.assertFalse(btc["actual_exchange_fills"])
+
+    def test_native_paper_rejects_future_or_stale_collector_status(self):
+        now=1800000000
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);(root/"public").mkdir()
+            paper=dict(authoritative=True,journal_failed=False,orders_enabled=False,
+                initial_capital_usd_per_asset=10,lots_per_asset=1,leverage=10,
+                strategy="leadlag-b-1667-paper",assets=[])
+            path=root/"public/status.json"
+            path.write_text(json.dumps(dict(updated_ms=(now+1)*1000,native_leadlag=dict(paper_shadow=paper))))
+            with self.assertRaises(ValueError):native_rows(root,now)
+            path.write_text(json.dumps(dict(updated_ms=(now-11)*1000,native_leadlag=dict(paper_shadow=paper))))
+            with self.assertRaises(ValueError):native_rows(root,now)
 
 if __name__=="__main__":
     unittest.main()
