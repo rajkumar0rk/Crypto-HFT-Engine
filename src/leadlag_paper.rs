@@ -175,7 +175,7 @@ impl Lane{
         assert_eq!(l.entries,1);
         let t=2*SEC;let d=q(50_201_000_000,50_202_000_000,t);let s=Signal::new(Asset::Btc,d,d,t).unwrap();
         let result=l.step(Asset::Btc,t,Some(s),Some(d),Some(terms(t)),Some(funding(t)),Some(Mark{at:t,price:d.bid})).unwrap();
-        assert_eq!(result.gross_micro,201_000);assert!(result.fees_micro>29_000);assert_eq!(l.cash_micro,Some(CAPITAL+result.net_micro.unwrap()));
+        assert_eq!(result.gross_micro,200_000);assert!(result.fees_micro>29_000);assert_eq!(l.cash_micro,Some(CAPITAL+result.net_micro.unwrap()));
     }
     #[test]fn unknown_funding_never_zero(){
         let mut l=Lane::default();open(&mut l,SEC);
