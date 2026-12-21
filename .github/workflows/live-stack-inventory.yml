@@ -56,6 +56,11 @@ jobs:
             echo "UNIT=$u"
             systemctl --user show "$u" -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p FragmentPath -p DropInPaths --no-pager 2>/dev/null || true
           done
+          echo "COLLECTOR_UNIT_DETAILS_BEGIN"
+          systemctl --user show crypto-hft-engine-collector.service -p ActiveState -p MainPID -p NRestarts -p Restart -p RestartUSec -p ExecStart -p Result -p ExecMainCode -p ExecMainStatus --no-pager
+          echo "COLLECTOR_RECENT_WARNINGS_BEGIN"
+          journalctl --user -u crypto-hft-engine-collector.service --since "3 hours ago" -n 400 --no-pager -o short-iso 2>/dev/null | grep -Ei 'error|fail|panic|fatal|timeout|disconnect|reconnect|closed|exited|restart|signal|feed|storage' | tail -100 || true
+          echo "COLLECTOR_RECENT_WARNINGS_END"
           echo "LIVE_SNAPSHOT_BEGIN"
           python3 - "$root/public/live-btc.json" <<'PY'
           import json,sys,time
