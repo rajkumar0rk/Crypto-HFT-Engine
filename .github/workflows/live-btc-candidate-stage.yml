@@ -1,6 +1,9 @@
 name: Deploy BTC production binary (no restart)
 # Live-only latency candidate: isolated order pool, POST stage timing and REST reconciliation wake hints.
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-btc-candidate-stage.yml', 'src/live_btc_owner.rs', 'src/demo_order.rs', 'src/live_btc.rs', 'src/live_btc_private.rs', 'src/signal_ipc.rs', 'src/leadlag.rs', 'src/leadlag_trace.rs', 'src/lib.rs', 'src/leadlag_paper.rs', 'src/leadlag_native_paper.rs', 'src/continuous.rs', 'src/raw.rs', 'src/demo_market.rs', 'tests/test_live_ioc_shadow.py', 'deploy/vps/live.sh', 'deploy/vps/live-ioc-shadow.py']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,6 +23,7 @@ jobs:
           cargo test --features live-orders
           bash -n deploy/vps/live.sh
           python3 -m py_compile deploy/vps/live-ioc-shadow.py
+          python3 -m unittest discover -s tests -p test_live_ioc_shadow.py
           cargo build --release --features live-orders --bin live-btc-execution
           cargo build --release --bin crypto-hft-engine
           d=$(mktemp -d)
