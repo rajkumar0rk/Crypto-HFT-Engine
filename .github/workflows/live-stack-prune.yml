@@ -1,8 +1,5 @@
 name: Keep only Live BTC and matching BTC paper
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/live-stack-prune.yml']
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -49,13 +46,18 @@ jobs:
           test "$(cat "$staged/COMMIT")" = "$commit"
           (cd "$staged" && sha256sum -c SHA256SUMS)
           systemctl --user is-active --quiet "$live"
-          systemctl --user is-active --quiet "$collector"
+          collector_state_before="$(systemctl --user is-active "$collector" 2>/dev/null || true)"
           live_pid="$(systemctl --user show "$live" -p MainPID --value)"
           old_collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
           test "$live_pid" -gt 0
-          test "$old_collector_pid" -gt 0
+          if [[ "$collector_state_before" == "active" ]]; then
+            test "$old_collector_pid" -gt 0
+          else
+            [[ "$old_collector_pid" == "0" || -z "$old_collector_pid" ]]
+          fi
           live_hash="$(sha256sum "/proc/$live_pid/exe" | awk '{print $1}')"
           echo "LIVE_PID_BEFORE=$live_pid"
+          echo "COLLECTOR_STATE_BEFORE=$collector_state_before"
           echo "COLLECTOR_PID_BEFORE=$old_collector_pid"
           python3 - "$root/public/live-btc.json" "$live_pid" <<'PY'
           import json,sys,time
@@ -110,7 +112,7 @@ jobs:
             exit "$rc"
           }
           trap rollback ERR
-          systemctl --user stop "$collector"
+          systemctl --user stop "$collector" 2>/dev/null || true
           ! systemctl --user is-active --quiet "$collector"
           install -m 0700 "$staged/crypto-hft-engine" "$root/bin/crypto-hft-engine.new"
           install -m 0700 "$staged/live.sh" "$root/bin/live.sh.new"
