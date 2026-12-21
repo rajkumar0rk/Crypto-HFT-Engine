@@ -320,7 +320,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     let stop_flag=Arc::new(AtomicBool::new(false));
     let disk={let data=data.to_path_buf();let root=root.clone();let path=status_path.to_path_buf();let stop=stop_flag.clone();
         let run=run.clone();
-        std::thread::spawn(move||if record_raw{writer(disk_rx,data,root,path,anchor,rotate_secs*1_000_000_000,budget,stop)}else{checkpoint_only_writer(disk_rx,data,run,path,budget,stop)})};
+        std::thread::spawn(move||if record_raw{writer(disk_rx,data,root,path,anchor,rotate_secs*1_000_000_000,budget,stop)}else{checkpoint_only_writer(disk_rx,data,run,path,if native_only{0}else{budget},stop)})};
     let mut initial=portfolio.snapshot(&run,"recovering",offset);
     initial["raw_tick_recording"]=record_raw.into();
     initial["legacy_research_paused"]=native_only.into();
