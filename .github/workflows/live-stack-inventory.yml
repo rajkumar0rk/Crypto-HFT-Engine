@@ -63,6 +63,27 @@ jobs:
           echo "COLLECTOR_JOURNAL_TAIL_BEGIN"
           journalctl --user -u crypto-hft-engine-collector.service --since "6 hours ago" -n 160 --no-pager -o cat 2>/dev/null | tail -100
           echo "COLLECTOR_JOURNAL_TAIL_END"
+          echo "COLLECTOR_LOCK_DIAGNOSTIC_BEGIN"
+          lock="$root/data/portfolio.lock"
+          ls -l "$lock" "$root/bin/live.sh" "$root/bin/crypto-hft-engine" 2>/dev/null || true
+          sha256sum "$root/bin/live.sh" "$root/bin/crypto-hft-engine" 2>/dev/null || true
+          if [[ -f "$root/backups/live-paper-cutover-50703038209/live.sh" ]]; then
+            echo "ROLLBACK_BACKUP_PRESENT=YES"
+            sha256sum "$root/backups/live-paper-cutover-50703038209/live.sh" "$root/backups/live-paper-cutover-50703038209/crypto-hft-engine"
+          else
+            echo "ROLLBACK_BACKUP_PRESENT=NO"
+          fi
+          echo "LOCK_HOLDERS_BEGIN"
+          lslocks -o PID,COMMAND,PATH 2>/dev/null | grep -E 'portfolio\.lock|crypto-hft-engine' || true
+          fuser -v "$lock" 2>&1 || true
+          echo "LOCK_HOLDERS_END"
+          echo "LIVE_AND_COLLECTOR_UNITS_BEGIN"
+          systemctl --user cat crypto-hft-engine-collector.service --no-pager 2>/dev/null | sed -E 's/(API_KEY|SECRET|TOKEN)=.*/\1=[REDACTED]/g' || true
+          echo "LIVE_AND_COLLECTOR_UNITS_END"
+          echo "RECENT_ENGINE_FILES_BEGIN"
+          find "$root" -maxdepth 3 -type f -mmin -30 -size -5M -printf '%TY-%Tm-%TdT%TH:%TM:%TS %p\\n' 2>/dev/null | sort | tail -60
+          echo "RECENT_ENGINE_FILES_END"
+          echo "COLLECTOR_LOCK_DIAGNOSTIC_END"
           echo "PUBLIC_JSON_FILES_BEGIN"
           find "$root/public" -maxdepth 1 -type f -name '*.json' -printf '%f\\n' | sort | head -80
           echo "PUBLIC_JSON_FILES_END"
