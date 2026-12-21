@@ -779,6 +779,14 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if post_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=post_task.take().unwrap();
                 let (post_result,schedule_ns,elapsed_ns,post_started_ns,post_completed_ns)=h.await?;
+                if post_result.is_err()&&!reader.order_pool_warmed(){
+                    let recovery_reader=reader.clone();
+                    tokio::task::spawn_local(async move{
+                        if let Err(e)=recovery_reader.warm_order_connection().await{
+                            eprintln!("LIVE_ORDER_POOL_REWARM_FAILED: {e}");
+                        }
+                    });
+                }
                 hot_path.post_task_schedule_ns=Some(schedule_ns);
                 hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
                 hot_path.post_success=Some(post_result.is_ok());
