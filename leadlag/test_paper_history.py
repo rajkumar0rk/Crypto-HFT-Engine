@@ -1,6 +1,6 @@
 import json,sqlite3,tempfile,unittest
 from pathlib import Path
-from paper_history import refresh,page
+from paper_history import refresh,page,native_trade
 
 class History(unittest.TestCase):
     def test_full_native_and_legacy_pagination_stable_snapshot(self):
@@ -31,4 +31,13 @@ class History(unittest.TestCase):
             last=page(root,page_number=11);self.assertEqual(len(last["trades"]),10)
             self.assertEqual(page(root,page_number=12)["trades"],[])
             with self.assertRaises(ValueError):page(root,size=1000)
+
+    def test_native_history_reports_one_lot_quantity(self):
+        trade=dict(side="Long",entry_at=1_000_000_000,exit_at=2_000_000_000,
+                   entry=100_000_000,exit=101_000_000,gross_micro=1000,fees_micro=50,
+                   funding_micro=0,net_micro=950,risk_exit=False)
+        btc=native_trade(7,"BTC",trade)
+        eth=native_trade(8,"ETH",trade)
+        self.assertEqual((btc["lots"],btc["quantity"]),(1,.001))
+        self.assertEqual((eth["lots"],eth["quantity"]),(1,.01))
 if __name__=="__main__":unittest.main()
