@@ -1,5 +1,8 @@
 name: Keep only Live BTC and matching BTC paper
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-stack-prune.yml']
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -38,7 +41,7 @@ jobs:
           root="$HOME/.local/share/crypto-hft-engine"
           live=crypto-hft-engine-live-btc-execution.service
           collector=crypto-hft-engine-collector.service
-          commit="306993a4e1cb0dce9e6a3f3881bea29ee11d4b36"
+          commit="3aa2e23fb10fce4adbc51b0dff088bc6c2d6d800"
           [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
           staged="$root/staged-crypto-hft-engine/$commit"
           test -x "$staged/crypto-hft-engine"
