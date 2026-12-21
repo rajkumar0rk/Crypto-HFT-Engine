@@ -1,0 +1,197 @@
+name: Keep only Live BTC and matching BTC paper
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  prune:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Cut over collector and stop duplicate HFT processes
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          run="$1"
+          [[ "$run" =~ ^[0-9]+$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          live=crypto-hft-engine-live-btc-execution.service
+          collector=crypto-hft-engine-collector.service
+          commit="STAGED_COMMIT_PLACEHOLDER"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
+          staged="$root/staged-crypto-hft-engine/$commit"
+          test -x "$staged/crypto-hft-engine"
+          test -x "$staged/live.sh"
+          test "$(cat "$staged/COMMIT")" = "$commit"
+          (cd "$staged" && sha256sum -c SHA256SUMS)
+          systemctl --user is-active --quiet "$live"
+          systemctl --user is-active --quiet "$collector"
+          live_pid="$(systemctl --user show "$live" -p MainPID --value)"
+          old_collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
+          test "$live_pid" -gt 0
+          test "$old_collector_pid" -gt 0
+          live_hash="$(sha256sum "/proc/$live_pid/exe" | awk '{print $1}')"
+          echo "LIVE_PID_BEFORE=$live_pid"
+          echo "COLLECTOR_PID_BEFORE=$old_collector_pid"
+          python3 - "$root/public/live-btc.json" "$live_pid" <<'PY'
+          import json,sys,time
+          s=json.load(open(sys.argv[1]))
+          with open("/proc/"+sys.argv[2]+"/environ","rb") as f:
+              env=f.read().split(bytes([0]))
+          flags=[v for v in env if v.startswith(b"HFT_LIVE_WRITE=")]
+          age=time.time()*1000-float(s["updated_ms"])
+          assert flags==[b"HFT_LIVE_WRITE=YES"]
+          assert s.get("mode")=="live_btc_execution" and s.get("state")=="waiting_for_signal"
+          assert 0<=age<10000 and s.get("orders_enabled") is True
+          assert s.get("account_preflight_verified") is True
+          assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
+          assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
+          assert s.get("post_submission_in_flight") is False
+          assert s.get("intent_persistence_in_flight") is False and s.get("post_verification_in_flight") is False
+          assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+          assert s.get("entry_gap_ppm")==1667 and s.get("exit_gap_quarter_ppm")==1667
+          print("LIVE_FLAT_RECONCILED_PREFLIGHT=PASS")
+          PY
+
+          paper="$root/data/native-paper-live-1667"
+          if [[ ! -e "$paper" ]]; then
+            install -d -m 0700 "$paper"
+            printf '%s\n' paper-only > "$paper/active"
+            chmod 0600 "$paper/active"
+            echo "NEW_ZERO_SEED_PAPER_LEDGER=CREATED"
+          else
+            test -d "$paper" && test ! -L "$paper"
+            test -f "$paper/active" && test "$(cat "$paper/active")" = paper-only
+            echo "EXISTING_PAPER_LEDGER=PRESERVED"
+          fi
+          backup="$root/backups/live-paper-cutover-$run"
+          install -d -m 0700 "$backup"
+          cp -a "$root/bin/crypto-hft-engine" "$backup/crypto-hft-engine"
+          cp -a "$root/bin/live.sh" "$backup/live.sh"
+          swapped=0
+          verified=0
+          rollback() {
+            rc=$?
+            if [[ "$swapped" == 1 && "$verified" == 0 ]]; then
+              echo "NEW_COLLECTOR_FAILED; ROLLING_BACK"
+              systemctl --user stop "$collector" 2>/dev/null || true
+              install -m 0700 "$backup/crypto-hft-engine" "$root/bin/crypto-hft-engine.restore"
+              install -m 0700 "$backup/live.sh" "$root/bin/live.sh.restore"
+              mv -f "$root/bin/crypto-hft-engine.restore" "$root/bin/crypto-hft-engine"
+              mv -f "$root/bin/live.sh.restore" "$root/bin/live.sh"
+              systemctl --user start "$collector" 2>/dev/null || true
+              echo "COLLECTOR_ROLLBACK_ATTEMPTED=YES"
+            fi
+            exit "$rc"
+          }
+          trap rollback ERR
+          systemctl --user stop "$collector"
+          ! systemctl --user is-active --quiet "$collector"
+          install -m 0700 "$staged/crypto-hft-engine" "$root/bin/crypto-hft-engine.new"
+          install -m 0700 "$staged/live.sh" "$root/bin/live.sh.new"
+          mv -f "$root/bin/crypto-hft-engine.new" "$root/bin/crypto-hft-engine"
+          mv -f "$root/bin/live.sh.new" "$root/bin/live.sh"
+          swapped=1
+          systemctl --user start "$collector"
+
+          ready=0
+          for n in $(seq 1 60); do
+            if systemctl --user is-active --quiet "$collector" && python3 - "$root/public/status.json" <<'PY'
+          import json,sys,time
+          try:
+              s=json.load(open(sys.argv[1]))
+              age=time.time()*1000-float(s["updated_ms"])
+              n=s["native_leadlag"]
+              e=n["execution_readiness"]
+              p=n["paper_shadow"]
+              a=n["assets"][0]
+              assert 0<=age<5000
+              assert s.get("raw_tick_recording") is False and s.get("legacy_research_paused") is True
+              assert e.get("native_paper_authoritative") is True
+              assert (e.get("wallet_usd"),e.get("lots_per_asset"),e.get("leverage"))==(10,1,10)
+              assert p.get("authoritative") is True and p.get("orders_enabled") is False
+              assert abs(float(p["entry_gap_pct"])-0.1667)<1e-9
+              assert abs(float(p["exit_gap_pct"])-0.041675)<1e-9
+              assert (p.get("lots_per_asset"),p.get("initial_capital_usd_per_asset"))==(1,10)
+              assert n.get("paper_gap_variants")==[]
+              assert a.get("fresh") is True and a.get("signal_age_ms",999999)<=300
+              print("COLLECTOR_AND_SINGLE_BTC_PAPER_READY=YES")
+              print("BTC_SIGNAL_AGE_MS="+str(a["signal_age_ms"]))
+          except (OSError,ValueError,KeyError,TypeError,json.JSONDecodeError,AssertionError):
+              raise SystemExit(1)
+          PY
+            then ready=1; break; fi
+            sleep 1
+          done
+          test "$ready" = 1
+          new_collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
+          test "$new_collector_pid" -gt 0
+          expected="$(sha256sum "$staged/crypto-hft-engine" | awk '{print $1}')"
+          running="$(sha256sum "/proc/$new_collector_pid/exe" | awk '{print $1}')"
+          test "$running" = "$expected"
+          restarts="$(systemctl --user show "$collector" -p NRestarts --value)"
+          sleep 15
+          systemctl --user is-active --quiet "$collector"
+          test "$restarts" = "$(systemctl --user show "$collector" -p NRestarts --value)"
+          test "$live_pid" = "$(systemctl --user show "$live" -p MainPID --value)"
+          test "$live_hash" = "$(sha256sum "/proc/$live_pid/exe" | awk '{print $1}')"
+          verified=1
+          trap - ERR
+          echo "COLLECTOR_CUTOVER_VERIFIED=YES"
+          echo "LIVE_PROCESS_UNCHANGED=YES"
+
+          for unit in crypto-hft-engine-demo-settlement.timer crypto-hft-engine-leadlag-dashboard.timer crypto-hft-engine-log-retention.timer; do
+            systemctl --user stop "$unit" 2>/dev/null || true
+            systemctl --user disable "$unit" 2>/dev/null || true
+          done
+          while read -r unit rest; do
+            [[ "$unit" == crypto-hft-engine-* ]] || continue
+            case "$unit" in
+              "$live"|"$collector"|crypto-hft-engine-leadlag-public-terms.service) continue ;;
+            esac
+            systemctl --user stop "$unit" 2>/dev/null || true
+            systemctl --user disable "$unit" 2>/dev/null || true
+          done < <(systemctl --user list-unit-files --type=service --no-legend --plain)
+          while read -r unit rest; do
+            [[ "$unit" == crypto-hft-engine-* ]] || continue
+            case "$unit" in
+              "$live"|"$collector"|crypto-hft-engine-leadlag-public-terms.service) continue ;;
+            esac
+            systemctl --user stop "$unit" 2>/dev/null || true
+          done < <(systemctl --user list-units --type=service --state=running --no-legend --plain)
+          extras="$(systemctl --user list-units --type=service --state=running --no-legend --plain | awk '$1 ~ /^crypto-hft-engine-/ && $1 != "crypto-hft-engine-live-btc-execution.service" && $1 != "crypto-hft-engine-collector.service" && $1 != "crypto-hft-engine-leadlag-public-terms.service" {print $1}')"
+          test -z "$extras"
+          timers="$(systemctl --user list-units --type=timer --state=active --no-legend --plain | awk '$1 ~ /^crypto-hft-engine-/ && $1 != "crypto-hft-engine-leadlag-public-terms.timer" {print $1}')"
+          test -z "$timers"
+          systemctl --user is-active --quiet "$live"
+          systemctl --user is-active --quiet "$collector"
+          systemctl --user is-active --quiet crypto-hft-engine-leadlag-public-terms.timer
+          test "$live_pid" = "$(systemctl --user show "$live" -p MainPID --value)"
+          test "$live_hash" = "$(sha256sum "/proc/$live_pid/exe" | awk '{print $1}')"
+          echo "LIVE_AND_ONE_BTC_PAPER_ONLY=YES"
+          echo "RECORDING_SHADOW_DEMO_DASHBOARD_STOPPED=YES"
+          echo "PUBLIC_TERMS_TIMER_PRESERVED=YES"
+          echo "OLD_RAW_ARCHIVES_PRESERVED_BYTES=$(du -sb "$root/data/live-ioc-shadow/raw" 2>/dev/null | awk '{print $1}' || echo 0)"
+          echo "LIVE_STACK_CUTOVER_COMPLETE=YES"
+          REMOTE
