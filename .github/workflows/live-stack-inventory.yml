@@ -60,6 +60,18 @@ jobs:
           systemctl --user show crypto-hft-engine-collector.service -p ActiveState -p MainPID -p NRestarts -p Restart -p RestartUSec -p ExecStart -p Result -p ExecMainCode -p ExecMainStatus --no-pager
           echo "COLLECTOR_RECENT_WARNINGS_BEGIN"
           journalctl --user -u crypto-hft-engine-collector.service --since "3 hours ago" -n 400 --no-pager -o short-iso 2>/dev/null | grep -Ei 'error|fail|panic|fatal|timeout|disconnect|reconnect|closed|exited|restart|signal|feed|storage' | tail -100 || true
+          echo "COLLECTOR_JOURNAL_TAIL_BEGIN"
+          journalctl --user -u crypto-hft-engine-collector.service --since "6 hours ago" -n 160 --no-pager -o cat 2>/dev/null | tail -100
+          echo "COLLECTOR_JOURNAL_TAIL_END"
+          echo "PUBLIC_JSON_FILES_BEGIN"
+          find "$root/public" -maxdepth 1 -type f -name '*.json' -printf '%f\\n' | sort | head -80
+          echo "PUBLIC_JSON_FILES_END"
+          echo "DEMO_SERVICE_DETAILS_BEGIN"
+          systemctl --user show crypto-hft-engine-demo-execution.service crypto-hft-engine-demo-account-monitor.service crypto-hft-engine-demo-market-monitor.service -p Id -p ActiveState -p MainPID -p NRestarts -p ExecStart --no-pager || true
+          echo "DEMO_SERVICE_DETAILS_END"
+          echo "DEMO_RECENT_WARNINGS_BEGIN"
+          journalctl --user -u crypto-hft-engine-demo-execution.service --since "6 hours ago" -n 120 --no-pager -o short-iso 2>/dev/null | grep -Ei 'position|open|pending|error|fail|trade|order|flat|recovery' | tail -60 || true
+          echo "DEMO_RECENT_WARNINGS_END"
           echo "COLLECTOR_RECENT_WARNINGS_END"
           echo "LIVE_SNAPSHOT_BEGIN"
           python3 - "$root/public/live-btc.json" <<'PY'
