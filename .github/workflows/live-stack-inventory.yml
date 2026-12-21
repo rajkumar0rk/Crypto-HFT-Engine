@@ -1,0 +1,79 @@
+name: Read-only Live stack inventory
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-stack-inventory.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  inventory:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Inspect user processes, services and timers without changing state
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          echo "HOST=$(hostname -s)"
+          echo "ACTIVE_USER_SERVICES_BEGIN"
+          systemctl --user list-units --type=service --state=running --no-legend --plain || true
+          echo "ACTIVE_USER_SERVICES_END"
+          echo "ACTIVE_USER_TIMERS_BEGIN"
+          systemctl --user list-units --type=timer --state=active --no-legend --plain || true
+          echo "ACTIVE_USER_TIMERS_END"
+          echo "USER_SERVICE_UNIT_FILES_BEGIN"
+          systemctl --user list-unit-files --type=service --no-legend --plain || true
+          echo "USER_SERVICE_UNIT_FILES_END"
+          echo "USER_TIMER_UNIT_FILES_BEGIN"
+          systemctl --user list-unit-files --type=timer --no-legend --plain || true
+          echo "USER_TIMER_UNIT_FILES_END"
+          echo "USER_PROCESSES_BEGIN"
+          ps -u "$USER" -o pid=,ppid=,stat=,comm= --sort pid | head -120
+          echo "USER_PROCESSES_END"
+          for u in crypto-hft-engine-live-btc-execution.service crypto-hft-engine-collector.service crypto-hft-engine-leadlag-paper.service crypto-hft-engine-live-ioc-shadow.service crypto-hft-engine-worker.service crypto-hft-engine-dashboard.service crypto-hft-engine-log-retention.service; do
+            echo "UNIT=$u"
+            systemctl --user show "$u" -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p FragmentPath -p DropInPaths --no-pager 2>/dev/null || true
+          done
+          echo "LIVE_SNAPSHOT_BEGIN"
+          python3 - "$root/public/live-btc.json" <<'PY'
+          import json,sys,time
+          try:
+              s=json.load(open(sys.argv[1]))
+              print(json.dumps({k:s.get(k) for k in ("mode","state","updated_ms","orders_enabled","signal_fresh","owned_lots","pending","deferred_accounting","post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight","account_preflight_verified","restart_recovery_verified","restart_recovery_checks","entry_gap_ppm","exit_gap_quarter_ppm")}))
+              print("LIVE_SNAPSHOT_AGE_MS="+str(round(time.time()*1000-float(s["updated_ms"]))))
+          except Exception as e:
+              print("LIVE_SNAPSHOT_READ_ERROR="+type(e).__name__)
+          PY
+          echo "COLLECTOR_STATUS_BEGIN"
+          python3 - "$root/public/status.json" <<'PY'
+          import json,sys,time
+          try:
+              s=json.load(open(sys.argv[1]))
+              print(json.dumps({k:s.get(k) for k in ("state","updated_ms","raw_tick_recording","events","native_leadlag")},default=str)[:12000])
+          except Exception as e:
+              print("COLLECTOR_STATUS_READ_ERROR="+type(e).__name__)
+          PY
+          echo "COLLECTOR_STATUS_END"
+          REMOTE
