@@ -44,12 +44,15 @@ class LiveIocShadowTests(unittest.TestCase):
         self.assertEqual(shadow.simulate_top_of_book("sell", 1, None, 50_000_000_000),
                          "unavailable_quote")
 
-    def test_quote_lookup_never_uses_future_market_data(self):
-        older = dict(self.quote, received_utc_ns=100)
-        future = dict(self.quote, received_utc_ns=300)
+    def test_quote_lookup_checks_receive_and_exchange_clocks(self):
+        older = dict(self.quote, received_utc_ns=100, exchange_ns=100)
+        future = dict(self.quote, received_utc_ns=300, exchange_ns=300)
         quotes = __import__("collections").deque([older, future])
         self.assertEqual(shadow.nearest_quote(quotes, 200), older)
         self.assertIsNone(shadow.nearest_quote(quotes, 50))
+        delayed_exchange = dict(self.quote, received_utc_ns=190, exchange_ns=1)
+        self.assertIsNone(shadow.nearest_quote(
+            __import__("collections").deque([delayed_exchange]), 200))
 
     def test_delta_ob_l1_decoder(self):
         payload = (b'{"type":"ob_l1","sy":"BTCUSD","bp":"50000.0","ap":"50000.5",'
