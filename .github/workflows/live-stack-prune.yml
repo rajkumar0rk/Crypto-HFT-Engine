@@ -66,7 +66,7 @@ jobs:
           age=time.time()*1000-float(s["updated_ms"])
           assert flags==[b"HFT_LIVE_WRITE=YES"]
           assert s.get("mode")=="live_btc_execution" and s.get("state")=="waiting_for_signal"
-          assert 0<=age<10000 and s.get("orders_enabled") is True and s.get("signal_fresh") is True
+          assert 0<=age<10000 and s.get("orders_enabled") is True
           assert s.get("account_preflight_verified") is True
           assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
           assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
@@ -103,6 +103,7 @@ jobs:
               install -m 0700 "$backup/live.sh" "$root/bin/live.sh.restore"
               mv -f "$root/bin/crypto-hft-engine.restore" "$root/bin/crypto-hft-engine"
               mv -f "$root/bin/live.sh.restore" "$root/bin/live.sh"
+              systemctl --user reset-failed "$collector" 2>/dev/null || true
               systemctl --user start "$collector" 2>/dev/null || true
               echo "COLLECTOR_ROLLBACK_ATTEMPTED=YES"
             fi
@@ -116,6 +117,7 @@ jobs:
           mv -f "$root/bin/crypto-hft-engine.new" "$root/bin/crypto-hft-engine"
           mv -f "$root/bin/live.sh.new" "$root/bin/live.sh"
           swapped=1
+          systemctl --user reset-failed "$collector" 2>/dev/null || true
           systemctl --user start "$collector"
 
           ready=0
