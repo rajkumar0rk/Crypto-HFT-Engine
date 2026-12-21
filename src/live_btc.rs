@@ -240,7 +240,7 @@ impl Reader{
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
-        // Refuse stale, malformed or uncapped orders before creating a signature.
+        const RESPONSE_BUDGET_MS:u64=1_500;
         let validation_now=crate::journal::utc_ns()?;
         if validation_now>=p.valid_until_ns||!submission_shape_config(p,validation_now,self.config){
             return Err("invalid or stale live marketable-limit IOC intent".into())
@@ -255,7 +255,6 @@ impl Reader{
         let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
         let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
         let sign_us=sign_start.elapsed().as_micros();
-        // Keep-warm GETs are independent and never gate an order POST.
         let build_start=Instant::now();
         let request=self.order_client.post(format!("{BASE}{path}"))
             .header("User-Agent","crypto-hft-live-btc")
@@ -263,30 +262,51 @@ impl Reader{
             .header("Content-Type","application/json").header("Accept","application/json")
             .body(body).build().map_err(|_|"live order outcome unknown")?;
         let request_build_us=build_start.elapsed().as_micros();
-        let send_start=Instant::now();
-        let mut resp=match self.order_client.execute(request).await{
-            Ok(response)=>response,
-            Err(_)=>{self.order_pool_warmed.store(false,Ordering::Relaxed);return Err("live order outcome unknown".into())}
-        };
-        let status=resp.status();
-        let send_to_headers_us=send_start.elapsed().as_micros();
-        if !status.is_success(){self.order_pool_warmed.store(false,Ordering::Relaxed);return Err("live order outcome unknown".into())}
-        let body_start=Instant::now();
-        let mut buf=Vec::new();
-        while let Some(chunk)=resp.chunk().await.map_err(|_|"live order outcome unknown")?{
-            if buf.len()+chunk.len()>1_048_576{return Err("live order response exceeds limit".into())}
-            buf.extend_from_slice(&chunk);
+
+        // An order may be accepted before its response is complete. Timeout is
+        // ambiguous: reconcile this durable client ID; never retry the POST.
+        let attempt=tokio::time::timeout(Duration::from_millis(RESPONSE_BUDGET_MS),async{
+            let send_start=Instant::now();
+            let mut resp=self.order_client.execute(request).await
+                .map_err(|_|"live order outcome unknown")?;
+            let status=resp.status();
+            let send_to_headers_us=send_start.elapsed().as_micros();
+            if !status.is_success(){return Err::<_,Box<dyn std::error::Error>>("live order outcome unknown".into())}
+            let body_start=Instant::now();
+            let mut buf=Vec::new();
+            while let Some(chunk)=resp.chunk().await.map_err(|_|"live order outcome unknown")?{
+                if buf.len()+chunk.len()>1_048_576{return Err("live order response exceeds limit".into())}
+                buf.extend_from_slice(&chunk);
+            }
+            let body_read_us=body_start.elapsed().as_micros();
+            let parse_start=Instant::now();
+            let value:Value=serde_json::from_slice(&buf).map_err(|_|"live order outcome unknown")?;
+            let json_parse_us=parse_start.elapsed().as_micros();
+            if value["success"]!=true{return Err("live order outcome unknown".into())}
+            Ok::<_,Box<dyn std::error::Error>>((value,status.as_u16(),send_to_headers_us,body_read_us,json_parse_us))
+        }).await;
+
+        match attempt{
+            Ok(Ok((value,status,send_to_headers_us,body_read_us,json_parse_us)))=>{
+                self.order_pool_warmed.store(true,Ordering::Relaxed);
+                println!("LIVE_POST_HTTP status={} serialize_us={} sign_us={} request_build_us={} send_to_headers_us={} body_read_us={} json_parse_us={} total_us={} response_budget_ms={} warm_pool_before={}",
+                    status,serialize_us,sign_us,request_build_us,send_to_headers_us,
+                    body_read_us,json_parse_us,total.elapsed().as_micros(),RESPONSE_BUDGET_MS,warm_before);
+                Ok(value)
+            }
+            Ok(Err(_))=>{
+                self.order_pool_warmed.store(false,Ordering::Relaxed);
+                println!("LIVE_POST_RESPONSE_ERROR elapsed_us={} response_budget_ms={} action=reconcile_client_order_id_no_retry",
+                    total.elapsed().as_micros(),RESPONSE_BUDGET_MS);
+                Err("live order outcome unknown".into())
+            }
+            Err(_)=>{
+                self.order_pool_warmed.store(false,Ordering::Relaxed);
+                println!("LIVE_POST_RESPONSE_BUDGET_EXCEEDED elapsed_us={} response_budget_ms={} warm_pool_before={} action=reconcile_client_order_id_no_retry",
+                    total.elapsed().as_micros(),RESPONSE_BUDGET_MS,warm_before);
+                Err("live order outcome unknown".into())
+            }
         }
-        let body_read_us=body_start.elapsed().as_micros();
-        let parse_start=Instant::now();
-        let value:Value=serde_json::from_slice(&buf).map_err(|_|"live order outcome unknown")?;
-        let json_parse_us=parse_start.elapsed().as_micros();
-        if value["success"]!=true{return Err("live order outcome unknown".into())}
-        self.order_pool_warmed.store(true,Ordering::Relaxed);
-        println!("LIVE_POST_HTTP status={} serialize_us={} sign_us={} request_build_us={} send_to_headers_us={} body_read_us={} json_parse_us={} total_us={} warm_pool_before={}",
-            status.as_u16(),serialize_us,sign_us,request_build_us,send_to_headers_us,
-            body_read_us,json_parse_us,total.elapsed().as_micros(),warm_before);
-        Ok(value)
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn all(&self,path:&str,query:&str)->R<Vec<Value>>{
