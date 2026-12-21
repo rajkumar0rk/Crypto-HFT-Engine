@@ -63,6 +63,12 @@ jobs:
           echo "COLLECTOR_JOURNAL_TAIL_BEGIN"
           journalctl --user -u crypto-hft-engine-collector.service --since "6 hours ago" -n 160 --no-pager -o cat 2>/dev/null | tail -100
           echo "COLLECTOR_JOURNAL_TAIL_END"
+          echo "COLLECTOR_LAST_START_LOG_BEGIN"
+          tail -n 220 "$root/logs/crypto-hft-engine-collector.log" 2>/dev/null || true
+          echo "COLLECTOR_LAST_START_LOG_END"
+          echo "COLLECTOR_SYSTEMD_JOURNAL_BEGIN"
+          journalctl --user -u crypto-hft-engine-collector.service --since "20 minutes ago" -n 180 --no-pager -o short-iso 2>/dev/null || true
+          echo "COLLECTOR_SYSTEMD_JOURNAL_END"
           echo "COLLECTOR_LOCK_DIAGNOSTIC_BEGIN"
           lock="$root/data/portfolio.lock"
           ls -l "$lock" "$root/bin/live.sh" "$root/bin/crypto-hft-engine" 2>/dev/null || true
