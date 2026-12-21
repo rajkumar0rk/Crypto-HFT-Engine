@@ -1,10 +1,10 @@
 //! Continuous live paper portfolio with asynchronous rotating journal.
-use crate::{Config,paper::PaperConfig,portfolio::Portfolio,raw::{Frame,spawn_sources},status,feed,journal};
+use crate::{Config,paper::PaperConfig,portfolio::Portfolio,raw::{Frame,spawn_live_sources},status,feed,journal};
 use std::{fs::{self,File,OpenOptions},io::{self,BufWriter,Write},path::{Path,PathBuf},process::Command,sync::{Arc,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use tokio::sync::mpsc;
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const SEGMENT_MAX:u64=128*1024*1024;
-const QUEUE:usize=128;
+const QUEUE:usize=4096;
 enum Item{Frame(Frame),Status(String,String),DurableResearch(String,tokio::sync::oneshot::Sender<()>),Finish}
 const CHECKPOINT_VERSION:u32=1;
 const CHECKPOINT_ONLY_VERSION:u32=2;
@@ -237,10 +237,12 @@ fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,st
     while let Some(item)=rx.blocking_recv(){
         match item{
             Item::Status(body,serialized)=>{
-                let checkpoint=format!("{{\"version\":{},\"run\":{},\"index\":0,\"offset\":0,\"portfolio\":{}}}",CHECKPOINT_ONLY_VERSION,
-                    serde_json::to_string(&run).map_err(io::Error::other)?,serialized);
-                status::durable_write(&data.join("portfolio-checkpoint.json"),checkpoint.as_bytes())?;
-                persist_forward_receipts(&data,&serialized,&mut audit_highwater)?;
+                if !serialized.is_empty(){
+                    let checkpoint=format!("{{\"version\":{},\"run\":{},\"index\":0,\"offset\":0,\"portfolio\":{}}}",CHECKPOINT_ONLY_VERSION,
+                        serde_json::to_string(&run).map_err(io::Error::other)?,serialized);
+                    status::durable_write(&data.join("portfolio-checkpoint.json"),checkpoint.as_bytes())?;
+                    persist_forward_receipts(&data,&serialized,&mut audit_highwater)?;
+                }
                 status::atomic_write(&status_path,&body)?;
                 if last_capacity.elapsed()>=Duration::from_secs(60){
                     if !capacity(&data,budget)?{stop.store(true,Ordering::Release);}
@@ -289,16 +291,22 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     fs::create_dir_all(data)?;
     if !capacity(data,budget)?{return Err("storage capacity guard: cannot start".into());}
     let record_raw=std::env::var("HFT_RECORD_RAW_TICKS").as_deref()!=Ok("0");
+    let native_only=std::env::var("HFT_NATIVE_ONLY").as_deref()==Ok("1");
+    if native_only&&record_raw{return Err("native-only mode cannot enable raw recording".into());}
     let utc=journal::utc_ns()?;
-    let (mut portfolio,_,recovered)=restore(data,cfg,p,utc)?;
+    let (mut portfolio,_,recovered)=if native_only{
+        (Portfolio::new(utc,cfg,p)?,0,0)
+    }else{restore(data,cfg,p,utc)?};
     let start=Arc::new(Instant::now());let boot=journal::utc_ns()?;let anchor=portfolio.anchor();
     let offset=boot.checked_sub(anchor).ok_or("clock before portfolio anchor")?;
-    if offset<portfolio.last_event(){return Err("clock regressed while recovering".into());}
-    if portfolio.event_count()>0{portfolio.recover_gap(offset)?;}
-    portfolio.enable_funding(offset);
-    if std::env::var("HFT_RETIRE_EXPERIMENTS").as_deref()==Ok("1"){portfolio.retire_experiments(offset);}
-    portfolio.load_candidate(data)?;
-    if !record_raw&&std::env::var("HFT_FORWARD_PAPER").as_deref()==Ok("1"){portfolio.enable_forward();}
+    if !native_only{
+        if offset<portfolio.last_event(){return Err("clock regressed while recovering".into());}
+        if portfolio.event_count()>0{portfolio.recover_gap(offset)?;}
+        portfolio.enable_funding(offset);
+        if std::env::var("HFT_RETIRE_EXPERIMENTS").as_deref()==Ok("1"){portfolio.retire_experiments(offset);}
+        portfolio.load_candidate(data)?;
+        if !record_raw&&std::env::var("HFT_FORWARD_PAPER").as_deref()==Ok("1"){portfolio.enable_forward();}
+    }
     let run=format!("live-{boot}");
     let root=data.join("live").join(&run);
     if record_raw{fs::create_dir_all(&root)?;File::open(root.parent().unwrap())?.sync_all()?;File::open(data)?.sync_all()?;}
@@ -310,8 +318,10 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
         std::thread::spawn(move||if record_raw{writer(disk_rx,data,root,path,anchor,rotate_secs*1_000_000_000,budget,stop)}else{checkpoint_only_writer(disk_rx,data,run,path,budget,stop)})};
     let mut initial=portfolio.snapshot(&run,"recovering",offset);
     initial["raw_tick_recording"]=record_raw.into();
-    send(&disk_tx,Item::Status(initial.to_string(),portfolio.checkpoint_json(record_raw)?)).await?;
-    let (tx,mut rx)=mpsc::channel(QUEUE);let mut tasks=spawn_sources(start.clone(),tx);
+    initial["legacy_research_paused"]=native_only.into();
+    let initial_checkpoint=if native_only{String::new()}else{portfolio.checkpoint_json(record_raw)?};
+    send(&disk_tx,Item::Status(initial.to_string(),initial_checkpoint)).await?;
+    let (tx,mut rx)=mpsc::channel(QUEUE);let mut tasks=spawn_live_sources(start.clone(),tx);
     let paper_dir=data.join("native-paper");
     let mut leadlag=if paper_dir.exists(){crate::leadlag::Observer::open_paper(&paper_dir)?}else{crate::leadlag::Observer::default()};
     let mut ipc=crate::signal_ipc::Publisher::new(data)?;
@@ -344,12 +354,14 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
                 let utc=anchor.saturating_add(now);ipc.production(leadlag.live_signals(utc),utc);
                 snapshot["native_leadlag"]=leadlag.report(anchor.saturating_add(now));
                 snapshot["raw_tick_recording"]=record_raw.into();
+                snapshot["legacy_research_paused"]=native_only.into();
                 let now_ms=status::unix_ms();
-                if !record_raw&&now_ms.saturating_sub(last_sample)>=2_000{
+                if !native_only&&std::env::var("HFT_RECORD_SIGNAL_SAMPLES").as_deref()==Ok("1")&&!record_raw&&now_ms.saturating_sub(last_sample)>=2_000{
                     if let Err(e)=record_signal_sample(data,&snapshot,now_ms){eprintln!("signal sample storage unavailable: {}",e.kind());}
                     last_sample=now_ms;
                 }
-                if let Err(e)=send(&disk_tx,Item::Status(snapshot.to_string(),portfolio.checkpoint_json(record_raw)?)).await{break Err(e);}
+                let checkpoint=if native_only{String::new()}else{portfolio.checkpoint_json(record_raw)?};
+                if let Err(e)=send(&disk_tx,Item::Status(snapshot.to_string(),checkpoint)).await{break Err(e);}
             }
             f=rx.recv()=>{
                 let Some(mut f)=f else{break Err("raw source queue closed".into());};
@@ -357,12 +369,14 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
                 let utc=anchor.saturating_add(offset.saturating_add(feed::ns(&start)));
                 leadlag.observe(f.source,anchor.saturating_add(f.at),&f.bytes,utc);
                 if f.source<=1{ipc.production(leadlag.live_signals(utc),utc);}
-                let revision=portfolio.research_revision();
-                if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){break Err(e);}
-                if !record_raw&&revision!=portfolio.research_revision(){
-                    let (ack,done)=tokio::sync::oneshot::channel();
-                    if let Err(e)=send(&disk_tx,Item::DurableResearch(portfolio.checkpoint_json(record_raw)?,ack)).await{break Err(e);}
-                    if !matches!(tokio::time::timeout(Duration::from_secs(5),done).await,Ok(Ok(()))){break Err("research transition checkpoint failed".into());}
+                if !native_only{
+                    let revision=portfolio.research_revision();
+                    if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){break Err(e);}
+                    if !record_raw&&revision!=portfolio.research_revision(){
+                        let (ack,done)=tokio::sync::oneshot::channel();
+                        if let Err(e)=send(&disk_tx,Item::DurableResearch(portfolio.checkpoint_json(record_raw)?,ack)).await{break Err(e);}
+                        if !matches!(tokio::time::timeout(Duration::from_secs(5),done).await,Ok(Ok(()))){break Err("research transition checkpoint failed".into());}
+                    }
                 }
                 if record_raw{if let Err(e)=send(&disk_tx,Item::Frame(f)).await{break Err(e);}}
             }
@@ -375,7 +389,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
         while let Ok(mut f)=rx.try_recv(){
             f.at=f.at.saturating_add(offset);
             leadlag.observe(f.source,anchor.saturating_add(f.at),&f.bytes,anchor.saturating_add(offset.saturating_add(feed::ns(&start))));
-            if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){outcome=Err(e);break;}
+            if !native_only{if let Err(e)=portfolio.apply(f.source,f.at,&f.bytes,offset.saturating_add(feed::ns(&start))){outcome=Err(e);break;}}
             if record_raw{if let Err(e)=send(&disk_tx,Item::Frame(f)).await{outcome=Err(e);break;}}
         }
     }
@@ -384,7 +398,9 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     let mut final_status=portfolio.snapshot(&run,state,offset.saturating_add(feed::ns(&start)));
     final_status["raw_tick_recording"]=record_raw.into();
     final_status["native_leadlag"]=leadlag.report(anchor.saturating_add(offset.saturating_add(feed::ns(&start))));
-    let _=send(&disk_tx,Item::Status(final_status.to_string(),portfolio.checkpoint_json(record_raw)?)).await;
+    final_status["legacy_research_paused"]=native_only.into();
+    let final_checkpoint=if native_only{String::new()}else{portfolio.checkpoint_json(record_raw)?};
+    let _=send(&disk_tx,Item::Status(final_status.to_string(),final_checkpoint)).await;
     let _=send(&disk_tx,Item::Finish).await;drop(disk_tx);
     let segments=disk.join().map_err(|_|"journal writer panic")??;
     if record_raw{status::atomic_write(&root.join("final-status.json"),&final_status.to_string())?;}
