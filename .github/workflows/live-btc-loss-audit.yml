@@ -510,3 +510,5 @@ jobs:
 # Read-only refresh for 2026-12-21 IST cancellation review.
 
 # Inventory active services and timers before the 2026-12-21 execution-stack cleanup.
+
+# Read-only process snapshot during guarded BTC paper cutover.
