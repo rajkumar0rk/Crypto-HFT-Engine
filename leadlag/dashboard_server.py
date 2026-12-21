@@ -1,5 +1,5 @@
 """Loopback read-only dashboard. Existing Caddy authentication/allowlist retained."""
-import json,sys,sqlite3
+import json,sys,sqlite3,time
 from http.server import HTTPServer,BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
@@ -24,6 +24,7 @@ def build_handler(root):
                     v=lambda k,default:q.get(k,[default])[0]
                     snap=v("snapshot",None)
                     result=page(root,v("asset","ALL"),int(v("page","1")),int(v("size","10")),None if snap is None else int(snap))
+                    result["server_now_ms"]=int(time.time()*1000)
                     body=json.dumps(result,allow_nan=False).encode();kind="application/json"
                 elif u.path in ("/status.json","/leadlag.json","/live-btc.json"):
                     # Older collectors embed recent history in the status file.
@@ -40,6 +41,7 @@ def build_handler(root):
                             result["live_btc"]={k:live.get(k) for k in fields} if live.get("asset")=="BTC" and live.get("mode") in ("live_btc_preflight","live_btc_execution") else None
                         except (OSError,ValueError,TypeError,AttributeError):
                             result["live_btc"]=None
+                    result["server_now_ms"]=int(time.time()*1000)
                     body=json.dumps(result,allow_nan=False).encode();kind="application/json"
                 else:
                     body=(root/"public"/("live-btc.html" if u.path=="/live-btc.html" else "index.html")).read_bytes();kind="text/html; charset=utf-8"
