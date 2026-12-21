@@ -145,3 +145,4 @@ jobs:
 # Deployment request: stage the latest 0.2222% / 0.05555% release for guarded activation.
 
 # Stage the exact Live BTC threshold release currently committed on main; do not restart here.
+# Re-stage native-only collector with nonzero paper latency and direct free-space guard.
