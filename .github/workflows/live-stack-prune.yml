@@ -1,5 +1,8 @@
 name: Keep only Live BTC and matching BTC paper
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-stack-prune.yml']
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -38,7 +41,7 @@ jobs:
           root="$HOME/.local/share/crypto-hft-engine"
           live=crypto-hft-engine-live-btc-execution.service
           collector=crypto-hft-engine-collector.service
-          commit="STAGED_COMMIT_PLACEHOLDER"
+          commit="306993a4e1cb0dce9e6a3f3881bea29ee11d4b36"
           [[ "$commit" =~ ^[a-f0-9]{40}$ ]]
           staged="$root/staged-crypto-hft-engine/$commit"
           test -x "$staged/crypto-hft-engine"
@@ -63,7 +66,7 @@ jobs:
           age=time.time()*1000-float(s["updated_ms"])
           assert flags==[b"HFT_LIVE_WRITE=YES"]
           assert s.get("mode")=="live_btc_execution" and s.get("state")=="waiting_for_signal"
-          assert 0<=age<10000 and s.get("orders_enabled") is True
+          assert 0<=age<10000 and s.get("orders_enabled") is True and s.get("signal_fresh") is True
           assert s.get("account_preflight_verified") is True
           assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
           assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
@@ -145,6 +148,21 @@ jobs:
             sleep 1
           done
           test "$ready" = 1
+          python3 - "$root/public/live-btc.json" "$live_pid" <<'PY'
+          import json,sys,time
+          s=json.load(open(sys.argv[1]))
+          with open("/proc/"+sys.argv[2]+"/environ","rb") as f:
+              env=f.read().split(bytes([0]))
+          flags=[v for v in env if v.startswith(b"HFT_LIVE_WRITE=")]
+          age=time.time()*1000-float(s["updated_ms"])
+          assert flags==[b"HFT_LIVE_WRITE=YES"]
+          assert 0<=age<10000 and s.get("mode")=="live_btc_execution"
+          assert s.get("signal_fresh") is True and s.get("orders_enabled") is True
+          assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
+          assert s.get("entry_gap_ppm")==1667 and s.get("exit_gap_quarter_ppm")==1667
+          print("LIVE_SIGNAL_AFTER_COLLECTOR_RESTART=PASS")
+          print("LIVE_STATUS_AGE_MS="+str(round(age)))
+          PY
           new_collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
           test "$new_collector_pid" -gt 0
           expected="$(sha256sum "$staged/crypto-hft-engine" | awk '{print $1}')"
