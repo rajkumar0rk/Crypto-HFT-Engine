@@ -24,7 +24,7 @@ from typing import Any
 
 CAPS_PPM = (500, 750, 1000, 1500)
 TICK_MICRO = 500_000  # BTCUSD tick size: USD 0.50, represented in micro-USD.
-QUOTE_MAX_AGE_NS = 500_000_000
+QUOTE_MAX_AGE_NS = 300_000_000
 ARRIVAL_SETTLE_NS = 100_000_000
 MAX_RAW_SEGMENT_SECONDS = 180
 MIN_FREE_BYTES = 1_610_612_736  # pause below 1.5 GiB free; never delete existing evidence.
@@ -117,8 +117,14 @@ def nearest_quote(quotes: collections.deque, timestamp_ns: int) -> dict[str, Any
     # Causal lookup only: never use a quote received after the event timestamp.
     for q in reversed(quotes):
         received = q["received_utc_ns"]
+        exchange = q.get("exchange_ns")
         if received <= timestamp_ns:
-            return q if timestamp_ns - received <= QUOTE_MAX_AGE_NS else None
+            if exchange is None or exchange > timestamp_ns:
+                return None
+            return q if (
+                timestamp_ns - received <= QUOTE_MAX_AGE_NS
+                and timestamp_ns - exchange <= QUOTE_MAX_AGE_NS
+            ) else None
     return None
 
 
