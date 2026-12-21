@@ -1,0 +1,236 @@
+name: Repair dashboard and verify Live plus native paper
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/repair-dashboard.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate dashboard, exporter and paper history
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m py_compile leadlag/dashboard_export.py leadlag/paper_history.py leadlag/dashboard_server.py
+          python3 -m unittest discover -s leadlag -p 'test_dashboard_export.py' -v
+          python3 -m unittest discover -s leadlag -p 'test_paper_history.py' -v
+          python3 -m unittest discover -s leadlag -p 'test_dashboard_server.py' -v
+          python3 -c 'from pathlib import Path; import re; files=[("deploy/vps/index.html","/tmp/index.js"),("dashboard/live-btc.html","/tmp/live-btc.js")]; [(Path(dst).write_text(re.search(r"<script>([\s\S]*?)</script>",Path(src).read_text()).group(1))) for src,dst in files]'
+          node --check /tmp/index.js
+          node --check /tmp/live-btc.js
+          bash -n deploy/vps/leadlag-dashboard.sh
+          tar -czf dashboard-repair.tar.gz leadlag/dashboard_export.py leadlag/paper_history.py leadlag/dashboard_server.py deploy/vps/index.html dashboard/live-btc.html
+      - name: Deploy dashboard-only repair and verify Live plus paper without restarting trading
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          scp "${opts[@]}" dashboard-repair.tar.gz "$VPS_USER@$VPS_HOST:.hft-dashboard-repair-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          run="$1"
+          [[ "$run" =~ ^[0-9]+$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          live=crypto-hft-engine-live-btc-execution.service
+          collector=crypto-hft-engine-collector.service
+          dashboard=crypto-hft-engine-dashboard.service
+          exporter=crypto-hft-engine-leadlag-dashboard.service
+          timer=crypto-hft-engine-leadlag-dashboard.timer
+          package="$HOME/.hft-dashboard-repair-$run.tar.gz"
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"; rm -f "$package"' EXIT
+          tar -xzf "$package" -C "$stage"
+
+          # Record and guard the two trading processes before touching dashboard files.
+          systemctl --user is-active --quiet "$live"
+          systemctl --user is-active --quiet "$collector"
+          systemctl --user is-active --quiet "$dashboard"
+          live_pid_before="$(systemctl --user show "$live" -p MainPID --value)"
+          collector_pid_before="$(systemctl --user show "$collector" -p MainPID --value)"
+          test "$live_pid_before" -gt 0
+          test "$collector_pid_before" -gt 0
+          live_hash_before="$(sha256sum "/proc/$live_pid_before/exe" | awk '{print $1}')"
+          collector_hash_before="$(sha256sum "/proc/$collector_pid_before/exe" | awk '{print $1}')"
+
+          # Validate current Live and paper status before publishing UI changes.
+          python3 - "$root" <<'PY'
+          import json,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1]);now=int(time.time()*1000)
+          live=json.loads((root/"public/live-btc.json").read_text())
+          status=json.loads((root/"public/status.json").read_text())
+          assert live.get("mode")=="live_btc_execution" and live.get("asset")=="BTC"
+          assert 0<=now-int(live["updated_ms"])<=10000,"Live snapshot is stale or future-dated"
+          assert live.get("orders_enabled") is True and live.get("signal_fresh") is True
+          assert live.get("account_preflight_verified") is True
+          assert live.get("restart_recovery_verified") is True and live.get("restart_recovery_checks",0)>=3
+          assert live.get("pending") is False and live.get("deferred_accounting")==0
+          assert live.get("integrity_halted") is not True and live.get("daily_loss_halted") is not True
+          if live.get("owned_lots",0)!=0: assert live.get("stop_verified") is True,"Open Live position lacks verified protection"
+          assert status.get("state")=="running" and status.get("raw_tick_recording") is False
+          assert 0<=now-int(status["updated_ms"])<=5000,"Collector status is stale or future-dated"
+          n=status["native_leadlag"];p=n["paper_shadow"]
+          assert p.get("authoritative") is True and p.get("journal_failed") is False and p.get("orders_enabled") is False
+          assert p.get("strategy")=="leadlag-b-1667-paper"
+          assert (p.get("initial_capital_usd_per_asset"),p.get("lots_per_asset"),p.get("leverage"))==(10,1,10)
+          assert abs(float(p.get("entry_gap_pct"))-0.1667)<1e-9
+          assert abs(float(p.get("exit_gap_pct"))-0.041675)<1e-9
+          btc=next(x for x in p["assets"] if x["asset"]=="BTC")
+          assert not btc.get("halted") and all(btc.get(k) is True for k in ("mark_fresh","funding_fresh","terms_fresh")),"BTC paper lacks fresh market/funding/terms evidence"
+          observer=next(x for x in n["assets"] if x["asset"]=="BTC")
+          assert observer.get("fresh") is True and observer.get("signal_age_ms",999999)<=300
+          print("PREFLIGHT_LIVE=PASS",json.dumps({k:live.get(k) for k in ("state","orders_enabled","signal_fresh","owned_lots","pending","stop_verified")}))
+          print("PREFLIGHT_NATIVE_PAPER=PASS",json.dumps({k:p.get(k) for k in ("strategy","initial_capital_usd_per_asset","lots_per_asset","leverage","entry_gap_pct","exit_gap_pct","authoritative","orders_enabled")}))
+          print("PREFLIGHT_BTC_PAPER_EVIDENCE=PASS",json.dumps({k:btc.get(k) for k in ("entries","closed","wins","cash_micro","mark_fresh","funding_fresh","terms_fresh","halted")}))
+          print("PREFLIGHT_ETH_PAPER=INACTIVE_IN_BTC_ONLY_CUTOVER")
+          PY
+
+          install -d -m 0700 "$root/bin" "$root/public" "$HOME/.config/systemd/user"
+          install -m 0700 "$stage/leadlag/dashboard_export.py" "$root/bin/leadlag-dashboard-export.py.new"
+          install -m 0600 "$stage/leadlag/paper_history.py" "$root/bin/paper_history.py.new"
+          install -m 0600 "$stage/leadlag/dashboard_server.py" "$root/bin/dashboard_server.py.new"
+          mv -f "$root/bin/leadlag-dashboard-export.py.new" "$root/bin/leadlag-dashboard-export.py"
+          mv -f "$root/bin/paper_history.py.new" "$root/bin/paper_history.py"
+          mv -f "$root/bin/dashboard_server.py.new" "$root/bin/dashboard_server.py"
+          install -m 0644 "$stage/deploy/vps/index.html" "$root/public/index.html.new"
+          install -m 0644 "$stage/dashboard/live-btc.html" "$root/public/live-btc.html.new"
+          mv -f "$root/public/index.html.new" "$root/public/index.html"
+          mv -f "$root/public/live-btc.html.new" "$root/public/live-btc.html"
+
+          cat >"$HOME/.config/systemd/user/$exporter" <<EOF
+          [Unit]
+          Description=Read-only native Lead-Lag dashboard exporter
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/bin/python3 $root/bin/leadlag-dashboard-export.py $root
+          Nice=15
+          CPUQuota=10%
+          MemoryMax=48M
+          NoNewPrivileges=yes
+          UMask=0077
+          EOF
+          cat >"$HOME/.config/systemd/user/$timer" <<'EOF'
+          [Unit]
+          Description=Refresh read-only Lead-Lag dashboard status
+          [Timer]
+          OnBootSec=3s
+          OnUnitActiveSec=5s
+          AccuracySec=1s
+          [Install]
+          WantedBy=timers.target
+          EOF
+          systemctl --user daemon-reload
+          systemctl --user enable --now "$timer"
+          systemctl --user start "$exporter"
+
+          # Restart only the dashboard HTTP process to load the updated server timestamp code.
+          systemctl --user restart "$dashboard"
+          systemctl --user is-active --quiet "$dashboard"
+          systemctl --user is-active --quiet "$timer"
+
+          ready=0
+          for attempt in $(seq 1 30); do
+            if curl -fsS --max-time 3 http://127.0.0.1:18765/status.json >/tmp/hft-status.json &&
+               curl -fsS --max-time 3 http://127.0.0.1:18765/leadlag.json >/tmp/hft-leadlag.json &&
+               curl -fsS --max-time 3 http://127.0.0.1:18765/live-btc.json >/tmp/hft-live.json; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          test "$ready" = 1
+
+          # Wait for the periodic exporter to refresh the legacy JSON projection.
+          fresh=0
+          for attempt in $(seq 1 30); do
+            if python3 - "$root/public/leadlag.json" <<'PY'
+          import json,sys,time
+          p=json.load(open(sys.argv[1]))
+          age=time.time()*1000-float(p["updated_ms"])
+          rows=p.get("strategies",[])
+          ok=0<=age<=20000 and len(rows)==2 and all(x.get("capital")==10 and x.get("lots")==1 and x.get("leverage")==10 for x in rows)
+          if ok: print("EXPORT_ROWS="+json.dumps([{k:x.get(k) for k in ("asset","strategy","capital","lots","leverage","entry_gap_pct","exit_gap_pct","entries","closed","paper_state")} for x in rows]))
+          raise SystemExit(0 if ok else 1)
+          PY
+            then fresh=1;break;fi
+            sleep 1
+          done
+          test "$fresh" = 1
+
+          # Independently inspect the dashboard's served routes and server-clock metadata.
+          python3 - <<'PY'
+          import json,time,urllib.request
+          base="http://127.0.0.1:18765/"
+          def get(path):
+              with urllib.request.urlopen(base+path,timeout=4) as r:return json.load(r)
+          status=get("status.json")
+          leadlag=get("leadlag.json")
+          live=get("live-btc.json")
+          for name,obj in (("status",status),("leadlag",leadlag),("live",live)):
+              assert isinstance(obj.get("server_now_ms"),int),name+" missing server clock"
+              stamp=obj.get("updated_ms")
+              assert isinstance(stamp,(int,float)),name+" missing timestamp"
+              age=obj["server_now_ms"]-stamp
+              print(name.upper()+"_SERVER_AGE_MS="+str(age))
+          p=status["native_leadlag"]["paper_shadow"]
+          assert p["authoritative"] and not p["journal_failed"] and p["orders_enabled"] is False
+          assert (p["initial_capital_usd_per_asset"],p["lots_per_asset"],p["leverage"])==(10,1,10)
+          assert abs(p["entry_gap_pct"]-0.1667)<1e-9 and abs(p["exit_gap_pct"]-0.041675)<1e-9
+          btc=next(x for x in p["assets"] if x["asset"]=="BTC")
+          assert not btc["halted"] and all(btc[k] is True for k in ("mark_fresh","funding_fresh","terms_fresh"))
+          assert live["mode"]=="live_btc_execution" and live["asset"]=="BTC" and live["orders_enabled"] is True
+          assert live["signal_fresh"] is True and live["account_preflight_verified"] is True
+          assert live["pending"] is False and live["deferred_accounting"]==0
+          assert status["raw_tick_recording"] is False
+          print("SERVED_NATIVE_PAPER=PASS",json.dumps({k:btc.get(k) for k in ("entries","closed","wins","cash_micro","mark_fresh","funding_fresh","terms_fresh","halted")}))
+          print("SERVED_LIVE=PASS",json.dumps({k:live.get(k) for k in ("state","orders_enabled","signal_fresh","owned_lots","pending","stop_verified")}))
+          with urllib.request.urlopen(base,timeout=4) as r: html=r.read().decode()
+          assert "Live-matched paper" in html and "Independent $100 paper accounts" not in html
+          assert "renderPaper2222(s.native_leadlag,stale)" in html
+          assert "Date.now()-stamp" not in html and "server_now_ms" in html
+          with urllib.request.urlopen(base+"live-btc.html",timeout=4) as r: live_html=r.read().decode()
+          assert "performance.now()" in live_html and "Date.now()-s.updated_ms" not in live_html
+          print("DASHBOARD_UI=PASS")
+          PY
+
+          # Ensure deployment changed neither Live nor collector process/binary.
+          test "$live_pid_before" = "$(systemctl --user show "$live" -p MainPID --value)"
+          test "$collector_pid_before" = "$(systemctl --user show "$collector" -p MainPID --value)"
+          test "$live_hash_before" = "$(sha256sum "/proc/$live_pid_before/exe" | awk '{print $1}')"
+          test "$collector_hash_before" = "$(sha256sum "/proc/$collector_pid_before/exe" | awk '{print $1}')"
+          systemctl --user is-active --quiet "$live"
+          systemctl --user is-active --quiet "$collector"
+          systemctl --user is-active --quiet "$dashboard"
+          systemctl --user is-active --quiet "$timer"
+          echo "DASHBOARD_REPAIR=PASS"
+          echo "DASHBOARD_EXPORT_TIMER=ACTIVE"
+          echo "LIVE_PID_UNCHANGED=$live_pid_before"
+          echo "COLLECTOR_PID_UNCHANGED=$collector_pid_before"
+          echo "LIVE_AND_COLLECTOR_RESTARTED=NO"
+          echo "RAW_TICK_RECORDING=DISABLED"
+          echo "EXCHANGE_ORDERS_FROM_PAPER=DISABLED"
+          REMOTE
