@@ -93,3 +93,4 @@ jobs:
           echo "COLLECTOR_PID_UNCHANGED=$collector_pid_before"
           echo "TRADING_PROCESSES_RESTARTED=NO"
           REMOTE
+# Trigger the guarded dashboard-only enablement run.
