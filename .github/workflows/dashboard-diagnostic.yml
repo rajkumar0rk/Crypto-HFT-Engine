@@ -1,0 +1,95 @@
+name: Read-only dashboard diagnostics
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/dashboard-diagnostic.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  diagnose:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 4
+    steps:
+      - name: Compare VPS clock, status timestamps and dashboard routes (read-only)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          runner_ms="$(date +%s%3N)"
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $runner_ms" <<'REMOTE'
+          set -euo pipefail
+          runner_ms="$1"
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          echo "HOST=$(hostname -s)"
+          echo "RUNNER_EPOCH_MS=$runner_ms"
+          echo "VPS_DATE=$(date -u '+%Y-%m-%dT%H:%M:%S.%3NZ')"
+          vps_ms="$(date +%s%3N)"
+          echo "VPS_EPOCH_MS=$vps_ms"
+          echo "VPS_MINUS_RUNNER_MS=$((vps_ms-runner_ms))"
+          timedatectl show -p NTPSynchronized -p NTP -p TimeUSec --no-pager 2>/dev/null || true
+          echo "SERVICES"
+          for unit in crypto-hft-engine-live-btc-execution.service crypto-hft-engine-collector.service crypto-hft-engine-dashboard.service; do
+            systemctl --user show "$unit" -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p UnitFileState --no-pager || true
+          done
+          echo "STATUS_FILE_TIMESTAMPS"
+          python3 - "$root" "$runner_ms" <<'PY'
+          import json,sys,time
+          from pathlib import Path
+          root=Path(sys.argv[1]); runner=int(sys.argv[2]); now=int(time.time()*1000)
+          def load(name):
+              try:return json.loads((root/"public"/name).read_text())
+              except Exception as e:
+                  print(name+"_ERROR="+type(e).__name__);return {}
+          for name in ("status.json","live-btc.json","leadlag.json"):
+              s=load(name)
+              stamp=s.get("updated_ms")
+              if isinstance(stamp,(int,float)):
+                  print(name+"_UPDATED_MS="+str(int(stamp)))
+                  print(name+"_AGE_VPS_MS="+str(now-int(stamp)))
+                  print(name+"_AGE_RUNNER_MS="+str(runner-int(stamp)))
+              else:print(name+"_UPDATED_MS=missing")
+              if name=="status.json":
+                  n=s.get("native_leadlag") or {}
+                  p=n.get("paper_shadow") or {}
+                  print("STATUS_STATE="+str(s.get("state")))
+                  print("STATUS_RAW_TICK_RECORDING="+str(s.get("raw_tick_recording")))
+                  print("NATIVE_PAPER_FIELDS="+",".join(sorted(p.keys())))
+                  print("NATIVE_PAPER_AUTHORITATIVE="+str(p.get("authoritative")))
+                  print("NATIVE_PAPER_ORDERS_ENABLED="+str(p.get("orders_enabled")))
+                  print("NATIVE_PAPER_STRATEGY="+str(p.get("strategy")))
+                  print("NATIVE_PAPER_ENTRY_GAP_PCT="+str(p.get("entry_gap_pct")))
+                  print("NATIVE_PAPER_EXIT_GAP_PCT="+str(p.get("exit_gap_pct")))
+                  print("NATIVE_PAPER_ENTRIES="+str(p.get("entries")))
+                  print("NATIVE_PAPER_CLOSED="+str(p.get("closed")))
+                  print("NATIVE_PAPER_ASSETS_PRESENT="+str(isinstance(p.get("assets"),list)))
+                  print("PAPER_GAP_VARIANTS="+str(n.get("paper_gap_variants")))
+              if name=="live-btc.json":
+                  for k in ("mode","asset","state","orders_enabled","signal_fresh","updated_ms","capital_micro","lots","leverage","owned_lots","pending"):
+                      print("LIVE_"+k.upper()+"="+str(s.get(k)))
+              if name=="leadlag.json":
+                  print("LEADLAG_STRATEGIES="+str([(x.get("asset"),x.get("paper_state"),x.get("error")) for x in s.get("strategies",[])]))
+          PY
+          echo "DASHBOARD_ROUTES"
+          for path in / /status.json /leadlag.json; do
+            code="$(curl -sS --max-time 4 -o /tmp/dash-response -w '%{http_code}' "http://127.0.0.1:18765$path" || true)"
+            echo "ROUTE_${path//\//_}_HTTP=$code"
+          done
+          REMOTE
