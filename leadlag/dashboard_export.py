@@ -43,21 +43,39 @@ def snapshot(root,asset,port,now):
         actual_exchange_funding=False,errors=h["errors"])
 
 def native_rows(root,now):
-    # The original SQLite archive remains immutable and authoritative for
-    # pre-cutover history. Native state owns only subsequent transitions.
+    # The native paper ledger is the single source of truth after cutover.
+    # Never reuse the retired $100 / 5-lot paper configuration.
     s=json.loads((root/"public/status.json").read_text())
-    n=s["native_leadlag"]["paper_shadow"]
-    if not n["authoritative"] or n["journal_failed"] or now-s["updated_ms"]/1000>10:
-        raise ValueError("native ledger unavailable or stale")
+    n=s["native_leadlag"]
+    p=n["paper_shadow"]
+    if (not p["authoritative"] or p["journal_failed"] or
+        now-s["updated_ms"]/1000>10 or now<s["updated_ms"]/1000):
+        raise ValueError("native ledger unavailable, future-dated, or stale")
+    capital=float(p["initial_capital_usd_per_asset"])
+    lots=int(p["lots_per_asset"])
+    leverage=int(p["leverage"])
+    entry_gap=p.get("entry_gap_pct")
+    exit_gap=p.get("exit_gap_pct")
+    strategy=p["strategy"]
     out=[]
-    for p in n["assets"]:
-        asset=p["asset"];name=asset+"-LEAD-LAG-L1";qty=.005 if asset=="BTC" else .05
-        pos=p["position"]
-        if pos:pos=dict(side=1 if pos["side"]=="Long" else -1,entry=pos["entry"]/1e6,margin=pos["margin"]/1e6)
-        out.append(dict(asset=asset,strategy=name,capital=100,lots=5,leverage=10,paper_state="halted" if p["halted"] else "ready" if all(p[k] for k in ("mark_fresh","funding_fresh","terms_fresh")) else "waiting-for-market-evidence",
-            entries=p["entries"],closed=p["closed"],wins=p["wins"],closed_net_usd=p["known_net_micro"]/1e6,unknown_net_trades=p["unknown_trades"],
-            cash=None if p["cash_micro"] is None else p["cash_micro"]/1e6,position=pos,missing_funding=p["missing_funding"],
-            order_state="disabled",actual_exchange_fills=False,actual_exchange_funding=False,exchange_orders_submitted=0,source="native_rust"))
+    for row in p["assets"]:
+        asset=row["asset"]
+        pos=row["position"]
+        if pos:
+            pos=dict(side=1 if pos["side"]=="Long" else -1,
+                     entry=pos["entry"]/1e6,margin=pos["margin"]/1e6)
+        out.append(dict(
+            asset=asset,strategy=strategy,capital=capital,lots=lots,leverage=leverage,
+            entry_gap_pct=entry_gap,exit_gap_pct=exit_gap,
+            paper_state=("halted" if row["halted"] else
+                "ready" if asset=="BTC" and all(row[k] for k in ("mark_fresh","funding_fresh","terms_fresh"))
+                else "inactive" if asset!="BTC" else "waiting-for-market-evidence"),
+            entries=row["entries"],closed=row["closed"],wins=row["wins"],
+            closed_net_usd=row["known_net_micro"]/1e6,unknown_net_trades=row["unknown_trades"],
+            cash=None if row["cash_micro"] is None else row["cash_micro"]/1e6,
+            position=pos,missing_funding=row["missing_funding"],
+            order_state="disabled",actual_exchange_fills=False,actual_exchange_funding=False,
+            exchange_orders_submitted=0,source="native_rust"))
     return out
 
 def demo_execution(root,now):
