@@ -50,9 +50,9 @@ class LiveIocShadowTests(unittest.TestCase):
         quotes = __import__("collections").deque([older, future])
         self.assertEqual(shadow.nearest_quote(quotes, 200), older)
         self.assertIsNone(shadow.nearest_quote(quotes, 50))
-        delayed_exchange = dict(self.quote, received_utc_ns=190, exchange_ns=1)
+        delayed_exchange = dict(self.quote, received_utc_ns=400_000_000, exchange_ns=1)
         self.assertIsNone(shadow.nearest_quote(
-            __import__("collections").deque([delayed_exchange]), 200))
+            __import__("collections").deque([delayed_exchange]), 400_000_000))
 
     def test_delta_ob_l1_decoder(self):
         payload = (b'{"type":"ob_l1","sy":"BTCUSD","bp":"50000.0","ap":"50000.5",'
