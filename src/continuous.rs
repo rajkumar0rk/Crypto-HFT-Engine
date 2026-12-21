@@ -244,7 +244,7 @@ fn checkpoint_only_writer(mut rx:mpsc::Receiver<Item>,data:PathBuf,run:String,st
                     persist_forward_receipts(&data,&serialized,&mut audit_highwater)?;
                 }
                 status::atomic_write(&status_path,&body)?;
-                if last_capacity.elapsed()>=Duration::from_secs(60){
+                if budget>0&&last_capacity.elapsed()>=Duration::from_secs(60){
                     if !capacity(&data,budget)?{stop.store(true,Ordering::Release);}
                     last_capacity=Instant::now();
                 }
@@ -289,10 +289,15 @@ async fn send(tx:&mpsc::Sender<Item>,item:Item)->R<()>{
 pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u64>,cfg:Config,p:PaperConfig,budget:u64)->R<()>{
     if !(1..=3600).contains(&rotate_secs)||duration.is_some_and(|v|v==0||v>86400){return Err("invalid continuous run duration/rotation".into());}
     fs::create_dir_all(data)?;
-    if !capacity(data,budget)?{return Err("storage capacity guard: cannot start".into());}
     let record_raw=std::env::var("HFT_RECORD_RAW_TICKS").as_deref()!=Ok("0");
     let native_only=std::env::var("HFT_NATIVE_ONLY").as_deref()==Ok("1");
     if native_only&&record_raw{return Err("native-only mode cannot enable raw recording".into());}
+    if native_only{
+        let free=fs2::available_space(data)?;
+        if free<512*1024{return Err("native-only storage guard: less than 512 KiB free".into());}
+    }else if !capacity(data,budget)?{
+        return Err("storage capacity guard: cannot start".into());
+    }
     let utc=journal::utc_ns()?;
     let (mut portfolio,_,recovered)=if native_only{
         (Portfolio::new(utc,cfg,p)?,0,0)
