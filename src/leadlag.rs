@@ -1,19 +1,19 @@
 //! Shared native Lead-Lag B signal kernel. No I/O, private API or heap allocation.
 use crate::{Quote,Side,Venue};
 use std::time::Instant;
-pub const MAX_AGE_NS:u64=2_000_000_000;
-pub const MAX_SKEW_NS:u64=1_000_000_000;
-pub const ENTRY_GAP_PPM:i128=2222;
-pub const EXIT_GAP_QUARTER_PPM:i128=2222;
+pub const MAX_AGE_NS:u64=300_000_000;
+pub const MAX_SKEW_NS:u64=150_000_000;
+pub const ENTRY_GAP_PPM:i128=1667;
+pub const EXIT_GAP_QUARTER_PPM:i128=1667;
 pub const DEMO_ENTRY_GAP_PPM:i128=1250;
 pub const DEMO_EXIT_GAP_QUARTER_PPM:i128=1250;
-pub const PAPER_GAPS_PPM:[u32;4]=[1667,1250,2000,2222];
+pub const PAPER_GAPS_PPM:[u32;1]=[1667];
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub enum Asset{Btc,Eth}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub enum Action{Hold,OpenLong,OpenShort,CloseLong,CloseShort}
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)] pub struct Signal{pub asset:Asset,pub binance:Quote,pub delta:Quote,pub observed_ns:u64}
 fn valid(q:Quote,now:u64)->bool{
     q.bid>0&&q.ask>=q.bid&&q.bid_size>0&&q.ask_size>0&&
-    q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.exchange_ns<=MAX_AGE_NS
+    q.exchange_ns<=q.received_ns&&q.received_ns<=now&&now-q.received_ns<=MAX_AGE_NS&&now-q.exchange_ns<=MAX_AGE_NS
 }
 impl Signal{
     pub fn new(asset:Asset,b:Quote,d:Quote,now:u64)->Option<Self>{
@@ -137,8 +137,8 @@ pub fn benchmark(n:u64){
             assert_eq!(rules(-exit).short,Action::CloseShort);
             assert_eq!(rules(-exit-1).short,Action::Hold);
         }
-        assert_eq!(ENTRY_GAP_PPM,2222);
-        assert_eq!(EXIT_GAP_QUARTER_PPM,2222);
+        assert_eq!(ENTRY_GAP_PPM,1667);
+        assert_eq!(EXIT_GAP_QUARTER_PPM,1667);
     }
     #[test]fn shared_percentage_gaps_exact_for_btc_and_eth(){
         for (asset,price) in [(Asset::Btc,50_000_000_000i64),(Asset::Eth,2_000_000_000i64)]{
@@ -209,37 +209,31 @@ pub(crate) fn decode_l1(source:u8,bytes:&[u8],received:u64)->Option<(Asset,Venue
 }
 #[derive(Default)]pub struct Observer{
     engine:Shared,updates:[u64;2],valid_pairs:[u64;2],last:[Option<Signal>;2],
-    hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,variants:Vec<crate::leadlag_native_paper::Shadow>,
+    hist:crate::status::Hist,shadow:crate::leadlag_native_paper::Shadow,
 }
 impl Observer{
     pub fn open_paper(dir:&std::path::Path)->std::io::Result<Self>{
-        let mut s=Self::default();s.shadow=crate::leadlag_native_paper::Shadow::open(dir)?;
-        for gap in PAPER_GAPS_PPM{
-            let variant=dir.with_file_name(format!("native-paper-{gap}"));
-            if variant.join("active").is_file(){
-                match crate::leadlag_native_paper::Shadow::open_percent(&variant,gap){
-                    Ok(v)=>s.variants.push(v),
-                    Err(e)=>eprintln!("isolated {gap} ppm research journal unavailable: {e}")
-                }
-            }
-        }
+        let paper_dir=dir.with_file_name("native-paper-live-1667");
+        if !paper_dir.join("active").is_file(){return Err(std::io::Error::other("Live-matched BTC paper ledger is not activated"));}
+        let mut s=Self::default();
+        s.shadow=crate::leadlag_native_paper::Shadow::open_percent(&paper_dir,1667)?;
         Ok(s)
     }
-    pub fn refresh_paper_activation(&mut self){self.shadow.refresh_activation();for v in &mut self.variants{v.refresh_activation();}}
-    pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);for p in &mut self.variants{p.load_terms(v,now);}}
+    pub fn refresh_paper_activation(&mut self){self.shadow.refresh_activation();}
+    pub fn load_paper_terms(&mut self,v:&serde_json::Value,now:u64){self.shadow.load_terms(v,now);}
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
         let venue=if source==0{Venue::Delta}else{Venue::Binance};
         if bytes.is_empty(){
-            self.shadow.observe(source,received,bytes,now);for p in &mut self.variants{p.observe(source,received,bytes,now);}
-            for asset in [Asset::Btc,Asset::Eth]{
-                self.engine.update(asset,venue,None,now,None,None);
-            }
+            self.shadow.observe(source,received,bytes,now);
+            for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}
             self.last=[None;2];return
         }
-        // Avoid JSON decoding depth and trade frames a second time.
-        let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
-        if !bytes.windows(marker.len()).any(|w|w==marker){if source==0{self.shadow.observe(source,received,bytes,now);for p in &mut self.variants{p.observe(source,received,bytes,now);}}return}
+        let marker=if source==0{b"\\"ob_l1\\"".as_slice()}else{b"\\"bookTicker\\"".as_slice()};
+        if !bytes.windows(marker.len()).any(|w|w==marker){
+            if source==0{self.shadow.observe(source,received,bytes,now);}
+            return
+        }
         let begin=Instant::now();
         if let Some((asset,v,q))=decode_l1(source,bytes,received){
             let i=if asset==Asset::Btc{0}else{1};
@@ -247,8 +241,12 @@ impl Observer{
             let d=self.engine.update(asset,v,Some(q),now,None,None);
             self.last[i]=d.map(|d|d.signal);
             self.valid_pairs[i]+=u64::from(d.is_some());
-            self.shadow.on_quote(asset,v,q,now);for p in &mut self.variants{p.on_quote(asset,v,q,now);}
-        }else{self.shadow.observe(source,received,b"",now);for p in &mut self.variants{p.observe(source,received,b"",now);}for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}self.last=[None;2];}
+            if asset==Asset::Btc{self.shadow.on_quote(asset,v,q,now);}
+        }else{
+            self.shadow.observe(source,received,b"",now);
+            for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}
+            self.last=[None;2];
+        }
         self.hist.add(begin.elapsed().as_nanos().min(u64::MAX as u128)as u64);
     }
     pub fn live_signals(&self,now:u64)->[Option<Signal>;2]{
@@ -264,27 +262,25 @@ impl Observer{
                 "fresh":fresh.is_some(),"flat_candidate":flat,"long_candidate":rules.map(|r|format!("{:?}",r.long)),"short_candidate":rules.map(|r|format!("{:?}",r.short)),"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000),"shared_quote_pair":fresh.map(|s|serde_json::json!({"binance":s.binance,"delta":s.delta,"observed_ns":s.observed_ns}))})
         }).collect::<Vec<_>>();
         serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":self.shadow.authoritative(),
-            "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":100,"lots_per_asset":5,"leverage":10,"activation":"disabled"},
-            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now),"paper_gap_variants":self.variants.iter().map(|v|{let mut r=v.report(now);if let Some(rows)=r["assets"].as_array_mut(){for a in rows{if let Some(o)=a.as_object_mut(){o.remove("native_history");}}}r}).collect::<Vec<_>>()})
+            "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":10,"lots_per_asset":1,"leverage":10,"activation":"disabled"},
+            "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now),"paper_gap_variants":[]})
     }
 }
 #[cfg(test)]mod observer_tests{
     use super::*;
-    #[test]fn raw_eth_and_gap_are_independent(){
+    #[test]fn observer_is_btc_only_and_rejects_old_quote_pairs(){
         let mut o=Observer::default();let t=1_775_000_000_000_000_000u64;
-        o.observe(0,t,br#"{"type":"ob_l1","sy":"ETHUSD","bp":"2000","ap":"2000","bs":"5","as":"5","ts":1775000000000000}"#,t);
-        o.observe(1,t,br#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","s":"ETHUSDT","b":"2004.5","a":"2004.5","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":1}}"#,t);
+        o.observe(0,t,br#"{"type":"ob_l1","sy":"BTCUSD","bp":"50000","ap":"50000.5","bs":"5","as":"5","ts":1775000000000000}"#,t);
+        o.observe(1,t,br#"{"stream":"btcusdt@bookTicker","data":{"e":"bookTicker","s":"BTCUSDT","b":"50100.5","a":"50101","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":1}}"#,t);
         let report=o.report(t);
-        assert_eq!(report["assets"][0]["fresh"],false);
-        assert_eq!(report["assets"][1]["fresh"],true);
-        assert_eq!(report["assets"][1]["flat_candidate"],"OpenLong");
-        assert_eq!(report["assets"][1]["long_candidate"],"Hold");
-        assert_eq!(report["assets"][1]["short_candidate"],"CloseShort");
+        assert_eq!(report["assets"][0]["fresh"],true);
+        assert_eq!(report["assets"][1]["fresh"],false);
+        assert_eq!(report["paper_gap_variants"].as_array().unwrap().len(),0);
         assert_eq!(report["execution_readiness"]["live_execution_wired"],false);
         assert_eq!(report["execution_readiness"]["authenticated_demo_verified"],false);
-        assert_eq!(o.report(t+MAX_AGE_NS+1)["assets"][1]["fresh"],false);
+        assert_eq!(o.report(t+MAX_AGE_NS+1)["assets"][0]["fresh"],false);
         o.observe(1,t+1,b"",t+1);
-        assert_eq!(o.report(t+1)["assets"][1]["fresh"],false);
+        assert_eq!(o.report(t+1)["assets"][0]["fresh"],false);
     }
 }
 
@@ -294,13 +290,13 @@ mod trace_id_tests{
     use super::*;
     fn q(bid:i64,ask:i64,t:u64,seq:u64)->Quote{Quote{bid,ask,bid_size:10,ask_size:11,exchange_ns:t,received_ns:t+1,sequence:seq}}
     #[test]fn signal_trace_id_is_stable_and_quote_pair_specific(){
-        let b=q(50_100,50_101,100,7);let d=q(50_000,50_001,101,8);
-        let a=Signal::new(Asset::Btc,b,d,200).unwrap();
-        let same=Signal::new(Asset::Btc,Quote{received_ns:9_000,..b},Quote{received_ns:10_000,..d},20_000).unwrap();
-        let changed=Signal::new(Asset::Btc,q(50_100,50_101,100,9),d,20_000).unwrap();
+        let b=q(50_100,50_101,100_000_000,7);let d=q(50_000,50_001,101_000_000,8);
+        let a=Signal::new(Asset::Btc,b,d,200_000_000).unwrap();
+        let same=Signal::new(Asset::Btc,Quote{received_ns:120_000_000,..b},Quote{received_ns:130_000_000,..d},200_000_000).unwrap();
+        let changed=Signal::new(Asset::Btc,q(50_100,50_101,100_000_000,9),d,200_000_000).unwrap();
         assert_eq!(a.trace_id(),same.trace_id(),"local receive clocks must not change the exchange signal ID");
         assert_ne!(a.trace_id(),changed.trace_id());
         assert!(a.trace_id().starts_with("llb1-btc-"));
-        assert_ne!(a.trace_id(),Signal::new(Asset::Eth,b,d,500).unwrap().trace_id());
+        assert_ne!(a.trace_id(),Signal::new(Asset::Eth,b,d,200_000_000).unwrap().trace_id());
     }
 }
