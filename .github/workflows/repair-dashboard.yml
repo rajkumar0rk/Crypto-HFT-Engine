@@ -234,3 +234,4 @@ jobs:
           echo "RAW_TICK_RECORDING=DISABLED"
           echo "EXCHANGE_ORDERS_FROM_PAPER=DISABLED"
           REMOTE
+# Trigger guarded dashboard-only repair.
