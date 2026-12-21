@@ -323,7 +323,7 @@ pub async fn run(data:&Path,status_path:&Path,rotate_secs:u64,duration:Option<u6
     send(&disk_tx,Item::Status(initial.to_string(),initial_checkpoint)).await?;
     let (tx,mut rx)=mpsc::channel(QUEUE);let mut tasks=spawn_live_sources(start.clone(),tx);
     let paper_dir=data.join("native-paper");
-    let mut leadlag=if paper_dir.exists(){crate::leadlag::Observer::open_paper(&paper_dir)?}else{crate::leadlag::Observer::default()};
+    let mut leadlag=crate::leadlag::Observer::open_paper(&paper_dir)?;
     let mut ipc=crate::signal_ipc::Publisher::new(data)?;
     let mut terms_refresh=0u64;
     let mut last_sample=0u64;
