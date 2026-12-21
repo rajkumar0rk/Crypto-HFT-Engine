@@ -229,7 +229,7 @@ impl Observer{
             for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}
             self.last=[None;2];return
         }
-        let marker=if source==0{b"\\"ob_l1\\"".as_slice()}else{b"\\"bookTicker\\"".as_slice()};
+        let marker=if source==0{b"\"ob_l1\"".as_slice()}else{b"\"bookTicker\"".as_slice()};
         if !bytes.windows(marker.len()).any(|w|w==marker){
             if source==0{self.shadow.observe(source,received,bytes,now);}
             return
