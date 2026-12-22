@@ -15,6 +15,7 @@ pub(crate) struct PostStageTiming{
     pub request_build_ns:u64,
     pub signal_to_post_invocation_ns:u64,
     pub preparation_to_post_invocation_ns:u64,
+    pub publisher_to_post_invocation_ns:Option<u64>,
     pub post_invocation_utc_ns:Option<u64>,
 }
 pub const BASE:&str="https://api.india.delta.exchange";
@@ -252,7 +253,7 @@ impl Reader{
         Ok(())
     }
     #[cfg(feature="live-orders")]
-    pub(crate) async fn post_ioc(&self,p:&Prepared,signal_started:Instant,prepared_at:Instant)->(R<Value>,PostStageTiming){
+    pub(crate) async fn post_ioc(&self,p:&Prepared,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)->(R<Value>,PostStageTiming){
         const RESPONSE_BUDGET_MS:u64=1_500;
         let mut timing=PostStageTiming::default();
         let validation_start=Instant::now();
@@ -298,6 +299,7 @@ impl Reader{
             // This is the final local boundary before the HTTP client's execute
             // future is polled. Response time and exchange matching are excluded.
             timing.post_invocation_utc_ns=crate::journal::utc_ns().ok();
+            timing.publisher_to_post_invocation_ns=timing.post_invocation_utc_ns.zip(signal_published_ns).map(|(post,published)|post.saturating_sub(published));
             timing.signal_to_post_invocation_ns=signal_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             timing.preparation_to_post_invocation_ns=prepared_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             let send_start=Instant::now();
