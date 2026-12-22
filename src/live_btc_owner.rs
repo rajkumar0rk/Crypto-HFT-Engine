@@ -1000,7 +1000,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 hot_path.preparation_to_post_invocation_ns=Some(post_stages.preparation_to_post_invocation_ns);
                 hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
                 hot_path.post_success=Some(post_result.is_ok());
-                if post_stages.post_invocation_utc_ns.is_some(){hot_path_distribution.observe(&hot_path);}
+                if post_stages.post_invoked{hot_path_distribution.observe(&hot_path);}
                 post_timing=Some((post_started_ns,post_completed_ns,post_result.is_ok()));
                 last_reconcile=Instant::now()-Duration::from_millis(500);
             }
