@@ -1,0 +1,173 @@
+name: Activate current BTC Live build with guarded preflight
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-btc-activate-current.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-btc-current-activation
+  cancel-in-progress: false
+jobs:
+  activate:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Test and build the production Live BTC owner
+        run: |
+          set -euo pipefail
+          cargo test --features live-orders
+          cargo build --release --features live-orders --bin live-btc-execution
+          mkdir package
+          install -m 0600 target/release/live-btc-execution package/live-btc-execution
+          printf '%s\n' "$GITHUB_SHA" > package/COMMIT
+          (cd package && sha256sum live-btc-execution COMMIT > SHA256SUMS)
+          tar -czf live-btc-current.tar.gz -C package .
+      - name: Guarded deployment to the existing Live BTC owner
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
+          scp "${opts[@]}" live-btc-current.tar.gz "$VPS_USER@$VPS_HOST:.hft-live-btc-current-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" <<'REMOTE'
+          set -euo pipefail
+          umask 077
+          commit="$1"; run="$2"
+          [[ "$commit" =~ ^[a-f0-9]{40}$ && "$run" =~ ^[0-9]+$ ]]
+          test "$(hostname -s)" = delta-demo-trading
+          root="$HOME/.local/share/crypto-hft-engine"
+          unit=crypto-hft-engine-live-btc-execution.service
+          collector=crypto-hft-engine-collector.service
+          demo=crypto-hft-engine-demo-execution.service
+          binary="$root/bin/live-btc-execution"
+          archive="$HOME/.hft-live-btc-current-$run.tar.gz"
+          tmp=$(mktemp -d "$HOME/.hft-live-btc-current-XXXXXX")
+          trap 'rm -rf "$tmp"; rm -f "$archive"' EXIT
+
+          systemctl --user is-active --quiet "$unit"
+          live_pid=$(systemctl --user show "$unit" -p MainPID --value)
+          collector_pid=$(systemctl --user show "$collector" -p MainPID --value)
+          demo_pid=$(systemctl --user show "$demo" -p MainPID --value)
+          test "$live_pid" -gt 0 && test "$collector_pid" -gt 0 && test "$demo_pid" -gt 0
+          collector_hash=$(sha256sum "/proc/$collector_pid/exe" | awk '{print $1}')
+          demo_hash=$(sha256sum "/proc/$demo_pid/exe" | awk '{print $1}')
+          old_updated=$(python3 - "$root/public/live-btc.json" "$live_pid" <<'PY'
+          import json,sys,time
+          path,pid=sys.argv[1:]
+          s=json.load(open(path))
+          with open("/proc/"+pid+"/environ","rb") as f:
+              flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+          age=time.time()*1000-float(s["updated_ms"])
+          assert flags==["HFT_LIVE_WRITE=YES"]
+          assert s.get("mode")=="live_btc_execution" and s.get("state")=="waiting_for_signal"
+          assert 0<=age<10000
+          assert s.get("account_preflight_verified") is True
+          assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
+          assert s.get("orders_enabled") is True and s.get("signal_fresh") is True
+          assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
+          for k in ("post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight"):
+              assert s.get(k) is False
+          assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+          assert s.get("capital_micro")==10000000 and s.get("lots")==1 and s.get("leverage")==10
+          assert s.get("entry_gap_ppm")==1667 and s.get("exit_gap_quarter_ppm")==1667
+          print(s["updated_ms"])
+          PY
+          )
+          echo "LIVE_PRE_RESTART_FLAT_RECONCILED=YES"
+
+          tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
+          (cd "$tmp" && sha256sum -c SHA256SUMS)
+          test "$(cat "$tmp/COMMIT")" = "$commit"
+          expected_hash=$(sha256sum "$tmp/live-btc-execution" | awk '{print $1}')
+          backup="$root/backup-live-btc-activation-$run"
+          mkdir -m 0700 "$backup"
+          cp -a "$binary" "$backup/live-btc-execution"
+          install -d -m 0700 "$root/staged-live-btc" "$root/staged-live-btc/$commit"
+          candidate="$root/staged-live-btc/$commit"
+          install -m 0600 "$tmp/live-btc-execution" "$candidate/live-btc-execution"
+          install -m 0600 "$tmp/COMMIT" "$candidate/COMMIT"
+          install -m 0600 "$tmp/SHA256SUMS" "$candidate/SHA256SUMS"
+          (cd "$candidate" && sha256sum -c SHA256SUMS)
+          install -m 0755 "$tmp/live-btc-execution" "$binary.new"
+          test "$(sha256sum "$binary.new" | awk '{print $1}')" = "$expected_hash"
+          mv -f "$binary.new" "$binary"
+
+          if ! systemctl --user restart "$unit"; then
+              systemctl --user stop "$unit" 2>/dev/null || true
+              install -m 0755 "$backup/live-btc-execution" "$binary.rollback"
+              mv -f "$binary.rollback" "$binary"
+              systemctl --user daemon-reload
+              systemctl --user start "$unit"
+              echo "LIVE_ACTIVATION_FAILED_OLD_BINARY_RESTORED=YES" >&2
+              exit 1
+          fi
+          systemctl --user is-active --quiet "$unit"
+          new_pid=$(systemctl --user show "$unit" -p MainPID --value)
+          test "$new_pid" -gt 0 && test "$new_pid" != "$live_pid"
+          new_running_hash=$(sha256sum "/proc/$new_pid/exe" | awk '{print $1}')
+          test "$new_running_hash" = "$expected_hash"
+          test "$collector_pid" = "$(systemctl --user show "$collector" -p MainPID --value)"
+          test "$demo_pid" = "$(systemctl --user show "$demo" -p MainPID --value)"
+          test "$collector_hash" = "$(sha256sum "/proc/$collector_pid/exe" | awk '{print $1}')"
+          test "$demo_hash" = "$(sha256sum "/proc/$demo_pid/exe" | awk '{print $1}')"
+
+          # A genuine signal may submit after startup. Do not require the account
+          # to remain flat and never create a synthetic order for this check.
+          verified=0
+          for n in $(seq 1 90); do
+              if python3 - "$root/public/live-btc.json" "$new_pid" "$old_updated" <<'PY'
+          import json,sys,time
+          path,pid,old=sys.argv[1:]
+          try:
+              s=json.load(open(path))
+              age=time.time()*1000-float(s["updated_ms"])
+              with open("/proc/"+pid+"/environ","rb") as f:
+                  flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+              assert flags==["HFT_LIVE_WRITE=YES"]
+              assert s.get("mode")=="live_btc_execution" and s["updated_ms"]>int(old)
+              assert 0<=age<10000
+              assert s.get("account_preflight_verified") is True
+              assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
+              assert s.get("order_pool_warmed") is True and s.get("signal_fresh") is True
+              assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+              p=s.get("execution_latency_percentiles",{})
+              print("POST_RESTART_STATE="+str(s.get("state")))
+              print("POST_RESTART_ORDERS_ENABLED="+str(s.get("orders_enabled")))
+              print("POST_RESTART_PENDING="+str(s.get("pending")))
+              print("POST_RESTART_OWNED_LOTS="+str(s.get("owned_lots")))
+              print("POST_RESTART_SNAPSHOT_AGE_MS="+str(round(age)))
+              print("LIVE_POST_SAMPLE_COUNT="+str(p.get("sample_count",0)))
+              print("LIVE_POST_LATENCY_PERCENTILES="+json.dumps(p.get("stages",{}),separators=(",",":")))
+              raise SystemExit(0)
+          except (OSError,ValueError,KeyError,TypeError,json.JSONDecodeError,AssertionError):
+              raise SystemExit(1)
+          PY
+              then verified=1; break; fi
+              sleep 1
+          done
+          test "$verified" = 1
+          systemctl --user is-active --quiet "$unit"
+          test "$new_pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
+          echo "LIVE_BTC_CURRENT_COMMIT_ACTIVATED=YES"
+          echo "LIVE_BTC_BINARY_SHA256=$new_running_hash"
+          echo "COLLECTOR_AND_DEMO_PROCESSES_UNCHANGED=YES"
+          echo "NO_SYNTHETIC_TEST_ORDER_SUBMITTED=YES"
+          REMOTE
