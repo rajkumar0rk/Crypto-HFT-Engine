@@ -865,7 +865,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=journal_task.take().unwrap();
                 s=h.await??; // Every order POST is gated by both durable phases.
-                if let Some(prepared)=pending_submission.clone(){
+                if let Some(mut prepared)=pending_submission.clone(){
                     // If an exit signal superseded an entry while it was still
                     // only being persisted, do not submit an already-obsolete entry.
                     let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
@@ -877,16 +877,58 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         pending_owner_started=None;exit_latch_pending=false;
                         state="entry_cancelled_before_post";
                     }else if !attempted_marker_committed{
-                        // Persist the "may have been submitted" marker before
-                        // touching the network. A crash after this point is
-                        // reconciled by client_order_id and is never re-POSTed.
-                        let mut next=s.clone();next.mark_submission_attempted(&prepared)?;
-                        let journal_store=store.clone();let mut journal_state=next;
-                        journal_task=Some(tokio::task::spawn_local(async move{
-                            journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                        }));
-                        attempted_marker_committed=true;
-                        state="marking_live_submission_attempt";
+                        // Refresh a staged intent from the newest synchronized
+                        // quote before the durable "may have been submitted" marker.
+                        // Keep the same client ID and direction; only reprice a still-valid action.
+                        let mut next=s.clone();
+                        let newest=sig.filter(|latest|{
+                            latest.observed_ns>next.pending.as_ref()
+                                .and_then(|p|p.trace.signal_observed_ns).unwrap_or(0)
+                        });
+                        let refresh_failed=if let Some(latest)=newest{
+                            let refreshed=if prepared.intent.reduce_only{
+                                p.prepare_live_btc_config(&prepared.intent,latest,journal::utc_ns()?,0,
+                                    next.config.capital_micro,next.config.leverage,next.config.lots)
+                                    .and_then(|base|live_btc::with_marketable_ioc(p,latest,base))
+                            }else{
+                                let expected=if prepared.intent.side==Direction::Buy{
+                                    crate::leadlag::Action::OpenLong
+                                }else{crate::leadlag::Action::OpenShort};
+                                if next.config.action(latest,next.owned)==expected{
+                                    live_btc::plan_config(p,latest,journal::utc_ns()?,next.config.capital_micro,
+                                        next.owned,false,&prepared.intent.id,next.config)
+                                }else{None}
+                            };
+                            if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
+                                prepared=fresh;
+                                let pending=next.pending.as_mut().ok_or("missing staged Live intent")?;
+                                pending.body=prepared.body.clone();
+                                let admitted=pending.trace.admitted_ns.unwrap_or(pending.started_ns);
+                                pending.trace=ExecutionTrace::strategy(latest,admitted,"strategy_signal_repriced");
+                                pending_submission=Some(prepared.clone());
+                                false
+                            }else{true}
+                        }else{false};
+                        if refresh_failed{
+                            // A newer quote invalidated the intent; no POST has
+                            // happened, so retire it without consuming retry budget.
+                            next.pending=None;
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_submission=None;attempted_marker_committed=false;
+                            pending_owner_started=None;
+                            state="signal_changed_before_post";
+                        }else{
+                            // Persist the exact repriced body and attempted marker
+                            // atomically in this second WAL phase before network I/O.
+                            next.mark_submission_attempted(&prepared)?;
+                            let journal_store=store.clone();let mut journal_state=next;
+                            journal_task=Some(tokio::task::spawn_local(async move{
+                                journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                            }));
+                            attempted_marker_committed=true;
+                            state="marking_live_submission_attempt";
+                        }
                     }else{
                         pending_submission=None;attempted_marker_committed=false;
                         if exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
@@ -896,6 +938,19 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             store.commit_worker(&mut next).await?;s=next;
                             pending_owner_started=None;exit_latch_pending=false;
                             state="entry_cancelled_before_post";
+                        }else if sig.is_some_and(|latest|latest.observed_ns>
+                            s.pending.as_ref().and_then(|p|p.trace.signal_observed_ns).unwrap_or(0)){
+                            // A still newer synchronized quote arrived while the
+                            // attempted marker was being fsynced. Do not submit the
+                            // older price; retire locally and admit the fresh quote.
+                            let mut next=s.clone();next.pending=None;
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{
+                                next.exit_requested=false;
+                                next.rollback_unposted_entry_attempt(&prepared);
+                            }
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_owner_started=None;exit_latch_pending=false;
+                            state="newer_quote_before_post";
                         }else if journal::utc_ns()?>=prepared.valid_until_ns{
                             // The quote expired during the durable pre-submit
                             // sequence. Since this process has not sent the POST,
