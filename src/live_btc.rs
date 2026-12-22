@@ -17,6 +17,7 @@ pub(crate) struct PostStageTiming{
     pub preparation_to_post_invocation_ns:u64,
     pub publisher_to_post_invocation_ns:Option<u64>,
     pub post_invocation_utc_ns:Option<u64>,
+    pub post_invoked:bool,
 }
 pub const BASE:&str="https://api.india.delta.exchange";
 pub const CAPITAL_MICRO:i64=10_000_000;
@@ -302,6 +303,7 @@ impl Reader{
             timing.publisher_to_post_invocation_ns=timing.post_invocation_utc_ns.zip(signal_published_ns).map(|(post,published)|post.saturating_sub(published));
             timing.signal_to_post_invocation_ns=signal_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             timing.preparation_to_post_invocation_ns=prepared_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            timing.post_invoked=true;
             let send_start=Instant::now();
             let mut resp=self.order_client.execute(request).await
                 .map_err(|_|"live order outcome unknown")?;
