@@ -98,7 +98,7 @@ fn fill_stamps(fills:&[demo_reconcile::FillReceipt])->Vec<FillStamp>{
 fn retryable_ioc_zero_fill(e:&demo_reconcile::TerminalReceipt)->bool{
     e.order.filled==0&&matches!(e.order.terminal,crate::leadlag_execution::Terminal::Cancelled)&&
         matches!(e.diagnostics.cancellation_reason.as_deref(),
-            Some("order_size_exceed_available"|"order_size_not_available_in_orderbook"))
+            Some("order_size_exceed_available")|Some("order_size_not_available_in_orderbook"))
 }
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
