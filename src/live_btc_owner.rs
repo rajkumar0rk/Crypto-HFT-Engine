@@ -1387,6 +1387,26 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn hot_path_distribution_records_only_post_invocations_with_bounded_percentiles(){
+        let mut h=HotPathDistribution::default();
+        let sample=HotPathMetrics{
+            signal_age_ns:Some(90),
+            ipc_handoff_ns:Some(20),
+            signal_to_risk_approval_ns:Some(40),
+            signal_to_post_invocation_ns:Some(250),
+            post_serialization_ns:Some(30),
+            post_success:Some(true),
+            ..HotPathMetrics::default()
+        };
+        h.observe(&sample);
+        h.observe(&HotPathMetrics::default());
+        let report=h.report();
+        assert_eq!(report["sample_count"],1);
+        assert_eq!(report["stages"]["owner_receive_to_post_invocation"]["p50_upper_ns"],255);
+        assert_eq!(report["stages"]["owner_receive_to_post_invocation"]["p95_upper_ns"],255);
+        assert_eq!(report["stages"]["post_serialization"]["p99_upper_ns"],31);
+        assert_eq!(report["stages"]["publisher_to_post_invocation"]["p50_upper_ns"],serde_json::Value::Null);
+    }
     #[test]fn live_zero_fill_ioc_allows_one_fresh_quote_retry_then_requires_rearm(){
         let t=1_775_000_000_000_000_000u64;
         let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
