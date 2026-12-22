@@ -71,6 +71,88 @@ impl HotPathMetrics{
     }
 }
 fn elapsed_ns(start:Instant)->u64{start.elapsed().as_nanos().min(u64::MAX as u128) as u64}
+#[derive(Default)]
+struct HotPathDistribution{
+    samples:u64,
+    signal_age_at_owner:status::Hist,
+    ipc_publish_to_receive:status::Hist,
+    ipc_receive_to_owner:status::Hist,
+    signal_to_risk_approval:status::Hist,
+    risk_approval_work:status::Hist,
+    risk_approval_to_order_preparation:status::Hist,
+    order_preparation:status::Hist,
+    owner_to_post_task_launch:status::Hist,
+    post_task_schedule_delay:status::Hist,
+    post_validation:status::Hist,
+    post_serialization:status::Hist,
+    post_signing:status::Hist,
+    post_request_build:status::Hist,
+    preparation_to_post_invocation:status::Hist,
+    owner_receive_to_post_invocation:status::Hist,
+    publisher_to_post_invocation:status::Hist,
+    post_http_response_elapsed:status::Hist,
+}
+impl HotPathDistribution{
+    fn add(hist:&mut status::Hist,value:Option<u64>){if let Some(ns)=value{hist.add(ns);}}
+    // Count only samples that reached the HTTP client's execute boundary.
+    // Histograms are fixed-size (32 buckets) and never persist raw samples.
+    fn observe(&mut self,m:&HotPathMetrics){
+        if m.signal_to_post_invocation_ns.is_none(){return}
+        self.samples=self.samples.saturating_add(1);
+        Self::add(&mut self.signal_age_at_owner,m.signal_age_ns);
+        Self::add(&mut self.ipc_publish_to_receive,m.ipc_handoff_ns);
+        Self::add(&mut self.ipc_receive_to_owner,m.ipc_receive_to_owner_ns);
+        Self::add(&mut self.signal_to_risk_approval,m.signal_to_risk_approval_ns);
+        Self::add(&mut self.risk_approval_work,m.risk_approval_work_ns);
+        Self::add(&mut self.risk_approval_to_order_preparation,m.risk_to_order_preparation_ns);
+        Self::add(&mut self.order_preparation,m.order_preparation_ns);
+        Self::add(&mut self.owner_to_post_task_launch,m.owner_to_post_launch_ns);
+        Self::add(&mut self.post_task_schedule_delay,m.post_task_schedule_ns);
+        Self::add(&mut self.post_validation,m.post_validation_ns);
+        Self::add(&mut self.post_serialization,m.post_serialization_ns);
+        Self::add(&mut self.post_signing,m.post_signing_ns);
+        Self::add(&mut self.post_request_build,m.post_request_build_ns);
+        Self::add(&mut self.preparation_to_post_invocation,m.preparation_to_post_invocation_ns);
+        Self::add(&mut self.owner_receive_to_post_invocation,m.signal_to_post_invocation_ns);
+        Self::add(&mut self.publisher_to_post_invocation,m.publisher_to_post_invocation_ns);
+        Self::add(&mut self.post_http_response_elapsed,m.post_ioc_elapsed_ns);
+    }
+    fn percentiles(h:&status::Hist)->Value{
+        json!({"p50_upper_ns":h.quantile(50),"p95_upper_ns":h.quantile(95),"p99_upper_ns":h.quantile(99)})
+    }
+    fn report(&self)->Value{
+        let mut stages=serde_json::Map::new();
+        for (name,hist) in [
+            ("signal_age_at_owner",&self.signal_age_at_owner),
+            ("ipc_publish_to_receive",&self.ipc_publish_to_receive),
+            ("ipc_receive_to_owner",&self.ipc_receive_to_owner),
+            ("signal_to_risk_approval",&self.signal_to_risk_approval),
+            ("risk_approval_work",&self.risk_approval_work),
+            ("risk_approval_to_order_preparation",&self.risk_approval_to_order_preparation),
+            ("order_preparation",&self.order_preparation),
+            ("owner_to_post_task_launch",&self.owner_to_post_task_launch),
+            ("post_task_schedule_delay",&self.post_task_schedule_delay),
+            ("post_validation",&self.post_validation),
+            ("post_serialization",&self.post_serialization),
+            ("post_signing",&self.post_signing),
+            ("post_request_build",&self.post_request_build),
+            ("preparation_to_post_invocation",&self.preparation_to_post_invocation),
+            ("owner_receive_to_post_invocation",&self.owner_receive_to_post_invocation),
+            ("publisher_to_post_invocation",&self.publisher_to_post_invocation),
+            ("post_http_response_elapsed",&self.post_http_response_elapsed),
+        ]{
+            stages.insert(name.to_owned(),Self::percentiles(hist));
+        }
+        json!({
+            "sample_count":self.samples,
+            "scope":"POST attempts that reached the HTTP client execute boundary; process-local since startup",
+            "quantile_format":"power-of-two histogram upper bounds",
+            "same_process_clock":"monotonic Instant",
+            "publisher_clock":"same-host UTC delta; subject to wall-clock adjustment",
+            "stages":stages
+        })
+    }
+}
 fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,body:String,serialization_ns:u64,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)
     ->tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>{
     let spawned=Instant::now();
@@ -871,6 +953,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_cashflow=Instant::now()-Duration::from_secs(60);
     let mut verification_failure:Option<String>=None;
     let mut hot_path=HotPathMetrics::default();
+    let mut hot_path_distribution=HotPathDistribution::default();
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
@@ -917,6 +1000,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 hot_path.preparation_to_post_invocation_ns=Some(post_stages.preparation_to_post_invocation_ns);
                 hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
                 hot_path.post_success=Some(post_result.is_ok());
+                if post_stages.post_invocation_utc_ns.is_some(){hot_path_distribution.observe(&hot_path);}
                 post_timing=Some((post_started_ns,post_completed_ns,post_result.is_ok()));
                 last_reconcile=Instant::now()-Duration::from_millis(500);
             }
@@ -1266,6 +1350,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["hot_path_journal_gates_before_post"]=json!(true);
             v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
             v["execution_latency"]=hot_path.report();
+            v["execution_latency_percentiles"]=hot_path_distribution.report();
             v["order_pool_warmed"]=json!(reader.order_pool_warmed());
             let private_status=*private_ws.borrow_and_update();
             v["private_ws"]=private_status.report(crate::status::unix_ms());
