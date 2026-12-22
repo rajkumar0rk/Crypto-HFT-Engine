@@ -12,23 +12,6 @@ const SAMPLES:usize=2048;
 const WARMUP:usize=20_000;
 const URL:&str="https://api.india.delta.exchange/v2/orders";
 
-fn measure(mut f:impl FnMut()){
-    for _ in 0..WARMUP { f(); }
-    let mut samples=Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-        let start=Instant::now();
-        for _ in 0..BATCH { f(); }
-        samples.push(start.elapsed().as_nanos() as f64/BATCH as f64);
-    }
-    samples.sort_by(f64::total_cmp);
-    let quantile=|pct:usize|{
-        let rank=(SAMPLES*pct).div_ceil(100).max(1);
-        samples[rank-1]
-    };
-    println!("p50_ns {:.3}",quantile(50));
-    println!("p95_ns {:.3}",quantile(95));
-    println!("p99_ns {:.3}",quantile(99));
-}
 fn report(label:&str,f:impl FnMut()){
     run_metric(label,f);
 }
