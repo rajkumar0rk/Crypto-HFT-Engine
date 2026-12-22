@@ -8,9 +8,12 @@
 <h2>Account &amp; signal readiness</h2><div class="grid" id="account"></div>
 <h2>Order preview — never submitted</h2><div class="grid" id="preview"></div>
 <h2>Actual live trade accounting</h2><div class="grid" id="actual"></div>
-<h2>Signal → order-submit latency</h2>
+<h2>Latest signal → order-submit sample</h2>
 <p id="latencyscope">Local stages use monotonic nanosecond timing; publisher-to-POST uses same-host UTC timestamps and may reflect clock adjustments. Ends at HTTP client execution invocation; excludes exchange response and matching.</p>
 <div class="grid" id="latency"></div>
+<h2>Observed Live latency percentiles</h2>
+<p id="latencypercentilescope">p50 / p95 / p99 histogram upper bounds since the Live owner process started. Publisher spans use same-host UTC timestamps.</p>
+<div class="grid" id="latencyPercentiles"></div>
 <h2>Correlated execution trace</h2><div class="grid" id="trace"></div>
 <footer>Previews are not fills. Actual live P&L requires reconciled exchange wallet cashflows. Unverified evidence is not counted.</footer>
 <script>
@@ -35,6 +38,25 @@ const exitFills=s.exit_fill_timestamps||[];
 const firstTs=rows=>rows.map(x=>x.timestamp_ns).filter(x=>x!=null).sort((a,b)=>a-b)[0];
 const lastTs=rows=>rows.map(x=>x.timestamp_ns).filter(x=>x!=null).sort((a,b)=>a-b).slice(-1)[0];
 const latency=s.execution_latency||{};
+const latencyStages=s.execution_latency_percentiles?.stages||{};
+const pct=stage=>{
+ const v=latencyStages[stage];
+ return v?['p50 '+ns(v.p50_upper_ns),'p95 '+ns(v.p95_upper_ns),'p99 '+ns(v.p99_upper_ns)].join(' · '):'No samples yet';
+};
+render('latencyPercentiles',[
+ ['Samples',s.execution_latency_percentiles?.sample_count??0],
+ ['Publisher → POST invocation',pct('publisher_to_post_invocation')],
+ ['Owner receives signal → POST',pct('owner_receive_to_post_invocation')],
+ ['Signal → risk approval',pct('signal_to_risk_approval')],
+ ['Risk approval work',pct('risk_approval_work')],
+ ['Order preparation',pct('order_preparation')],
+ ['POST task scheduling',pct('post_task_schedule_delay')],
+ ['Payload serialization',pct('post_serialization')],
+ ['Request signing',pct('post_signing')],
+ ['HTTP request build',pct('post_request_build')],
+ ['HTTP POST response elapsed',pct('post_http_response_elapsed')],
+ ['IPC publisher → receiver',pct('ipc_publish_to_receive')]
+]);
 render('latency',[
  ['Signal → risk approval',ns(latency.signal_to_risk_approval_ns)],
  ['Risk approval work',ns(latency.risk_approval_work_ns)],
@@ -64,6 +86,6 @@ render('trace',[
  ['Exit last fill',stamp(closed.exit_last_fill_ns??lastTs(exitFills))],
  ['Net before verified GST/funding',s.last_trade?.net_before_funding_tax_usd==null?'Unavailable':Number(s.last_trade.net_before_funding_tax_usd).toFixed(6)+' USD']
 ]);
-}catch(_){document.getElementById('health').textContent='Live status unavailable or stale';for(const id of ['account','preview','actual','latency','trace'])render(id,[['Status','Unavailable']])}}
+}catch(_){document.getElementById('health').textContent='Live status unavailable or stale';for(const id of ['account','preview','actual','latency','latencyPercentiles','trace'])render(id,[['Status','Unavailable']])}}
 update();setInterval(update,2000);
 </script></html>
