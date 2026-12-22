@@ -257,6 +257,13 @@ impl State{
     }
     // A persisted Some(false) record proves that the POST was never started.
     // Legacy None and Some(true) records are ambiguous and must be reconciled.
+    fn rollback_unposted_entry_attempt(&mut self,prepared:&Prepared){
+        if prepared.intent.reduce_only||self.ioc_entry_side!=Some(prepared.intent.side)||self.ioc_entry_attempts==0{return}
+        self.ioc_entry_attempts-=1;
+        if self.ioc_entry_attempts==0{
+            self.ioc_entry_side=None;self.ioc_entry_retry_allowed=false;
+        }
+    }
     fn discard_unsubmitted(&mut self)->bool{
         if !self.pending.as_ref().is_some_and(|p|p.submission_attempted==Some(false)){return false}
         let pending=self.pending.take().unwrap();
@@ -878,6 +885,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         if exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
                             p.intent==prepared.intent&&!p.intent.reduce_only){
                             let mut next=s.clone();next.pending=None;next.exit_requested=false;
+                            next.rollback_unposted_entry_attempt(&prepared);
                             store.commit_worker(&mut next).await?;s=next;
                             pending_owner_started=None;exit_latch_pending=false;
                             state="entry_cancelled_before_post";
@@ -886,7 +894,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             // sequence. Since this process has not sent the POST,
                             // retire the intent rather than submit stale pricing.
                             let mut next=s.clone();next.pending=None;
-                            if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{
+                                next.exit_requested=false;
+                                next.rollback_unposted_entry_attempt(&prepared);
+                            }
                             store.commit_worker(&mut next).await?;s=next;
                             pending_owner_started=None;exit_latch_pending=false;
                             state="prepared_signal_expired_before_post";
@@ -1160,6 +1171,77 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn live_zero_fill_ioc_allows_one_fresh_quote_retry_then_requires_rearm(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=|at:u64,shift:i64|crate::Quote{bid:50_000_000_000+shift,ask:50_001_000_000+shift,
+            bid_size:100_000_000,ask_size:100_000_000,exchange_ns:at,received_ns:at,sequence:at};
+        let signal=|at:u64,shift:i64|{
+            let delta=q(at,shift);
+            let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+            Signal::new(Asset::Btc,binance,delta,at).unwrap()
+        };
+        let zero_receipt=|prepared:&Prepared,order_id:u64,reason:&str|{
+            let response=json!({"success":true,"result":{
+                "id":order_id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,
+                "client_order_id":prepared.intent.id,"side":"buy","size":1,"unfilled_size":1,
+                "reduce_only":false,"state":"cancelled","order_type":"limit_order","time_in_force":"ioc",
+                "limit_price":prepared.body["limit_price"],"cancellation_reason":reason
+            }});
+            demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap()
+        };
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+
+        let first_signal=signal(t,0);
+        let first=s.admit_and_begin(first_signal,t,product).unwrap();
+        s.mark_submission_attempted(&first).unwrap();
+        let first_receipt=zero_receipt(&first,123,"order_size_not_available_in_orderbook");
+        s.confirm(&first_receipt,0,true,None,t+1).unwrap();
+        assert_eq!(s.ioc_entry_attempts,1);
+        assert!(s.ioc_entry_retry_allowed);
+
+        // The retry must use a new synchronized market quote and reprice its limit.
+        let second_signal=signal(t+1_000_000,500_000);
+        let second=s.admit_and_begin(second_signal,t+1_000_000,product).unwrap();
+        assert_ne!(first.body["limit_price"],second.body["limit_price"]);
+        s.mark_submission_attempted(&second).unwrap();
+        let second_receipt=zero_receipt(&second,124,"order_size_not_available_in_orderbook");
+        s.confirm(&second_receipt,0,true,None,t+1_000_001).unwrap();
+        assert_eq!(s.ioc_entry_attempts,2);
+        assert!(!s.ioc_entry_retry_allowed);
+
+        // A third quote in the same entry episode is blocked.
+        assert!(s.admit_and_begin(signal(t+2_000_000,1_000_000),t+2_000_000,product).is_none());
+        assert_eq!(s.ioc_entry_attempts,2);
+
+        // The strategy must observe a genuine Hold before the entry episode rearms.
+        assert!(s.admit_and_begin(Signal::new(Asset::Btc,q(t+3_000_000,1_000_000),q(t+3_000_000,1_000_000),t+3_000_000).unwrap(),
+            t+3_000_000,product).is_none());
+        assert_eq!(s.ioc_entry_attempts,0);
+        assert!(s.admit_and_begin(signal(t+4_000_000,1_500_000),t+4_000_000,product).is_some());
+    }
+
+    #[test]fn live_zero_fill_ioc_does_not_retry_exchange_risk_rejections(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let prepared=s.admit_and_begin(signal,t,product).unwrap();
+        s.mark_submission_attempted(&prepared).unwrap();
+        let response=json!({"success":true,"result":{
+            "id":125,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":prepared.intent.id,
+            "side":"buy","size":1,"unfilled_size":1,"reduce_only":false,"state":"cancelled",
+            "order_type":"limit_order","time_in_force":"ioc","limit_price":prepared.body["limit_price"],
+            "cancellation_reason":"risk_limits_breached"
+        }});
+        let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap();
+        s.confirm(&receipt,0,true,None,t+1).unwrap();
+        assert!(!s.ioc_entry_retry_allowed);
+        let later=Signal::new(Asset::Btc,crate::Quote{exchange_ns:t+2,received_ns:t+2,sequence:2,..q},
+            crate::Quote{exchange_ns:t+2,received_ns:t+2,sequence:2,..q},t+2).unwrap();
+        assert!(s.admit_and_begin(later,t+2,product).is_none());
+    }
     #[test]
     fn live_restart_recovery_requires_cooldown_and_three_checks_without_blocking_owned_exit(){
         let t=Instant::now();let mut r=RestartRecovery::new(t,true);
