@@ -60,6 +60,7 @@ jobs:
           binary="$root/bin/live-btc-execution"
           archive="$HOME/.hft-live-btc-current-$run.tar.gz"
           tmp=$(mktemp -d "$HOME/.hft-live-btc-current-XXXXXX")
+          preflight=""
           cleanup(){ rm -rf "$tmp"; rm -f "$archive" "$preflight"; }
           trap cleanup EXIT
 
