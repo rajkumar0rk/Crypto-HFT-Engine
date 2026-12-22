@@ -256,6 +256,7 @@ impl State{
                 return Err("Live entry IOC retry budget exhausted until signal re-arms".into())
             }
             self.ioc_entry_attempts+=1;
+            if self.ioc_entry_attempts>=2{self.ioc_entry_retry_allowed=false;}
         }
         pending.submission_attempted=Some(true);Ok(())
     }
@@ -266,6 +267,8 @@ impl State{
         self.ioc_entry_attempts-=1;
         if self.ioc_entry_attempts==0{
             self.ioc_entry_side=None;self.ioc_entry_retry_allowed=false;
+        }else if self.ioc_entry_attempts==1{
+            self.ioc_entry_retry_allowed=true;
         }
     }
     fn discard_unsubmitted(&mut self)->bool{
