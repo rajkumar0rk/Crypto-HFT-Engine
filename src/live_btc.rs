@@ -4,6 +4,19 @@ use crate::{demo_order::{Product,Prepared},leadlag::{Asset,Action,Signal},leadla
 use serde_json::{Value,json};
 use std::{time::{Duration,Instant},sync::atomic::{AtomicBool,Ordering}};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
+
+/// Nanosecond-resolution local timing around the HTTP submission boundary.
+/// These are local process durations, not exchange/network latency guarantees.
+#[derive(Clone,Copy,Debug,Default)]
+pub(crate) struct PostStageTiming{
+    pub validation_ns:u64,
+    pub serialization_ns:u64,
+    pub signing_ns:u64,
+    pub request_build_ns:u64,
+    pub signal_to_post_invocation_ns:u64,
+    pub preparation_to_post_invocation_ns:u64,
+    pub post_invocation_utc_ns:Option<u64>,
+}
 pub const BASE:&str="https://api.india.delta.exchange";
 pub const CAPITAL_MICRO:i64=10_000_000;
 pub const LOTS:i32=1;
@@ -239,29 +252,52 @@ impl Reader{
         Ok(())
     }
     #[cfg(feature="live-orders")]
-    pub(crate) async fn post_ioc(&self,p:&Prepared)->R<Value>{
+    pub(crate) async fn post_ioc(&self,p:&Prepared,signal_started:Instant,prepared_at:Instant)->(R<Value>,PostStageTiming){
         const RESPONSE_BUDGET_MS:u64=1_500;
-        let validation_now=crate::journal::utc_ns()?;
+        let mut timing=PostStageTiming::default();
+        let validation_start=Instant::now();
+        let validation_now=match crate::journal::utc_ns(){
+            Ok(now)=>now,
+            Err(e)=>return (Err(e.into()),timing),
+        };
         if validation_now>=p.valid_until_ns||!submission_shape_config(p,validation_now,self.config){
-            return Err("invalid or stale live marketable-limit IOC intent".into())
+            timing.validation_ns=validation_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            return (Err("invalid or stale live marketable-limit IOC intent".into()),timing)
         }
+        timing.validation_ns=validation_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
         let total=Instant::now();
+        let warm_before=self.order_pool_warmed.load(Ordering::Relaxed);
+
         let serialize_start=Instant::now();
         let body=p.body.to_string();
-        let serialize_us=serialize_start.elapsed().as_micros();
+        timing.serialization_ns=serialize_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
         let path="/v2/orders";
-        let warm_before=self.order_pool_warmed.load(Ordering::Relaxed);
         let sign_start=Instant::now();
-        let ts=(crate::journal::utc_ns()?/1_000_000_000).to_string();
+        let ts=match crate::journal::utc_ns(){
+            Ok(now)=>(now/1_000_000_000).to_string(),
+            Err(e)=>return (Err(e.into()),timing),
+        };
         let sig=crate::execution::sign(self.secret.as_bytes(),"POST",&ts,path,"",&body);
-        let sign_us=sign_start.elapsed().as_micros();
+        timing.signing_ns=sign_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
         let build_start=Instant::now();
-        let request=self.order_client.post(format!("{BASE}{path}"))
+        let request=match self.order_client.post(format!("{BASE}{path}"))
             .header("User-Agent","crypto-hft-live-btc")
             .header("api-key",&self.key).header("timestamp",ts).header("signature",sig)
             .header("Content-Type","application/json").header("Accept","application/json")
-            .body(body).build().map_err(|_|"live order outcome unknown")?;
-        let request_build_us=build_start.elapsed().as_micros();
+            .body(body).build(){
+                Ok(request)=>request,
+                Err(_)=>return (Err("live order outcome unknown".into()),timing),
+            };
+        timing.request_build_ns=build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+
+        // Mark the precise local boundary immediately before executing the
+        // already-built request. The HTTP response is deliberately excluded
+        // from signal-to-submit latency.
+        timing.signal_to_post_invocation_ns=signal_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        timing.preparation_to_post_invocation_ns=prepared_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        timing.post_invocation_utc_ns=crate::journal::utc_ns().ok();
 
         // An order may be accepted before its response is complete. Timeout is
         // ambiguous: reconcile this durable client ID; never retry the POST.
@@ -270,7 +306,7 @@ impl Reader{
             let mut resp=self.order_client.execute(request).await
                 .map_err(|_|"live order outcome unknown")?;
             let status=resp.status();
-            let send_to_headers_us=send_start.elapsed().as_micros();
+            let send_to_headers_ns=send_start.elapsed().as_nanos();
             if !status.is_success(){return Err::<_,Box<dyn std::error::Error>>("live order outcome unknown".into())}
             let body_start=Instant::now();
             let mut buf=Vec::new();
@@ -278,35 +314,37 @@ impl Reader{
                 if buf.len()+chunk.len()>1_048_576{return Err("live order response exceeds limit".into())}
                 buf.extend_from_slice(&chunk);
             }
-            let body_read_us=body_start.elapsed().as_micros();
+            let body_read_ns=body_start.elapsed().as_nanos();
             let parse_start=Instant::now();
             let value:Value=serde_json::from_slice(&buf).map_err(|_|"live order outcome unknown")?;
-            let json_parse_us=parse_start.elapsed().as_micros();
+            let json_parse_ns=parse_start.elapsed().as_nanos();
             if value["success"]!=true{return Err("live order outcome unknown".into())}
-            Ok::<_,Box<dyn std::error::Error>>((value,status.as_u16(),send_to_headers_us,body_read_us,json_parse_us))
+            Ok::<_,Box<dyn std::error::Error>>((value,status.as_u16(),send_to_headers_ns,body_read_ns,json_parse_ns))
         }).await;
 
-        match attempt{
-            Ok(Ok((value,status,send_to_headers_us,body_read_us,json_parse_us)))=>{
+        let result: R<Value>=match attempt{
+            Ok(Ok((value,status,send_to_headers_ns,body_read_ns,json_parse_ns)))=>{
                 self.order_pool_warmed.store(true,Ordering::Relaxed);
-                println!("LIVE_POST_HTTP status={} serialize_us={} sign_us={} request_build_us={} send_to_headers_us={} body_read_us={} json_parse_us={} total_us={} response_budget_ms={} warm_pool_before={}",
-                    status,serialize_us,sign_us,request_build_us,send_to_headers_us,
-                    body_read_us,json_parse_us,total.elapsed().as_micros(),RESPONSE_BUDGET_MS,warm_before);
+                println!("LIVE_POST_HTTP status={} validation_ns={} serialize_ns={} sign_ns={} request_build_ns={} signal_to_post_invocation_ns={} prepare_to_post_invocation_ns={} send_to_headers_ns={} body_read_ns={} json_parse_ns={} total_ns={} response_budget_ms={} warm_pool_before={}",
+                    status,timing.validation_ns,timing.serialization_ns,timing.signing_ns,timing.request_build_ns,
+                    timing.signal_to_post_invocation_ns,timing.preparation_to_post_invocation_ns,
+                    send_to_headers_ns,body_read_ns,json_parse_ns,total.elapsed().as_nanos(),RESPONSE_BUDGET_MS,warm_before);
                 Ok(value)
             }
             Ok(Err(_))=>{
                 self.order_pool_warmed.store(false,Ordering::Relaxed);
-                println!("LIVE_POST_RESPONSE_ERROR elapsed_us={} response_budget_ms={} action=reconcile_client_order_id_no_retry",
-                    total.elapsed().as_micros(),RESPONSE_BUDGET_MS);
+                println!("LIVE_POST_RESPONSE_ERROR elapsed_ns={} response_budget_ms={} action=reconcile_client_order_id_no_retry",
+                    total.elapsed().as_nanos(),RESPONSE_BUDGET_MS);
                 Err("live order outcome unknown".into())
             }
             Err(_)=>{
                 self.order_pool_warmed.store(false,Ordering::Relaxed);
-                println!("LIVE_POST_RESPONSE_BUDGET_EXCEEDED elapsed_us={} response_budget_ms={} warm_pool_before={} action=reconcile_client_order_id_no_retry",
-                    total.elapsed().as_micros(),RESPONSE_BUDGET_MS,warm_before);
+                println!("LIVE_POST_RESPONSE_BUDGET_EXCEEDED elapsed_ns={} response_budget_ms={} warm_pool_before={} action=reconcile_client_order_id_no_retry",
+                    total.elapsed().as_nanos(),RESPONSE_BUDGET_MS,warm_before);
                 Err("live order outcome unknown".into())
             }
-        }
+        };
+        (result,timing)
     }
     #[cfg(feature="live-orders")]
     pub(crate) async fn all(&self,path:&str,query:&str)->R<Vec<Value>>{
