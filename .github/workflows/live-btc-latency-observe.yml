@@ -1,0 +1,82 @@
+name: Observe Live BTC latency percentiles (read only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-btc-latency-observe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: live-btc-latency-observation
+  cancel-in-progress: false
+jobs:
+  observe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Observe Live BTC process-local latency histograms without changing services
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          unit=crypto-hft-engine-live-btc-execution.service
+          root="$HOME/.local/share/crypto-hft-engine"
+          systemctl --user is-active --quiet "$unit"
+          pid=$(systemctl --user show "$unit" -p MainPID --value)
+          test "$pid" -gt 0
+          python3 - "$root/public/live-btc.json" "$pid" <<'PY'
+          import json,sys,time
+          path,pid=sys.argv[1:]
+          deadline=time.monotonic()+180
+          last=None
+          while True:
+              s=json.load(open(path))
+              age=time.time()*1000-float(s["updated_ms"])
+              assert s.get("mode")=="live_btc_execution", "Live owner status mode changed"
+              assert 0<=age<10000, f"Live status snapshot stale: {age:.0f}ms"
+              with open("/proc/"+pid+"/environ","rb") as f:
+                  flags=[x.decode() for x in f.read().split(bytes([0])) if x.startswith(b"HFT_LIVE_WRITE=")]
+              assert flags==["HFT_LIVE_WRITE=YES"], f"Live write mode changed: {flags}"
+              p=s.get("execution_latency_percentiles",{})
+              last={
+                  "pid":int(pid),
+                  "state":s.get("state"),
+                  "orders_enabled":s.get("orders_enabled"),
+                  "pending":s.get("pending"),
+                  "owned_lots":s.get("owned_lots"),
+                  "snapshot_age_ms":round(age),
+                  "sample_count":p.get("sample_count",0),
+                  "stages":p.get("stages",{})
+              }
+              if int(last["sample_count"] or 0)>0:
+                  print("LIVE_POST_SAMPLE_OBSERVED=YES")
+                  break
+              if time.monotonic()>=deadline:
+                  print("NO_GENUINE_POST_SAMPLE_DURING_OBSERVATION_WINDOW=YES")
+                  break
+              time.sleep(2)
+          print("LIVE_LATENCY_OBSERVATION="+json.dumps(last,separators=(",",":")))
+          print("READ_ONLY_OBSERVATION_ONLY=YES")
+          PY
+          test "$pid" = "$(systemctl --user show "$unit" -p MainPID --value)"
+          systemctl --user is-active --quiet "$unit"
+          echo "LIVE_SERVICE_UNCHANGED=YES"
+          echo "NO_ORDERS_OR_ACCOUNT_REQUESTS_SENT=YES"
+          REMOTE
