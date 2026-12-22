@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: hft-vps-deployment
+  group: live-btc-current-activation
   cancel-in-progress: false
 jobs:
   activate:
