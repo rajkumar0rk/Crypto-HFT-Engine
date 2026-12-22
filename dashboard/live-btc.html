@@ -9,7 +9,7 @@
 <h2>Order preview — never submitted</h2><div class="grid" id="preview"></div>
 <h2>Actual live trade accounting</h2><div class="grid" id="actual"></div>
 <h2>Signal → order-submit latency</h2>
-<p id="latencyscope">Local monotonic-clock measurements in nanoseconds. Ends at HTTP client execution invocation; excludes exchange response and matching.</p>
+<p id="latencyscope">Local stages use monotonic nanosecond timing; publisher-to-POST uses same-host UTC timestamps and may reflect clock adjustments. Ends at HTTP client execution invocation; excludes exchange response and matching.</p>
 <div class="grid" id="latency"></div>
 <h2>Correlated execution trace</h2><div class="grid" id="trace"></div>
 <footer>Previews are not fills. Actual live P&L requires reconciled exchange wallet cashflows. Unverified evidence is not counted.</footer>
