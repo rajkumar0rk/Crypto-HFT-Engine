@@ -139,7 +139,7 @@ impl HotPathDistribution{
             ("preparation_to_post_invocation",&self.preparation_to_post_invocation),
             ("owner_receive_to_post_invocation",&self.owner_receive_to_post_invocation),
             ("publisher_to_post_invocation",&self.publisher_to_post_invocation),
-            ("post_http_response_elapsed",&self.post_http_response_elapsed),
+            ("post_adapter_total_elapsed",&self.post_http_response_elapsed),
         ]{
             stages.insert(name.to_owned(),Self::percentiles(hist));
         }
