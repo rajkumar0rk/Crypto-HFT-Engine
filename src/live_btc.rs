@@ -253,7 +253,7 @@ impl Reader{
         Ok(())
     }
     #[cfg(feature="live-orders")]
-    pub(crate) async fn post_ioc(&self,p:&Prepared,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)->(R<Value>,PostStageTiming){
+    pub(crate) async fn post_ioc(&self,p:&Prepared,body:String,serialization_ns:u64,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)->(R<Value>,PostStageTiming){
         const RESPONSE_BUDGET_MS:u64=1_500;
         let mut timing=PostStageTiming::default();
         let validation_start=Instant::now();
@@ -269,10 +269,10 @@ impl Reader{
         let total=Instant::now();
         let warm_before=self.order_pool_warmed.load(Ordering::Relaxed);
 
-        let serialize_start=Instant::now();
-        let body=p.body.to_string();
-        timing.serialization_ns=serialize_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-
+        // Serialize the immutable payload during local order preparation,
+        // before the durable write-ahead gates. Do not allocate/encode JSON
+        // after those gates have completed and the order is ready to submit.
+        timing.serialization_ns=serialization_ns;
         let path="/v2/orders";
         let sign_start=Instant::now();
         let ts=match crate::journal::utc_ns(){
