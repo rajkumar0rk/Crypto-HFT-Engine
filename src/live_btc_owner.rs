@@ -1238,8 +1238,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap();
         s.confirm(&receipt,0,true,None,t+1).unwrap();
         assert!(!s.ioc_entry_retry_allowed);
-        let later=Signal::new(Asset::Btc,crate::Quote{exchange_ns:t+2,received_ns:t+2,sequence:2,..q},
-            crate::Quote{exchange_ns:t+2,received_ns:t+2,sequence:2,..q},t+2).unwrap();
+        let delta=crate::Quote{exchange_ns:t+2,received_ns:t+2,sequence:2,..q};
+        let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+        let later=Signal::new(Asset::Btc,binance,delta,t+2).unwrap();
         assert!(s.admit_and_begin(later,t+2,product).is_none());
     }
     #[test]
