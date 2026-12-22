@@ -11,6 +11,8 @@ struct HotPathMetrics{
     signal_age_ns:Option<u64>,
     ipc_handoff_ns:Option<u64>,
     ipc_receive_to_owner_ns:Option<u64>,
+    ipc_published_ns:Option<u64>,
+    publisher_to_post_invocation_ns:Option<u64>,
     signal_to_risk_approval_ns:Option<u64>,
     risk_approval_work_ns:Option<u64>,
     risk_to_order_preparation_ns:Option<u64>,
@@ -36,6 +38,7 @@ impl HotPathMetrics{
             signal_age_ns:Some(now.saturating_sub(signal.observed_ns)),
             ipc_handoff_ns:handoff,
             ipc_receive_to_owner_ns:owner_delay,
+            ipc_published_ns:ipc.map(|(sent,_)|sent),
             ..Self::default()
         }
     }
@@ -51,7 +54,8 @@ impl HotPathMetrics{
             "risk_approval_work_ns":self.risk_approval_work_ns,
             "risk_approval_to_order_preparation_ns":self.risk_to_order_preparation_ns,
             "order_preparation_ns":self.order_preparation_ns,
-            "signal_to_post_invocation_ns":self.signal_to_post_invocation_ns,
+            "owner_receive_to_post_invocation_ns":self.signal_to_post_invocation_ns,
+            "signal_publish_to_post_invocation_ns":self.publisher_to_post_invocation_ns,
             "preparation_to_post_invocation_ns":self.preparation_to_post_invocation_ns,
             "local_admission_total_ns":self.local_admission_ns,
             "owner_to_post_task_launch_ns":self.owner_to_post_launch_ns,
@@ -66,13 +70,13 @@ impl HotPathMetrics{
     }
 }
 fn elapsed_ns(start:Instant)->u64{start.elapsed().as_nanos().min(u64::MAX as u128) as u64}
-fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,signal_started:Instant,prepared_at:Instant)
+fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)
     ->tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>{
     let spawned=Instant::now();
     tokio::task::spawn_local(async move{
         let schedule_ns=elapsed_ns(spawned);
         let started=Instant::now();
-        let (result,stages)=reader.post_ioc(&prepared,signal_started,prepared_at).await;
+        let (result,stages)=reader.post_ioc(&prepared,signal_started,prepared_at,signal_published_ns).await;
         let elapsed_ns=elapsed_ns(started);
         let post_completed_ns=journal::utc_ns().unwrap_or_default();
         (result,stages,schedule_ns,elapsed_ns,post_completed_ns)
@@ -272,6 +276,7 @@ impl State{
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config);
         hot_path.order_preparation_ns=Some(elapsed_ns(preparation_started));
+        hot_path.risk_to_order_preparation_ns=Some(elapsed_ns(risk_completed));
         let prepared=prepared?;
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
@@ -906,6 +911,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 hot_path.post_signing_ns=Some(post_stages.signing_ns);
                 hot_path.post_request_build_ns=Some(post_stages.request_build_ns);
                 hot_path.signal_to_post_invocation_ns=Some(post_stages.signal_to_post_invocation_ns);
+                hot_path.publisher_to_post_invocation_ns=post_stages.publisher_to_post_invocation_ns;
                 hot_path.preparation_to_post_invocation_ns=Some(post_stages.preparation_to_post_invocation_ns);
                 hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
                 hot_path.post_success=Some(post_result.is_ok());
@@ -1021,7 +1027,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             }
                             let signal_started=pending_owner_started.take().unwrap_or_else(Instant::now);
                             let prepared_at=pending_prepared_at.take().unwrap_or_else(Instant::now);
-                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone(),signal_started,prepared_at));
+                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone(),signal_started,prepared_at,hot_path.ipc_published_ns));
                             hot_path.owner_to_post_launch_ns=Some(elapsed_ns(signal_started));
                             exit_latch_pending=false;
                             state=if prepared.intent.reduce_only{"reduce_only_post_submitted_reconcile_required"}else{"post_submitted_reconcile_required"};
