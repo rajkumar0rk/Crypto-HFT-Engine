@@ -12,7 +12,7 @@
 <p id="latencyscope">Local stages use monotonic nanosecond timing; publisher-to-POST uses same-host UTC timestamps and may reflect clock adjustments. Ends at HTTP client execution invocation; excludes exchange response and matching.</p>
 <div class="grid" id="latency"></div>
 <h2>Observed Live latency percentiles</h2>
-<p id="latencypercentilescope">p50 / p95 / p99 histogram upper bounds since the Live owner process started. Publisher spans use same-host UTC timestamps.</p>
+<p id="latencypercentilescope">p50 / p95 / p99 histogram upper bounds since the Live owner process started. POST adapter total includes local validation, signing, request building and the complete HTTP response. Publisher spans use same-host UTC timestamps.</p>
 <div class="grid" id="latencyPercentiles"></div>
 <h2>Correlated execution trace</h2><div class="grid" id="trace"></div>
 <footer>Previews are not fills. Actual live P&L requires reconciled exchange wallet cashflows. Unverified evidence is not counted.</footer>
@@ -54,7 +54,7 @@ render('latencyPercentiles',[
  ['Payload serialization',pct('post_serialization')],
  ['Request signing',pct('post_signing')],
  ['HTTP request build',pct('post_request_build')],
- ['HTTP POST response elapsed',pct('post_http_response_elapsed')],
+ ['POST adapter total (local prep + full response)',pct('post_adapter_total_elapsed')],
  ['IPC publisher → receiver',pct('ipc_publish_to_receive')]
 ]);
 render('latency',[
