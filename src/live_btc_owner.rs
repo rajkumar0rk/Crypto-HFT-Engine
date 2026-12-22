@@ -225,9 +225,10 @@ impl State{
         }
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
-        if !prepared.intent.reduce_only&&self.ioc_entry_side==Some(prepared.intent.side)&&
-            (self.ioc_entry_attempts>=2||(self.ioc_entry_attempts==1&&!self.ioc_entry_retry_allowed)){
-            // Consume this quote but do not flood Delta with repeated IOC attempts.
+        if !prepared.intent.reduce_only&&self.ioc_entry_attempts>0&&
+            (self.ioc_entry_side!=Some(prepared.intent.side)||self.ioc_entry_attempts>=2||!self.ioc_entry_retry_allowed){
+            // Consume this quote but do not permit a direction flip or another
+            // entry until the strategy has first returned to Hold.
             self.last_signal_ns=s.observed_ns;
             return None
         }
@@ -243,7 +244,10 @@ impl State{
             return Err("Live intent does not match durable pre-submit record".into())
         }
         if !prepared.intent.reduce_only{
-            if self.ioc_entry_side!=Some(prepared.intent.side){
+            if self.ioc_entry_side.is_some()&&self.ioc_entry_side!=Some(prepared.intent.side){
+                return Err("Live entry direction changed before a Hold re-arm".into())
+            }
+            if self.ioc_entry_side.is_none(){
                 self.ioc_entry_side=Some(prepared.intent.side);
                 self.ioc_entry_attempts=0;
                 self.ioc_entry_retry_allowed=false;
