@@ -1214,8 +1214,12 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert_eq!(s.ioc_entry_attempts,2);
         assert!(!s.ioc_entry_retry_allowed);
 
-        // A third quote in the same entry episode is blocked.
+        // A third quote in the same entry episode and an immediate direction flip are blocked.
         assert!(s.admit_and_begin(signal(t+2_000_000,1_000_000),t+2_000_000,product).is_none());
+        let flip_delta=q(t+2_500_000,0);
+        let flip_binance=crate::Quote{bid:flip_delta.bid-150_000_000,ask:flip_delta.ask-150_000_000,..flip_delta};
+        let flip=Signal::new(Asset::Btc,flip_binance,flip_delta,t+2_500_000).unwrap();
+        assert!(s.admit_and_begin(flip,t+2_500_000,product).is_none());
         assert_eq!(s.ioc_entry_attempts,2);
 
         // The strategy must observe a genuine Hold before the entry episode rearms.
