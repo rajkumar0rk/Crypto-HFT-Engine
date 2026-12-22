@@ -297,9 +297,9 @@ impl Reader{
         let attempt=tokio::time::timeout(Duration::from_millis(RESPONSE_BUDGET_MS),async{
             // This is the final local boundary before the HTTP client's execute
             // future is polled. Response time and exchange matching are excluded.
+            timing.post_invocation_utc_ns=crate::journal::utc_ns().ok();
             timing.signal_to_post_invocation_ns=signal_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             timing.preparation_to_post_invocation_ns=prepared_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-            timing.post_invocation_utc_ns=crate::journal::utc_ns().ok();
             let send_start=Instant::now();
             let mut resp=self.order_client.execute(request).await
                 .map_err(|_|"live order outcome unknown")?;
