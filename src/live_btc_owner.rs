@@ -95,6 +95,11 @@ fn fill_stamps(fills:&[demo_reconcile::FillReceipt])->Vec<FillStamp>{
     fills.iter().map(|f|FillStamp{fill_id:f.id.clone(),created_at:f.created_at.clone(),
         timestamp_ns:crate::leadlag_trace::parse_timestamp_ns(&f.created_at),lots:f.lots,price_e8:f.price_e8}).collect()
 }
+fn retryable_ioc_zero_fill(e:&demo_reconcile::TerminalReceipt)->bool{
+    e.order.filled==0&&matches!(e.order.terminal,crate::leadlag_execution::Terminal::Cancelled)&&
+        matches!(e.diagnostics.cancellation_reason.as_deref(),
+            Some("order_size_exceed_available"|"order_size_not_available_in_orderbook"))
+}
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
 fn day(now:u64)->u64{now.saturating_add(IST_NS)/DAY_NS}
@@ -155,6 +160,11 @@ struct State{
     #[serde(default)] entry_fill_stamps:Vec<FillStamp>,
     #[serde(default)] exit_execution_traces:Vec<ExecutionTrace>,
     #[serde(default)] exit_fill_stamps:Vec<FillStamp>,
+    // Limit repeated entry IOC cancellations within one continuous signal episode.
+    // A single retry is permitted only for a verified zero-fill liquidity cancellation.
+    #[serde(default)] ioc_entry_side:Option<Direction>,
+    #[serde(default)] ioc_entry_attempts:u8,
+    #[serde(default)] ioc_entry_retry_allowed:bool,
 }
 impl State{
     #[cfg(test)]
@@ -164,10 +174,13 @@ impl State{
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
             posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
-            entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![]})
+            entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![],
+            ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
         self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&
+        self.ioc_entry_attempts<=2&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
+        (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
         self.deferred.iter().all(|d|d.receipt.matches(&d.intent)&&d.receipt.order.filled>0&&d.intent.size>0&&d.intent.size<=self.config.lots&&d.intent.product_id==self.pid&&d.confirmed_ns>=d.started_ns)&&
         (self.deferred.is_empty().then_some(self.entry.is_some()==(self.owned!=0)&&self.entry.as_ref().map_or(self.exit_legs.is_empty(),|e|e.lots-self.exit_legs.iter().map(|l|l.lots).sum::<i32>()==self.owned.abs())).unwrap_or(true))&&
@@ -203,8 +216,21 @@ impl State{
     // admission pass is performed here.
     fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         if self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
+        let action=self.config.action(s,self.owned);
+        if self.owned==0&&action==crate::leadlag::Action::Hold{
+            // A completed return below the entry threshold rearms the next signal episode.
+            self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
+            self.last_signal_ns=s.observed_ns;
+            return None
+        }
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
         let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
+        if !prepared.intent.reduce_only&&self.ioc_entry_side==Some(prepared.intent.side)&&
+            (self.ioc_entry_attempts>=2||(self.ioc_entry_attempts==1&&!self.ioc_entry_retry_allowed)){
+            // Consume this quote but do not flood Delta with repeated IOC attempts.
+            self.last_signal_ns=s.observed_ns;
+            return None
+        }
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
@@ -215,6 +241,17 @@ impl State{
         let pending=self.pending.as_mut().ok_or("no pending Live intent to submit")?;
         if pending.intent!=prepared.intent||pending.body!=prepared.body||pending.submission_attempted!=Some(false){
             return Err("Live intent does not match durable pre-submit record".into())
+        }
+        if !prepared.intent.reduce_only{
+            if self.ioc_entry_side!=Some(prepared.intent.side){
+                self.ioc_entry_side=Some(prepared.intent.side);
+                self.ioc_entry_attempts=0;
+                self.ioc_entry_retry_allowed=false;
+            }
+            if self.ioc_entry_attempts>=2||(self.ioc_entry_attempts==1&&!self.ioc_entry_retry_allowed){
+                return Err("Live entry IOC retry budget exhausted until signal re-arms".into())
+            }
+            self.ioc_entry_attempts+=1;
         }
         pending.submission_attempted=Some(true);Ok(())
     }
@@ -248,18 +285,31 @@ impl State{
     fn confirm(&mut self,e:&demo_reconcile::TerminalReceipt,actual:i32,zero_verified:bool,stop:Option<u64>,now:u64)->R<()>{
         let p=self.pending.as_ref().ok_or("no pending live intent")?;
         if !e.matches(&p.intent)||p.intent.size<=0||p.intent.size>self.config.lots{return Err("foreign terminal evidence".into())}
+        let intent=p.intent.clone();let started_ns=p.started_ns;let body=p.body.clone();let trace=p.trace.clone();
         let filled=e.order.filled;
-        let expected=self.owned+if p.intent.side==Direction::Buy{filled}else{-filled};
+        let expected=self.owned+if intent.side==Direction::Buy{filled}else{-filled};
         if actual!=expected||actual.unsigned_abs()>self.config.lots as u32{return Err("live position mismatch".into())}
         if filled==0{
             if !zero_verified{return Err("zero fill not verified".into())}
+            if !intent.reduce_only{
+                // Retry only a verified zero-fill IOC cancelled by insufficient
+                // executable book size. The next attempt uses a newer synchronized quote.
+                self.ioc_entry_retry_allowed=self.ioc_entry_attempts==1&&
+                    self.ioc_entry_side==Some(intent.side)&&retryable_ioc_zero_fill(e);
+            }
         }else{
             if self.deferred.len()>=self.config.lots as usize+1{return Err("deferred accounting queue full".into())}
-            let mut trace=p.trace.clone();
+            let mut trace=trace;
             trace.terminal_ns=Some(now);trace.exchange_order_id=Some(e.exchange_order_id);
-            trace.client_order_id=Some(p.intent.id.clone());
-            self.deferred.push(Deferred{intent:p.intent.clone(),receipt:e.clone(),started_ns:p.started_ns,confirmed_ns:now,trace});
-            if p.intent.reduce_only{if actual==0{self.closed+=1;}}else{self.entries+=1;self.entry_started_ns=Some(p.started_ns);self.entry_exchange_id=Some(e.exchange_order_id);self.expected_stop_micro=stop_price_micro(&p.body["bracket_stop_loss_price"]);}
+            trace.client_order_id=Some(intent.id.clone());
+            self.deferred.push(Deferred{intent:intent.clone(),receipt:e.clone(),started_ns,confirmed_ns:now,trace});
+            if intent.reduce_only{if actual==0{self.closed+=1;}}else{
+                self.entries+=1;self.entry_started_ns=Some(started_ns);self.entry_exchange_id=Some(e.exchange_order_id);
+                self.expected_stop_micro=stop_price_micro(&body["bracket_stop_loss_price"]);
+                // A real fill ends the flat-entry retry episode; subsequent entries
+                // are governed by the next complete position lifecycle.
+                self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
+            }
             self.posted_net_e8=None;
         }
         self.owned=actual;self.pending=None;self.stop_verified=actual!=0&&stop.is_some();
@@ -660,6 +710,11 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
+       "ioc_entry_attempts_in_signal_episode":s.ioc_entry_attempts,
+       "ioc_entry_retry_available":s.ioc_entry_retry_allowed,
+       "ioc_entry_retry_policy":"one fresh-quote retry after verified zero-fill order-book liquidity cancellation; re-arm after entry gap returns to hold",
+       "last_terminal_order":s.last_terminal.as_ref().and_then(|v|v.get("order")),
+       "last_cancellation_reason":s.last_terminal.as_ref().and_then(|v|v.pointer("/order/diagnostics/cancellation_reason")),
        "pending_submission_attempted":s.pending.as_ref().and_then(|p|p.submission_attempted),
        "entry_execution_trace":s.entry_execution_trace,"entry_fill_timestamps":s.entry_fill_stamps,
        "exit_execution_traces":s.exit_execution_traces,"exit_fill_timestamps":s.exit_fill_stamps,
