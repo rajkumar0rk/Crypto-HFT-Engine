@@ -292,16 +292,14 @@ impl Reader{
             };
         timing.request_build_ns=build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
 
-        // Mark the precise local boundary immediately before executing the
-        // already-built request. The HTTP response is deliberately excluded
-        // from signal-to-submit latency.
-        timing.signal_to_post_invocation_ns=signal_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        timing.preparation_to_post_invocation_ns=prepared_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        timing.post_invocation_utc_ns=crate::journal::utc_ns().ok();
-
         // An order may be accepted before its response is complete. Timeout is
         // ambiguous: reconcile this durable client ID; never retry the POST.
         let attempt=tokio::time::timeout(Duration::from_millis(RESPONSE_BUDGET_MS),async{
+            // This is the final local boundary before the HTTP client's execute
+            // future is polled. Response time and exchange matching are excluded.
+            timing.signal_to_post_invocation_ns=signal_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            timing.preparation_to_post_invocation_ns=prepared_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            timing.post_invocation_utc_ns=crate::journal::utc_ns().ok();
             let send_start=Instant::now();
             let mut resp=self.order_client.execute(request).await
                 .map_err(|_|"live order outcome unknown")?;
