@@ -11,9 +11,19 @@ struct HotPathMetrics{
     signal_age_ns:Option<u64>,
     ipc_handoff_ns:Option<u64>,
     ipc_receive_to_owner_ns:Option<u64>,
+    signal_to_risk_approval_ns:Option<u64>,
+    risk_approval_work_ns:Option<u64>,
+    risk_to_order_preparation_ns:Option<u64>,
+    order_preparation_ns:Option<u64>,
     local_admission_ns:Option<u64>,
     owner_to_post_launch_ns:Option<u64>,
     post_task_schedule_ns:Option<u64>,
+    post_validation_ns:Option<u64>,
+    post_serialization_ns:Option<u64>,
+    post_signing_ns:Option<u64>,
+    post_request_build_ns:Option<u64>,
+    preparation_to_post_invocation_ns:Option<u64>,
+    signal_to_post_invocation_ns:Option<u64>,
     post_ioc_elapsed_ns:Option<u64>,
     post_success:Option<bool>,
 }
@@ -30,30 +40,42 @@ impl HotPathMetrics{
         }
     }
     fn report(self)->Value{
-        let us=|v:Option<u64>|v.map(|n|n/1_000);
         json!({
-            "unit":"microseconds",
-            "signal_age_at_owner":us(self.signal_age_ns),
-            "ipc_publish_to_receive":us(self.ipc_handoff_ns),
-            "ipc_receive_to_owner":us(self.ipc_receive_to_owner_ns),
-            "local_admission_and_pending_reservation":us(self.local_admission_ns),
-            "owner_to_post_launch":us(self.owner_to_post_launch_ns),
-            "post_task_schedule_delay":us(self.post_task_schedule_ns),
-            "post_ioc_total":us(self.post_ioc_elapsed_ns),
+            "unit":"nanoseconds",
+            "measurement_scope":"Live owner receives the synchronized signal through POST client execution invocation; excludes exchange response and matching",
+            "duration_clock":"std::time::Instant monotonic clock",
+            "signal_age_at_owner_ns":self.signal_age_ns,
+            "ipc_publish_to_receive_ns":self.ipc_handoff_ns,
+            "ipc_receive_to_owner_ns":self.ipc_receive_to_owner_ns,
+            "signal_to_risk_approval_ns":self.signal_to_risk_approval_ns,
+            "risk_approval_work_ns":self.risk_approval_work_ns,
+            "risk_approval_to_order_preparation_ns":self.risk_to_order_preparation_ns,
+            "order_preparation_ns":self.order_preparation_ns,
+            "signal_to_post_invocation_ns":self.signal_to_post_invocation_ns,
+            "preparation_to_post_invocation_ns":self.preparation_to_post_invocation_ns,
+            "local_admission_total_ns":self.local_admission_ns,
+            "owner_to_post_task_launch_ns":self.owner_to_post_launch_ns,
+            "post_task_schedule_delay_ns":self.post_task_schedule_ns,
+            "post_validation_ns":self.post_validation_ns,
+            "post_serialization_ns":self.post_serialization_ns,
+            "post_signing_ns":self.post_signing_ns,
+            "post_request_build_ns":self.post_request_build_ns,
+            "post_ioc_total_ns":self.post_ioc_elapsed_ns,
             "post_succeeded":self.post_success
         })
     }
 }
-fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared)->tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>{
+fn elapsed_ns(start:Instant)->u64{start.elapsed().as_nanos().min(u64::MAX as u128) as u64}
+fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,signal_started:Instant,prepared_at:Instant)
+    ->tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>{
     let spawned=Instant::now();
     tokio::task::spawn_local(async move{
-        let schedule_ns=spawned.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let post_started_ns=journal::utc_ns().unwrap_or_default();
+        let schedule_ns=elapsed_ns(spawned);
         let started=Instant::now();
-        let result=reader.post_ioc(&prepared).await;
-        let elapsed_ns=started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let post_completed_ns=journal::utc_ns().unwrap_or(post_started_ns);
-        (result,schedule_ns,elapsed_ns,post_started_ns,post_completed_ns)
+        let (result,stages)=reader.post_ioc(&prepared,signal_started,prepared_at).await;
+        let elapsed_ns=elapsed_ns(started);
+        let post_completed_ns=journal::utc_ns().unwrap_or_default();
+        (result,stages,schedule_ns,elapsed_ns,post_completed_ns)
     })
 }
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
@@ -215,6 +237,10 @@ impl State{
     // starting the exchange POST. No account read, journal wait or second
     // admission pass is performed here.
     fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
+        self.admit_and_begin_timed(s,now,p,Instant::now(),&mut HotPathMetrics::default())
+    }
+    fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,hot_path:&mut HotPathMetrics)->Option<Prepared>{
+        let risk_started=Instant::now();
         if self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
         let action=self.config.action(s,self.owned);
         if self.owned==0&&action==crate::leadlag::Action::Hold{
@@ -223,19 +249,35 @@ impl State{
             self.last_signal_ns=s.observed_ns;
             return None
         }
-        let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
-        let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
-        if !prepared.intent.reduce_only&&self.ioc_entry_attempts>0&&
-            (self.ioc_entry_side!=Some(prepared.intent.side)||self.ioc_entry_attempts>=2||!self.ioc_entry_retry_allowed){
-            // Consume this quote but do not permit a direction flip or another
-            // entry until the strategy has first returned to Hold.
-            self.last_signal_ns=s.observed_ns;
-            return None
+        // Reject exhausted or direction-flipped entry episodes before allocating
+        // an order body. This is the final local admission/risk gate.
+        if self.owned==0&&self.ioc_entry_attempts>0{
+            let candidate_side=match action{
+                crate::leadlag::Action::OpenLong=>Some(Direction::Buy),
+                crate::leadlag::Action::OpenShort=>Some(Direction::Sell),
+                _=>None,
+            };
+            if candidate_side!=self.ioc_entry_side||self.ioc_entry_attempts>=2||!self.ioc_entry_retry_allowed{
+                self.last_signal_ns=s.observed_ns;
+                return None
+            }
         }
+        let risk_completed=Instant::now();
+        hot_path.signal_to_risk_approval_ns=Some(elapsed_ns(signal_started));
+        hot_path.risk_approval_work_ns=Some(elapsed_ns(risk_started));
+        let preparation_started=Instant::now();
+        hot_path.risk_to_order_preparation_ns=Some(
+            preparation_started.duration_since(risk_completed).as_nanos().min(u64::MAX as u128) as u64
+        );
+        let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
+        let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config);
+        hot_path.order_preparation_ns=Some(elapsed_ns(preparation_started));
+        let prepared=prepared?;
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
+        hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
     }
     fn mark_submission_attempted(&mut self,prepared:&Prepared)->R<()>{
@@ -801,7 +843,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     // POST and terminal/position verification are independent local tasks.
     // The owner loop keeps sampling exit signals while either task is in flight.
-    let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>>=None;
+    let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>>=None;
     let mut post_timing:Option<(u64,u64,bool)>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     // Retain the exact prepared body between durable write-ahead and POST.
@@ -809,6 +851,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut pending_submission:Option<Prepared>=None;
     let mut attempted_marker_committed=false;
     let mut pending_owner_started:Option<Instant>=None;
+    let mut pending_prepared_at:Option<Instant>=None;
     let mut exit_latch_pending=false;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
@@ -847,7 +890,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             // the POST task returns, always reconcile the durable client id.
             if post_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=post_task.take().unwrap();
-                let (post_result,schedule_ns,elapsed_ns,post_started_ns,post_completed_ns)=h.await?;
+                let (post_result,post_stages,schedule_ns,elapsed_ns,post_completed_ns)=h.await?;
                 if post_result.is_err()&&!reader.order_pool_warmed(){
                     let recovery_reader=reader.clone();
                     tokio::task::spawn_local(async move{
@@ -856,7 +899,14 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         }
                     });
                 }
+                let post_started_ns=post_stages.post_invocation_utc_ns.unwrap_or_default();
                 hot_path.post_task_schedule_ns=Some(schedule_ns);
+                hot_path.post_validation_ns=Some(post_stages.validation_ns);
+                hot_path.post_serialization_ns=Some(post_stages.serialization_ns);
+                hot_path.post_signing_ns=Some(post_stages.signing_ns);
+                hot_path.post_request_build_ns=Some(post_stages.request_build_ns);
+                hot_path.signal_to_post_invocation_ns=Some(post_stages.signal_to_post_invocation_ns);
+                hot_path.preparation_to_post_invocation_ns=Some(post_stages.preparation_to_post_invocation_ns);
                 hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
                 hot_path.post_success=Some(post_result.is_ok());
                 post_timing=Some((post_started_ns,post_completed_ns,post_result.is_ok()));
@@ -874,7 +924,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         let mut next=s.clone();next.pending=None;next.exit_requested=false;
                         store.commit_worker(&mut next).await?;s=next;
                         pending_submission=None;attempted_marker_committed=false;
-                        pending_owner_started=None;exit_latch_pending=false;
+                        pending_owner_started=None;pending_prepared_at=None;exit_latch_pending=false;
                         state="entry_cancelled_before_post";
                     }else if !attempted_marker_committed{
                         // Refresh a staged intent from the newest synchronized
@@ -901,6 +951,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             };
                             if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
                                 prepared=fresh;
+                                pending_prepared_at=Some(Instant::now());
                                 let pending=next.pending.as_mut().ok_or("missing staged Live intent")?;
                                 pending.body=prepared.body.clone();
                                 let admitted=pending.trace.admitted_ns.unwrap_or(pending.started_ns);
@@ -916,7 +967,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
                             store.commit_worker(&mut next).await?;s=next;
                             pending_submission=None;attempted_marker_committed=false;
-                            pending_owner_started=None;
+                            pending_owner_started=None;pending_prepared_at=None;
                             state="signal_changed_before_post";
                         }else{
                             // Persist the exact repriced body and attempted marker
@@ -968,10 +1019,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if pending.intent!=prepared.intent||pending.submission_attempted!=Some(true){
                                 return Err("durable Live submission marker mismatch".into())
                             }
-                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone()));
-                            if let Some(started)=pending_owner_started.take(){
-                                hot_path.owner_to_post_launch_ns=Some(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-                            }
+                            let signal_started=pending_owner_started.take().unwrap_or_else(Instant::now);
+                            let prepared_at=pending_prepared_at.take().unwrap_or_else(Instant::now);
+                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone(),signal_started,prepared_at));
+                            hot_path.owner_to_post_launch_ns=Some(elapsed_ns(signal_started));
                             exit_latch_pending=false;
                             state=if prepared.intent.reduce_only{"reduce_only_post_submitted_reconcile_required"}else{"post_submitted_reconcile_required"};
                         }
@@ -1122,16 +1173,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let owner_to_post_started=Instant::now();
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
-                let admission_started=Instant::now();
-                let prepared=next.admit_and_begin(signal,t,p);
-                let admission_ns=admission_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
                 if let Some(prepared)=prepared{
-                    // RAM reservation is immediate, but no network write can
-                    // start until the pending identity and attempted marker are durable.
-                    hot_path=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
-                    hot_path.local_admission_ns=Some(admission_ns);
+                    // Keep the durable write-ahead gate. The metrics expose its
+                    // contribution separately from local risk and preparation.
+                    hot_path=measured;
                     s=next.clone();pending_submission=Some(prepared);
                     attempted_marker_committed=false;pending_owner_started=Some(owner_to_post_started);
+                    pending_prepared_at=Some(Instant::now());
                     let journal_store=store.clone();let mut journal_state=next;
                     journal_task=Some(tokio::task::spawn_local(async move{
                         journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
