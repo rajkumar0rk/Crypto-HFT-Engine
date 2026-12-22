@@ -8,11 +8,15 @@
 <h2>Account &amp; signal readiness</h2><div class="grid" id="account"></div>
 <h2>Order preview — never submitted</h2><div class="grid" id="preview"></div>
 <h2>Actual live trade accounting</h2><div class="grid" id="actual"></div>
+<h2>Signal → order-submit latency</h2>
+<p id="latencyscope">Local monotonic-clock measurements in nanoseconds. Ends at HTTP client execution invocation; excludes exchange response and matching.</p>
+<div class="grid" id="latency"></div>
 <h2>Correlated execution trace</h2><div class="grid" id="trace"></div>
 <footer>Previews are not fills. Actual live P&L requires reconciled exchange wallet cashflows. Unverified evidence is not counted.</footer>
 <script>
 const money=v=>v==null?'Unavailable':(Number(v)/1e6).toFixed(4)+' USD';
 const yes=v=>v===true?'Verified':v===false?'Not verified':'Unavailable';
+const ns=v=>v==null?'Unavailable':Number(v).toLocaleString()+' ns';
 const stamp=ns=>ns==null?'Unavailable':new Date(Number(ns)/1e6).toISOString();
 const shortIds=rows=>(rows||[]).map(x=>x.signal_id).filter(Boolean).join(' · ')||'Unavailable';
 function render(id,items){const root=document.getElementById(id);root.replaceChildren();for(const [k,v] of items){const tile=document.createElement('div');tile.className='tile';const a=document.createElement('div');a.className='name';a.textContent=k;const b=document.createElement('div');b.className='value';b.textContent=v==null?'Unavailable':String(v);tile.append(a,b);root.append(tile)}}
@@ -30,6 +34,21 @@ const entryFills=s.entry_fill_timestamps||[];
 const exitFills=s.exit_fill_timestamps||[];
 const firstTs=rows=>rows.map(x=>x.timestamp_ns).filter(x=>x!=null).sort((a,b)=>a-b)[0];
 const lastTs=rows=>rows.map(x=>x.timestamp_ns).filter(x=>x!=null).sort((a,b)=>a-b).slice(-1)[0];
+const latency=s.execution_latency||{};
+render('latency',[
+ ['Signal → risk approval',ns(latency.signal_to_risk_approval_ns)],
+ ['Risk approval work',ns(latency.risk_approval_work_ns)],
+ ['Risk → order preparation',ns(latency.risk_approval_to_order_preparation_ns)],
+ ['Order preparation',ns(latency.order_preparation_ns)],
+ ['Preparation → POST invocation',ns(latency.preparation_to_post_invocation_ns)],
+ ['Signal → POST invocation',ns(latency.signal_to_post_invocation_ns)],
+ ['Owner → POST task launch',ns(latency.owner_to_post_task_launch_ns)],
+ ['POST task scheduling',ns(latency.post_task_schedule_delay_ns)],
+ ['POST validation',ns(latency.post_validation_ns)],
+ ['Payload serialization',ns(latency.post_serialization_ns)],
+ ['Request signing',ns(latency.post_signing_ns)],
+ ['HTTP request construction',ns(latency.post_request_build_ns)]
+]);
 render('trace',[
  ['Entry signal ID',trace?.signal_id],
  ['Signal observed',stamp(trace?.signal_observed_ns)],
@@ -44,6 +63,6 @@ render('trace',[
  ['Exit last fill',stamp(closed.exit_last_fill_ns??lastTs(exitFills))],
  ['Net before verified GST/funding',s.last_trade?.net_before_funding_tax_usd==null?'Unavailable':Number(s.last_trade.net_before_funding_tax_usd).toFixed(6)+' USD']
 ]);
-}catch(_){document.getElementById('health').textContent='Live status unavailable or stale';for(const id of ['account','preview','actual','trace'])render(id,[['Status','Unavailable']])}}
+}catch(_){document.getElementById('health').textContent='Live status unavailable or stale';for(const id of ['account','preview','actual','latency','trace'])render(id,[['Status','Unavailable']])}}
 update();setInterval(update,2000);
 </script></html>
