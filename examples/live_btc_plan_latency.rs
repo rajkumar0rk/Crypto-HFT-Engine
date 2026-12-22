@@ -30,9 +30,6 @@ fn measure(mut f:impl FnMut()){
     println!("p99_ns {:.3}",quantile(99));
 }
 fn report(label:&str,f:impl FnMut()){
-    let mut output=Vec::new();
-    // Capture the three percentile lines so each measurement has a stable key.
-    let _=(&mut output,f);
     run_metric(label,f);
 }
 fn run_metric(label:&str,mut f:impl FnMut()){
