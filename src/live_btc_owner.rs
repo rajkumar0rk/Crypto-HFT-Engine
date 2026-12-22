@@ -46,7 +46,8 @@ impl HotPathMetrics{
         json!({
             "unit":"nanoseconds",
             "measurement_scope":"Live owner receives the synchronized signal through POST client execution invocation; excludes exchange response and matching",
-            "duration_clock":"std::time::Instant monotonic clock",
+            "duration_clock":"std::time::Instant monotonic clock for same-process stages",
+            "publisher_span_clock":"same-host UTC timestamp delta; affected by system-clock adjustments",
             "signal_age_at_owner_ns":self.signal_age_ns,
             "ipc_publish_to_receive_ns":self.ipc_handoff_ns,
             "ipc_receive_to_owner_ns":self.ipc_receive_to_owner_ns,
