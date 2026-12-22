@@ -70,13 +70,13 @@ impl HotPathMetrics{
     }
 }
 fn elapsed_ns(start:Instant)->u64{start.elapsed().as_nanos().min(u64::MAX as u128) as u64}
-fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)
+fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,body:String,serialization_ns:u64,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)
     ->tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>{
     let spawned=Instant::now();
     tokio::task::spawn_local(async move{
         let schedule_ns=elapsed_ns(spawned);
         let started=Instant::now();
-        let (result,stages)=reader.post_ioc(&prepared,signal_started,prepared_at,signal_published_ns).await;
+        let (result,stages)=reader.post_ioc(&prepared,body,serialization_ns,signal_started,prepared_at,signal_published_ns).await;
         let elapsed_ns=elapsed_ns(started);
         let post_completed_ns=journal::utc_ns().unwrap_or_default();
         (result,stages,schedule_ns,elapsed_ns,post_completed_ns)
@@ -854,6 +854,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Retain the exact prepared body between durable write-ahead and POST.
     // The second durable phase marks an attempted submission before network I/O.
     let mut pending_submission:Option<Prepared>=None;
+    let mut pending_submission_body:Option<String>=None;
     let mut attempted_marker_committed=false;
     let mut pending_owner_started:Option<Instant>=None;
     let mut pending_prepared_at:Option<Instant>=None;
@@ -929,7 +930,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     if cancel_entry{
                         let mut next=s.clone();next.pending=None;next.exit_requested=false;
                         store.commit_worker(&mut next).await?;s=next;
-                        pending_submission=None;attempted_marker_committed=false;
+                        pending_submission=None;pending_submission_body=None;attempted_marker_committed=false;
                         pending_owner_started=None;pending_prepared_at=None;exit_latch_pending=false;
                         state="entry_cancelled_before_post";
                     }else if !attempted_marker_committed{
@@ -957,6 +958,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             };
                             if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
                                 prepared=fresh;
+                                let serialize_started=Instant::now();
+                                pending_submission_body=Some(prepared.body.to_string());
+                                hot_path.post_serialization_ns=Some(elapsed_ns(serialize_started));
                                 pending_prepared_at=Some(Instant::now());
                                 let pending=next.pending.as_mut().ok_or("missing staged Live intent")?;
                                 pending.body=prepared.body.clone();
@@ -972,7 +976,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             next.pending=None;
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
                             store.commit_worker(&mut next).await?;s=next;
-                            pending_submission=None;attempted_marker_committed=false;
+                            pending_submission=None;pending_submission_body=None;attempted_marker_committed=false;
                             pending_owner_started=None;pending_prepared_at=None;
                             state="signal_changed_before_post";
                         }else{
@@ -993,7 +997,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             let mut next=s.clone();next.pending=None;next.exit_requested=false;
                             next.rollback_unposted_entry_attempt(&prepared);
                             store.commit_worker(&mut next).await?;s=next;
-                            pending_owner_started=None;exit_latch_pending=false;
+                            pending_owner_started=None;pending_prepared_at=None;pending_submission_body=None;exit_latch_pending=false;
                             state="entry_cancelled_before_post";
                         }else if sig.is_some_and(|latest|latest.observed_ns>
                             s.pending.as_ref().and_then(|p|p.trace.signal_observed_ns).unwrap_or(0)){
@@ -1006,7 +1010,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 next.rollback_unposted_entry_attempt(&prepared);
                             }
                             store.commit_worker(&mut next).await?;s=next;
-                            pending_owner_started=None;exit_latch_pending=false;
+                            pending_owner_started=None;pending_prepared_at=None;pending_submission_body=None;exit_latch_pending=false;
                             state="newer_quote_before_post";
                         }else if journal::utc_ns()?>=prepared.valid_until_ns{
                             // The quote expired during the durable pre-submit
@@ -1018,7 +1022,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 next.rollback_unposted_entry_attempt(&prepared);
                             }
                             store.commit_worker(&mut next).await?;s=next;
-                            pending_owner_started=None;exit_latch_pending=false;
+                            pending_owner_started=None;pending_prepared_at=None;pending_submission_body=None;exit_latch_pending=false;
                             state="prepared_signal_expired_before_post";
                         }else{
                             let pending=s.pending.as_ref().ok_or("durable Live intent disappeared before POST")?;
@@ -1027,7 +1031,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             }
                             let signal_started=pending_owner_started.take().unwrap_or_else(Instant::now);
                             let prepared_at=pending_prepared_at.take().unwrap_or_else(Instant::now);
-                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone(),signal_started,prepared_at,hot_path.ipc_published_ns));
+                            let serialized_body=pending_submission_body.take().ok_or("missing pre-serialized Live IOC body")?;
+                            let serialization_ns=hot_path.post_serialization_ns.unwrap_or_default();
+                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone(),serialized_body,serialization_ns,
+                                signal_started,prepared_at,hot_path.ipc_published_ns));
                             hot_path.owner_to_post_launch_ns=Some(elapsed_ns(signal_started));
                             exit_latch_pending=false;
                             state=if prepared.intent.reduce_only{"reduce_only_post_submitted_reconcile_required"}else{"post_submitted_reconcile_required"};
@@ -1182,8 +1189,12 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
                 let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
                 if let Some(prepared)=prepared{
-                    // Keep the durable write-ahead gate. The metrics expose its
-                    // contribution separately from local risk and preparation.
+                    // Complete in-memory order payload preparation before the
+                    // durable journal phases. The immutable serialized body is
+                    // then reused by the HTTP adapter without post-gate encoding.
+                    let serialize_started=Instant::now();
+                    pending_submission_body=Some(prepared.body.to_string());
+                    measured.post_serialization_ns=Some(elapsed_ns(serialize_started));
                     hot_path=measured;
                     s=next.clone();pending_submission=Some(prepared);
                     attempted_marker_committed=false;pending_owner_started=Some(owner_to_post_started);
