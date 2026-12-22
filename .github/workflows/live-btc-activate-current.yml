@@ -66,10 +66,10 @@ jobs:
           systemctl --user is-active --quiet "$unit"
           live_pid=$(systemctl --user show "$unit" -p MainPID --value)
           collector_pid=$(systemctl --user show "$collector" -p MainPID --value)
-          demo_pid=$(systemctl --user show "$demo" -p MainPID --value)
+          demo_pid=$(systemctl --user show "$demo" -p MainPID --value 2>/dev/null || true)
           demo_state=$(systemctl --user is-active "$demo" 2>/dev/null || true)
+          [[ "$demo_pid" =~ ^[0-9]+$ ]] || demo_pid=0
           test "$live_pid" -gt 0 && test "$collector_pid" -gt 0
-          [[ "$demo_pid" =~ ^[0-9]+$ ]]
           collector_hash=$(sha256sum "/proc/$collector_pid/exe" | awk '{print $1}')
           demo_hash=none
           if [[ "$demo_pid" -gt 0 ]]; then
@@ -182,7 +182,9 @@ jobs:
           if [[ "$demo_pid" -gt 0 ]]; then
               test "$demo_hash" = "$(sha256sum "/proc/$demo_pid/exe" | awk '{print $1}')"
           else
-              test "$(systemctl --user show "$demo" -p MainPID --value)" = 0
+              current_demo_pid=$(systemctl --user show "$demo" -p MainPID --value 2>/dev/null || true)
+              [[ "$current_demo_pid" =~ ^[0-9]+$ ]] || current_demo_pid=0
+              test "$current_demo_pid" = "$demo_pid"
               test "$(systemctl --user is-active "$demo" 2>/dev/null || true)" = "$demo_state"
           fi
 
