@@ -534,9 +534,9 @@ impl Store{
         serde_json::to_writer(&mut f,s)?;f.flush()?;f.sync_all()?;drop(f);
         fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
     }
-    // Run disk I/O off the current-thread market/account executor. The
-    // exchange POST is started first; this durable journal commit runs in
-    // parallel. Reconciliation is gated until both tasks have completed.
+    // Run disk I/O off the current-thread market/account executor. The owner
+    // waits for the durable write-ahead intent and attempted marker before POST.
+    // Reconciliation begins only after the POST task has been dispatched.
     async fn commit_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
         let store=self.clone();let mut snapshot=s.clone();
         let committed=tokio::task::spawn_blocking(move||{
@@ -1244,8 +1244,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["durable_exit_requested"]=json!(s.exit_requested);
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
-            v["pre_order_durable_ack_required"]=json!(false);
-            v["order_submit_priority"]=json!("exchange_post_first_parallel_journal");
+            v["pre_order_durable_ack_required"]=json!(true);
+            v["hot_path_journal_gates_before_post"]=json!(true);
+            v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
             v["execution_latency"]=hot_path.report();
             v["order_pool_warmed"]=json!(reader.order_pool_warmed());
             let private_status=*private_ws.borrow_and_update();
