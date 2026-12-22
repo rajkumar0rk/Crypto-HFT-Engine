@@ -80,9 +80,9 @@ async fn run(){
         .expect("exit scenario must prepare");
     assert!(live_btc::plan(product,hold,t,10_000_000,0,false,"bench-hold").is_none());
 
-    println!("benchmark_scope offline_cpu_only");
-    println!("batch_size {BATCH}");
-    println!("samples {SAMPLES}");
+    eprintln!("benchmark_scope offline_cpu_only");
+    eprintln!("batch_size {BATCH}");
+    eprintln!("samples {SAMPLES}");
     report("signal_evaluate",||{black_box(black_box(entry).evaluate());});
     report("hold_plan",||{black_box(live_btc::plan(black_box(product),black_box(hold),black_box(t),10_000_000,0,false,"bench-hold"));});
     report("entry_plan",||{black_box(live_btc::plan(black_box(product),black_box(entry),black_box(t),10_000_000,0,false,"bench-entry"));});
@@ -120,7 +120,7 @@ async fn run(){
     });
     black_box(exit_prepared);
     task_schedule_distribution().await;
-    println!("EXCLUDES owner account/risk gates, cross-process IPC, durable journal fsync, TLS/network send, Delta response and matching");
+    eprintln!("EXCLUDES owner account/risk gates, cross-process IPC, durable journal fsync, TLS/network send, Delta response and matching");
 }
 #[tokio::main(flavor="current_thread")]
 async fn main(){
