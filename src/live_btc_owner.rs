@@ -11,9 +11,21 @@ struct HotPathMetrics{
     signal_age_ns:Option<u64>,
     ipc_handoff_ns:Option<u64>,
     ipc_receive_to_owner_ns:Option<u64>,
+    ipc_published_ns:Option<u64>,
+    publisher_to_post_invocation_ns:Option<u64>,
+    signal_to_risk_approval_ns:Option<u64>,
+    risk_approval_work_ns:Option<u64>,
+    risk_to_order_preparation_ns:Option<u64>,
+    order_preparation_ns:Option<u64>,
     local_admission_ns:Option<u64>,
     owner_to_post_launch_ns:Option<u64>,
     post_task_schedule_ns:Option<u64>,
+    post_validation_ns:Option<u64>,
+    post_serialization_ns:Option<u64>,
+    post_signing_ns:Option<u64>,
+    post_request_build_ns:Option<u64>,
+    preparation_to_post_invocation_ns:Option<u64>,
+    signal_to_post_invocation_ns:Option<u64>,
     post_ioc_elapsed_ns:Option<u64>,
     post_success:Option<bool>,
 }
@@ -26,34 +38,131 @@ impl HotPathMetrics{
             signal_age_ns:Some(now.saturating_sub(signal.observed_ns)),
             ipc_handoff_ns:handoff,
             ipc_receive_to_owner_ns:owner_delay,
+            ipc_published_ns:ipc.map(|(sent,_)|sent),
             ..Self::default()
         }
     }
     fn report(self)->Value{
-        let us=|v:Option<u64>|v.map(|n|n/1_000);
         json!({
-            "unit":"microseconds",
-            "signal_age_at_owner":us(self.signal_age_ns),
-            "ipc_publish_to_receive":us(self.ipc_handoff_ns),
-            "ipc_receive_to_owner":us(self.ipc_receive_to_owner_ns),
-            "local_admission_and_pending_reservation":us(self.local_admission_ns),
-            "owner_to_post_launch":us(self.owner_to_post_launch_ns),
-            "post_task_schedule_delay":us(self.post_task_schedule_ns),
-            "post_ioc_total":us(self.post_ioc_elapsed_ns),
+            "unit":"nanoseconds",
+            "measurement_scope":"Live owner receives the synchronized signal through POST client execution invocation; excludes exchange response and matching",
+            "duration_clock":"std::time::Instant monotonic clock for same-process stages",
+            "publisher_span_clock":"same-host UTC timestamp delta; affected by system-clock adjustments",
+            "signal_age_at_owner_ns":self.signal_age_ns,
+            "ipc_publish_to_receive_ns":self.ipc_handoff_ns,
+            "ipc_receive_to_owner_ns":self.ipc_receive_to_owner_ns,
+            "signal_to_risk_approval_ns":self.signal_to_risk_approval_ns,
+            "risk_approval_work_ns":self.risk_approval_work_ns,
+            "risk_approval_to_order_preparation_ns":self.risk_to_order_preparation_ns,
+            "order_preparation_ns":self.order_preparation_ns,
+            "owner_receive_to_post_invocation_ns":self.signal_to_post_invocation_ns,
+            "signal_publish_to_post_invocation_ns":self.publisher_to_post_invocation_ns,
+            "preparation_to_post_invocation_ns":self.preparation_to_post_invocation_ns,
+            "local_admission_total_ns":self.local_admission_ns,
+            "owner_to_post_task_launch_ns":self.owner_to_post_launch_ns,
+            "post_task_schedule_delay_ns":self.post_task_schedule_ns,
+            "post_validation_ns":self.post_validation_ns,
+            "post_serialization_ns":self.post_serialization_ns,
+            "post_signing_ns":self.post_signing_ns,
+            "post_request_build_ns":self.post_request_build_ns,
+            "post_ioc_total_ns":self.post_ioc_elapsed_ns,
             "post_succeeded":self.post_success
         })
     }
 }
-fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared)->tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>{
+fn elapsed_ns(start:Instant)->u64{start.elapsed().as_nanos().min(u64::MAX as u128) as u64}
+#[derive(Default)]
+struct HotPathDistribution{
+    samples:u64,
+    signal_age_at_owner:status::Hist,
+    ipc_publish_to_receive:status::Hist,
+    ipc_receive_to_owner:status::Hist,
+    signal_to_risk_approval:status::Hist,
+    risk_approval_work:status::Hist,
+    risk_approval_to_order_preparation:status::Hist,
+    order_preparation:status::Hist,
+    owner_to_post_task_launch:status::Hist,
+    post_task_schedule_delay:status::Hist,
+    post_validation:status::Hist,
+    post_serialization:status::Hist,
+    post_signing:status::Hist,
+    post_request_build:status::Hist,
+    preparation_to_post_invocation:status::Hist,
+    owner_receive_to_post_invocation:status::Hist,
+    publisher_to_post_invocation:status::Hist,
+    post_http_response_elapsed:status::Hist,
+}
+impl HotPathDistribution{
+    fn add(hist:&mut status::Hist,value:Option<u64>){if let Some(ns)=value{hist.add(ns);}}
+    // Count only samples that reached the HTTP client's execute boundary.
+    // Histograms are fixed-size (32 buckets) and never persist raw samples.
+    fn observe(&mut self,m:&HotPathMetrics){
+        if m.signal_to_post_invocation_ns.is_none(){return}
+        self.samples=self.samples.saturating_add(1);
+        Self::add(&mut self.signal_age_at_owner,m.signal_age_ns);
+        Self::add(&mut self.ipc_publish_to_receive,m.ipc_handoff_ns);
+        Self::add(&mut self.ipc_receive_to_owner,m.ipc_receive_to_owner_ns);
+        Self::add(&mut self.signal_to_risk_approval,m.signal_to_risk_approval_ns);
+        Self::add(&mut self.risk_approval_work,m.risk_approval_work_ns);
+        Self::add(&mut self.risk_approval_to_order_preparation,m.risk_to_order_preparation_ns);
+        Self::add(&mut self.order_preparation,m.order_preparation_ns);
+        Self::add(&mut self.owner_to_post_task_launch,m.owner_to_post_launch_ns);
+        Self::add(&mut self.post_task_schedule_delay,m.post_task_schedule_ns);
+        Self::add(&mut self.post_validation,m.post_validation_ns);
+        Self::add(&mut self.post_serialization,m.post_serialization_ns);
+        Self::add(&mut self.post_signing,m.post_signing_ns);
+        Self::add(&mut self.post_request_build,m.post_request_build_ns);
+        Self::add(&mut self.preparation_to_post_invocation,m.preparation_to_post_invocation_ns);
+        Self::add(&mut self.owner_receive_to_post_invocation,m.signal_to_post_invocation_ns);
+        Self::add(&mut self.publisher_to_post_invocation,m.publisher_to_post_invocation_ns);
+        Self::add(&mut self.post_http_response_elapsed,m.post_ioc_elapsed_ns);
+    }
+    fn percentiles(h:&status::Hist)->Value{
+        json!({"p50_upper_ns":h.quantile(50),"p95_upper_ns":h.quantile(95),"p99_upper_ns":h.quantile(99)})
+    }
+    fn report(&self)->Value{
+        let mut stages=serde_json::Map::new();
+        for (name,hist) in [
+            ("signal_age_at_owner",&self.signal_age_at_owner),
+            ("ipc_publish_to_receive",&self.ipc_publish_to_receive),
+            ("ipc_receive_to_owner",&self.ipc_receive_to_owner),
+            ("signal_to_risk_approval",&self.signal_to_risk_approval),
+            ("risk_approval_work",&self.risk_approval_work),
+            ("risk_approval_to_order_preparation",&self.risk_approval_to_order_preparation),
+            ("order_preparation",&self.order_preparation),
+            ("owner_to_post_task_launch",&self.owner_to_post_task_launch),
+            ("post_task_schedule_delay",&self.post_task_schedule_delay),
+            ("post_validation",&self.post_validation),
+            ("post_serialization",&self.post_serialization),
+            ("post_signing",&self.post_signing),
+            ("post_request_build",&self.post_request_build),
+            ("preparation_to_post_invocation",&self.preparation_to_post_invocation),
+            ("owner_receive_to_post_invocation",&self.owner_receive_to_post_invocation),
+            ("publisher_to_post_invocation",&self.publisher_to_post_invocation),
+            ("post_adapter_total_elapsed",&self.post_http_response_elapsed),
+        ]{
+            stages.insert(name.to_owned(),Self::percentiles(hist));
+        }
+        json!({
+            "sample_count":self.samples,
+            "scope":"POST attempts that reached the HTTP client execute boundary; process-local since startup",
+            "quantile_format":"power-of-two histogram upper bounds",
+            "same_process_clock":"monotonic Instant",
+            "publisher_clock":"same-host UTC delta; subject to wall-clock adjustment",
+            "stages":stages
+        })
+    }
+}
+fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,body:String,serialization_ns:u64,signal_started:Instant,prepared_at:Instant,signal_published_ns:Option<u64>)
+    ->tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>{
     let spawned=Instant::now();
     tokio::task::spawn_local(async move{
-        let schedule_ns=spawned.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let post_started_ns=journal::utc_ns().unwrap_or_default();
+        let schedule_ns=elapsed_ns(spawned);
         let started=Instant::now();
-        let result=reader.post_ioc(&prepared).await;
-        let elapsed_ns=started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-        let post_completed_ns=journal::utc_ns().unwrap_or(post_started_ns);
-        (result,schedule_ns,elapsed_ns,post_started_ns,post_completed_ns)
+        let (result,stages)=reader.post_ioc(&prepared,body,serialization_ns,signal_started,prepared_at,signal_published_ns).await;
+        let elapsed_ns=elapsed_ns(started);
+        let post_completed_ns=journal::utc_ns().unwrap_or_default();
+        (result,stages,schedule_ns,elapsed_ns,post_completed_ns)
     })
 }
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
@@ -94,6 +203,11 @@ struct FillStamp{
 fn fill_stamps(fills:&[demo_reconcile::FillReceipt])->Vec<FillStamp>{
     fills.iter().map(|f|FillStamp{fill_id:f.id.clone(),created_at:f.created_at.clone(),
         timestamp_ns:crate::leadlag_trace::parse_timestamp_ns(&f.created_at),lots:f.lots,price_e8:f.price_e8}).collect()
+}
+fn retryable_ioc_zero_fill(e:&demo_reconcile::TerminalReceipt)->bool{
+    e.order.filled==0&&matches!(e.order.terminal,crate::leadlag_execution::Terminal::Cancelled)&&
+        matches!(e.diagnostics.cancellation_reason.as_deref(),
+            Some("order_size_exceed_available")|Some("order_size_not_available_in_orderbook"))
 }
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
@@ -155,6 +269,11 @@ struct State{
     #[serde(default)] entry_fill_stamps:Vec<FillStamp>,
     #[serde(default)] exit_execution_traces:Vec<ExecutionTrace>,
     #[serde(default)] exit_fill_stamps:Vec<FillStamp>,
+    // Limit repeated entry IOC cancellations within one continuous signal episode.
+    // A single retry is permitted only for a verified zero-fill liquidity cancellation.
+    #[serde(default)] ioc_entry_side:Option<Direction>,
+    #[serde(default)] ioc_entry_attempts:u8,
+    #[serde(default)] ioc_entry_retry_allowed:bool,
 }
 impl State{
     #[cfg(test)]
@@ -164,10 +283,13 @@ impl State{
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
             posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
-            entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![]})
+            entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![],
+            ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
         self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&
+        self.ioc_entry_attempts<=2&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
+        (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
         self.deferred.iter().all(|d|d.receipt.matches(&d.intent)&&d.receipt.order.filled>0&&d.intent.size>0&&d.intent.size<=self.config.lots&&d.intent.product_id==self.pid&&d.confirmed_ns>=d.started_ns)&&
         (self.deferred.is_empty().then_some(self.entry.is_some()==(self.owned!=0)&&self.entry.as_ref().map_or(self.exit_legs.is_empty(),|e|e.lots-self.exit_legs.iter().map(|l|l.lots).sum::<i32>()==self.owned.abs())).unwrap_or(true))&&
@@ -202,13 +324,48 @@ impl State{
     // starting the exchange POST. No account read, journal wait or second
     // admission pass is performed here.
     fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
+        self.admit_and_begin_timed(s,now,p,Instant::now(),&mut HotPathMetrics::default())
+    }
+    fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,hot_path:&mut HotPathMetrics)->Option<Prepared>{
+        let risk_started=Instant::now();
         if self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
+        let action=self.config.action(s,self.owned);
+        if self.owned==0&&action==crate::leadlag::Action::Hold{
+            // A completed return below the entry threshold rearms the next signal episode.
+            self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
+            self.last_signal_ns=s.observed_ns;
+            return None
+        }
+        // Reject exhausted or direction-flipped entry episodes before allocating
+        // an order body. This is the final local admission/risk gate.
+        if self.owned==0&&self.ioc_entry_attempts>0{
+            let candidate_side=match action{
+                crate::leadlag::Action::OpenLong=>Some(Direction::Buy),
+                crate::leadlag::Action::OpenShort=>Some(Direction::Sell),
+                _=>None,
+            };
+            if candidate_side!=self.ioc_entry_side||self.ioc_entry_attempts>=2||!self.ioc_entry_retry_allowed{
+                self.last_signal_ns=s.observed_ns;
+                return None
+            }
+        }
+        let risk_completed=Instant::now();
+        hot_path.signal_to_risk_approval_ns=Some(elapsed_ns(signal_started));
+        hot_path.risk_approval_work_ns=Some(elapsed_ns(risk_started));
+        let preparation_started=Instant::now();
+        hot_path.risk_to_order_preparation_ns=Some(
+            preparation_started.duration_since(risk_completed).as_nanos().min(u64::MAX as u128) as u64
+        );
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
-        let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config)?;
+        let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config);
+        hot_path.order_preparation_ns=Some(elapsed_ns(preparation_started));
+        hot_path.risk_to_order_preparation_ns=Some(elapsed_ns(risk_completed));
+        let prepared=prepared?;
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
+        hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
     }
     fn mark_submission_attempted(&mut self,prepared:&Prepared)->R<()>{
@@ -216,10 +373,34 @@ impl State{
         if pending.intent!=prepared.intent||pending.body!=prepared.body||pending.submission_attempted!=Some(false){
             return Err("Live intent does not match durable pre-submit record".into())
         }
+        if !prepared.intent.reduce_only{
+            if self.ioc_entry_side.is_some()&&self.ioc_entry_side!=Some(prepared.intent.side){
+                return Err("Live entry direction changed before a Hold re-arm".into())
+            }
+            if self.ioc_entry_side.is_none(){
+                self.ioc_entry_side=Some(prepared.intent.side);
+                self.ioc_entry_attempts=0;
+                self.ioc_entry_retry_allowed=false;
+            }
+            if self.ioc_entry_attempts>=2||(self.ioc_entry_attempts==1&&!self.ioc_entry_retry_allowed){
+                return Err("Live entry IOC retry budget exhausted until signal re-arms".into())
+            }
+            self.ioc_entry_attempts+=1;
+            if self.ioc_entry_attempts>=2{self.ioc_entry_retry_allowed=false;}
+        }
         pending.submission_attempted=Some(true);Ok(())
     }
     // A persisted Some(false) record proves that the POST was never started.
     // Legacy None and Some(true) records are ambiguous and must be reconciled.
+    fn rollback_unposted_entry_attempt(&mut self,prepared:&Prepared){
+        if prepared.intent.reduce_only||self.ioc_entry_side!=Some(prepared.intent.side)||self.ioc_entry_attempts==0{return}
+        self.ioc_entry_attempts-=1;
+        if self.ioc_entry_attempts==0{
+            self.ioc_entry_side=None;self.ioc_entry_retry_allowed=false;
+        }else if self.ioc_entry_attempts==1{
+            self.ioc_entry_retry_allowed=true;
+        }
+    }
     fn discard_unsubmitted(&mut self)->bool{
         if !self.pending.as_ref().is_some_and(|p|p.submission_attempted==Some(false)){return false}
         let pending=self.pending.take().unwrap();
@@ -248,18 +429,31 @@ impl State{
     fn confirm(&mut self,e:&demo_reconcile::TerminalReceipt,actual:i32,zero_verified:bool,stop:Option<u64>,now:u64)->R<()>{
         let p=self.pending.as_ref().ok_or("no pending live intent")?;
         if !e.matches(&p.intent)||p.intent.size<=0||p.intent.size>self.config.lots{return Err("foreign terminal evidence".into())}
+        let intent=p.intent.clone();let started_ns=p.started_ns;let body=p.body.clone();let trace=p.trace.clone();
         let filled=e.order.filled;
-        let expected=self.owned+if p.intent.side==Direction::Buy{filled}else{-filled};
+        let expected=self.owned+if intent.side==Direction::Buy{filled}else{-filled};
         if actual!=expected||actual.unsigned_abs()>self.config.lots as u32{return Err("live position mismatch".into())}
         if filled==0{
             if !zero_verified{return Err("zero fill not verified".into())}
+            if !intent.reduce_only{
+                // Retry only a verified zero-fill IOC cancelled by insufficient
+                // executable book size. The next attempt uses a newer synchronized quote.
+                self.ioc_entry_retry_allowed=self.ioc_entry_attempts==1&&
+                    self.ioc_entry_side==Some(intent.side)&&retryable_ioc_zero_fill(e);
+            }
         }else{
             if self.deferred.len()>=self.config.lots as usize+1{return Err("deferred accounting queue full".into())}
-            let mut trace=p.trace.clone();
+            let mut trace=trace;
             trace.terminal_ns=Some(now);trace.exchange_order_id=Some(e.exchange_order_id);
-            trace.client_order_id=Some(p.intent.id.clone());
-            self.deferred.push(Deferred{intent:p.intent.clone(),receipt:e.clone(),started_ns:p.started_ns,confirmed_ns:now,trace});
-            if p.intent.reduce_only{if actual==0{self.closed+=1;}}else{self.entries+=1;self.entry_started_ns=Some(p.started_ns);self.entry_exchange_id=Some(e.exchange_order_id);self.expected_stop_micro=stop_price_micro(&p.body["bracket_stop_loss_price"]);}
+            trace.client_order_id=Some(intent.id.clone());
+            self.deferred.push(Deferred{intent:intent.clone(),receipt:e.clone(),started_ns,confirmed_ns:now,trace});
+            if intent.reduce_only{if actual==0{self.closed+=1;}}else{
+                self.entries+=1;self.entry_started_ns=Some(started_ns);self.entry_exchange_id=Some(e.exchange_order_id);
+                self.expected_stop_micro=stop_price_micro(&body["bracket_stop_loss_price"]);
+                // A real fill ends the flat-entry retry episode; subsequent entries
+                // are governed by the next complete position lifecycle.
+                self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
+            }
             self.posted_net_e8=None;
         }
         self.owned=actual;self.pending=None;self.stop_verified=actual!=0&&stop.is_some();
@@ -428,9 +622,9 @@ impl Store{
         serde_json::to_writer(&mut f,s)?;f.flush()?;f.sync_all()?;drop(f);
         fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
     }
-    // Run disk I/O off the current-thread market/account executor. The
-    // exchange POST is started first; this durable journal commit runs in
-    // parallel. Reconciliation is gated until both tasks have completed.
+    // Run disk I/O off the current-thread market/account executor. The owner
+    // waits for the durable write-ahead intent and attempted marker before POST.
+    // Reconciliation begins only after the POST task has been dispatched.
     async fn commit_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
         let store=self.clone();let mut snapshot=s.clone();
         let committed=tokio::task::spawn_blocking(move||{
@@ -660,6 +854,11 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
+       "ioc_entry_attempts_in_signal_episode":s.ioc_entry_attempts,
+       "ioc_entry_retry_available":s.ioc_entry_retry_allowed,
+       "ioc_entry_retry_policy":"one fresh-quote retry after verified zero-fill order-book liquidity cancellation; re-arm after entry gap returns to hold",
+       "last_terminal_order":s.last_terminal.as_ref().and_then(|v|v.get("order")),
+       "last_cancellation_reason":s.last_terminal.as_ref().and_then(|v|v.pointer("/order/diagnostics/cancellation_reason")),
        "pending_submission_attempted":s.pending.as_ref().and_then(|p|p.submission_attempted),
        "entry_execution_trace":s.entry_execution_trace,"entry_fill_timestamps":s.entry_fill_stamps,
        "exit_execution_traces":s.exit_execution_traces,"exit_fill_timestamps":s.exit_fill_stamps,
@@ -732,14 +931,16 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
     // POST and terminal/position verification are independent local tasks.
     // The owner loop keeps sampling exit signals while either task is in flight.
-    let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,u64,u64,u64,u64)>>=None;
+    let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>>=None;
     let mut post_timing:Option<(u64,u64,bool)>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     // Retain the exact prepared body between durable write-ahead and POST.
     // The second durable phase marks an attempted submission before network I/O.
     let mut pending_submission:Option<Prepared>=None;
+    let mut pending_submission_body:Option<String>=None;
     let mut attempted_marker_committed=false;
     let mut pending_owner_started:Option<Instant>=None;
+    let mut pending_prepared_at:Option<Instant>=None;
     let mut exit_latch_pending=false;
     let mut reconcile_task:Option<tokio::task::JoinHandle<R<State>>>=None;
     let mut startup_verified=false;
@@ -752,6 +953,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut last_cashflow=Instant::now()-Duration::from_secs(60);
     let mut verification_failure:Option<String>=None;
     let mut hot_path=HotPathMetrics::default();
+    let mut hot_path_distribution=HotPathDistribution::default();
     loop{
         let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
         let mut state="waiting_for_signal";
@@ -778,7 +980,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             // the POST task returns, always reconcile the durable client id.
             if post_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=post_task.take().unwrap();
-                let (post_result,schedule_ns,elapsed_ns,post_started_ns,post_completed_ns)=h.await?;
+                let (post_result,post_stages,schedule_ns,elapsed_ns,post_completed_ns)=h.await?;
                 if post_result.is_err()&&!reader.order_pool_warmed(){
                     let recovery_reader=reader.clone();
                     tokio::task::spawn_local(async move{
@@ -787,16 +989,25 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         }
                     });
                 }
+                let post_started_ns=post_stages.post_invocation_utc_ns.unwrap_or_default();
                 hot_path.post_task_schedule_ns=Some(schedule_ns);
+                hot_path.post_validation_ns=Some(post_stages.validation_ns);
+                hot_path.post_serialization_ns=Some(post_stages.serialization_ns);
+                hot_path.post_signing_ns=Some(post_stages.signing_ns);
+                hot_path.post_request_build_ns=Some(post_stages.request_build_ns);
+                hot_path.signal_to_post_invocation_ns=Some(post_stages.signal_to_post_invocation_ns);
+                hot_path.publisher_to_post_invocation_ns=post_stages.publisher_to_post_invocation_ns;
+                hot_path.preparation_to_post_invocation_ns=Some(post_stages.preparation_to_post_invocation_ns);
                 hot_path.post_ioc_elapsed_ns=Some(elapsed_ns);
                 hot_path.post_success=Some(post_result.is_ok());
+                if post_stages.post_invoked{hot_path_distribution.observe(&hot_path);}
                 post_timing=Some((post_started_ns,post_completed_ns,post_result.is_ok()));
                 last_reconcile=Instant::now()-Duration::from_millis(500);
             }
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=journal_task.take().unwrap();
                 s=h.await??; // Every order POST is gated by both durable phases.
-                if let Some(prepared)=pending_submission.clone(){
+                if let Some(mut prepared)=pending_submission.clone(){
                     // If an exit signal superseded an entry while it was still
                     // only being persisted, do not submit an already-obsolete entry.
                     let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
@@ -804,46 +1015,112 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     if cancel_entry{
                         let mut next=s.clone();next.pending=None;next.exit_requested=false;
                         store.commit_worker(&mut next).await?;s=next;
-                        pending_submission=None;attempted_marker_committed=false;
-                        pending_owner_started=None;exit_latch_pending=false;
+                        pending_submission=None;pending_submission_body=None;attempted_marker_committed=false;
+                        pending_owner_started=None;pending_prepared_at=None;exit_latch_pending=false;
                         state="entry_cancelled_before_post";
                     }else if !attempted_marker_committed{
-                        // Persist the "may have been submitted" marker before
-                        // touching the network. A crash after this point is
-                        // reconciled by client_order_id and is never re-POSTed.
-                        let mut next=s.clone();next.mark_submission_attempted(&prepared)?;
-                        let journal_store=store.clone();let mut journal_state=next;
-                        journal_task=Some(tokio::task::spawn_local(async move{
-                            journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                        }));
-                        attempted_marker_committed=true;
-                        state="marking_live_submission_attempt";
+                        // Refresh a staged intent from the newest synchronized
+                        // quote before the durable "may have been submitted" marker.
+                        // Keep the same client ID and direction; only reprice a still-valid action.
+                        let mut next=s.clone();
+                        let newest=sig.filter(|latest|{
+                            latest.observed_ns>next.pending.as_ref()
+                                .and_then(|p|p.trace.signal_observed_ns).unwrap_or(0)
+                        });
+                        let refresh_failed=if let Some(latest)=newest{
+                            let refreshed=if prepared.intent.reduce_only{
+                                p.prepare_live_btc_config(&prepared.intent,latest,journal::utc_ns()?,0,
+                                    next.config.capital_micro,next.config.leverage,next.config.lots)
+                                    .and_then(|base|live_btc::with_marketable_ioc(p,latest,base))
+                            }else{
+                                let expected=if prepared.intent.side==Direction::Buy{
+                                    crate::leadlag::Action::OpenLong
+                                }else{crate::leadlag::Action::OpenShort};
+                                if next.config.action(latest,next.owned)==expected{
+                                    live_btc::plan_config(p,latest,journal::utc_ns()?,next.config.capital_micro,
+                                        next.owned,false,&prepared.intent.id,next.config)
+                                }else{None}
+                            };
+                            if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
+                                prepared=fresh;
+                                let serialize_started=Instant::now();
+                                pending_submission_body=Some(prepared.body.to_string());
+                                hot_path.post_serialization_ns=Some(elapsed_ns(serialize_started));
+                                pending_prepared_at=Some(Instant::now());
+                                let pending=next.pending.as_mut().ok_or("missing staged Live intent")?;
+                                pending.body=prepared.body.clone();
+                                let admitted=pending.trace.admitted_ns.unwrap_or(pending.started_ns);
+                                pending.trace=ExecutionTrace::strategy(latest,admitted,"strategy_signal_repriced");
+                                pending_submission=Some(prepared.clone());
+                                false
+                            }else{true}
+                        }else{false};
+                        if refresh_failed{
+                            // A newer quote invalidated the intent; no POST has
+                            // happened, so retire it without consuming retry budget.
+                            next.pending=None;
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_submission=None;pending_submission_body=None;attempted_marker_committed=false;
+                            pending_owner_started=None;pending_prepared_at=None;
+                            state="signal_changed_before_post";
+                        }else{
+                            // Persist the exact repriced body and attempted marker
+                            // atomically in this second WAL phase before network I/O.
+                            next.mark_submission_attempted(&prepared)?;
+                            let journal_store=store.clone();let mut journal_state=next;
+                            journal_task=Some(tokio::task::spawn_local(async move{
+                                journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+                            }));
+                            attempted_marker_committed=true;
+                            state="marking_live_submission_attempt";
+                        }
                     }else{
                         pending_submission=None;attempted_marker_committed=false;
                         if exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
                             p.intent==prepared.intent&&!p.intent.reduce_only){
                             let mut next=s.clone();next.pending=None;next.exit_requested=false;
+                            next.rollback_unposted_entry_attempt(&prepared);
                             store.commit_worker(&mut next).await?;s=next;
-                            pending_owner_started=None;exit_latch_pending=false;
+                            pending_owner_started=None;pending_prepared_at=None;pending_submission_body=None;exit_latch_pending=false;
                             state="entry_cancelled_before_post";
+                        }else if sig.is_some_and(|latest|latest.observed_ns>
+                            s.pending.as_ref().and_then(|p|p.trace.signal_observed_ns).unwrap_or(0)){
+                            // A still newer synchronized quote arrived while the
+                            // attempted marker was being fsynced. Do not submit the
+                            // older price; retire locally and admit the fresh quote.
+                            let mut next=s.clone();next.pending=None;
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{
+                                next.exit_requested=false;
+                                next.rollback_unposted_entry_attempt(&prepared);
+                            }
+                            store.commit_worker(&mut next).await?;s=next;
+                            pending_owner_started=None;pending_prepared_at=None;pending_submission_body=None;exit_latch_pending=false;
+                            state="newer_quote_before_post";
                         }else if journal::utc_ns()?>=prepared.valid_until_ns{
                             // The quote expired during the durable pre-submit
                             // sequence. Since this process has not sent the POST,
                             // retire the intent rather than submit stale pricing.
                             let mut next=s.clone();next.pending=None;
-                            if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
+                            if prepared.intent.reduce_only{next.exit_requested=true;}else{
+                                next.exit_requested=false;
+                                next.rollback_unposted_entry_attempt(&prepared);
+                            }
                             store.commit_worker(&mut next).await?;s=next;
-                            pending_owner_started=None;exit_latch_pending=false;
+                            pending_owner_started=None;pending_prepared_at=None;pending_submission_body=None;exit_latch_pending=false;
                             state="prepared_signal_expired_before_post";
                         }else{
                             let pending=s.pending.as_ref().ok_or("durable Live intent disappeared before POST")?;
                             if pending.intent!=prepared.intent||pending.submission_attempted!=Some(true){
                                 return Err("durable Live submission marker mismatch".into())
                             }
-                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone()));
-                            if let Some(started)=pending_owner_started.take(){
-                                hot_path.owner_to_post_launch_ns=Some(started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
-                            }
+                            let signal_started=pending_owner_started.take().unwrap_or_else(Instant::now);
+                            let prepared_at=pending_prepared_at.take().unwrap_or_else(Instant::now);
+                            let serialized_body=pending_submission_body.take().ok_or("missing pre-serialized Live IOC body")?;
+                            let serialization_ns=hot_path.post_serialization_ns.unwrap_or_default();
+                            post_task=Some(spawn_timed_post(reader.clone(),prepared.clone(),serialized_body,serialization_ns,
+                                signal_started,prepared_at,hot_path.ipc_published_ns));
+                            hot_path.owner_to_post_launch_ns=Some(elapsed_ns(signal_started));
                             exit_latch_pending=false;
                             state=if prepared.intent.reduce_only{"reduce_only_post_submitted_reconcile_required"}else{"post_submitted_reconcile_required"};
                         }
@@ -994,16 +1271,19 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let owner_to_post_started=Instant::now();
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
-                let admission_started=Instant::now();
-                let prepared=next.admit_and_begin(signal,t,p);
-                let admission_ns=admission_started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
                 if let Some(prepared)=prepared{
-                    // RAM reservation is immediate, but no network write can
-                    // start until the pending identity and attempted marker are durable.
-                    hot_path=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
-                    hot_path.local_admission_ns=Some(admission_ns);
+                    // Complete in-memory order payload preparation before the
+                    // durable journal phases. The immutable serialized body is
+                    // then reused by the HTTP adapter without post-gate encoding.
+                    let serialize_started=Instant::now();
+                    pending_submission_body=Some(prepared.body.to_string());
+                    measured.post_serialization_ns=Some(elapsed_ns(serialize_started));
+                    hot_path=measured;
                     s=next.clone();pending_submission=Some(prepared);
                     attempted_marker_committed=false;pending_owner_started=Some(owner_to_post_started);
+                    pending_prepared_at=Some(Instant::now());
                     let journal_store=store.clone();let mut journal_state=next;
                     journal_task=Some(tokio::task::spawn_local(async move{
                         journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
@@ -1066,9 +1346,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["durable_exit_requested"]=json!(s.exit_requested);
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
-            v["pre_order_durable_ack_required"]=json!(false);
-            v["order_submit_priority"]=json!("exchange_post_first_parallel_journal");
+            v["pre_order_durable_ack_required"]=json!(true);
+            v["hot_path_journal_gates_before_post"]=json!(true);
+            v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
             v["execution_latency"]=hot_path.report();
+            v["execution_latency_percentiles"]=hot_path_distribution.report();
             v["order_pool_warmed"]=json!(reader.order_pool_warmed());
             let private_status=*private_ws.borrow_and_update();
             v["private_ws"]=private_status.report(crate::status::unix_ms());
@@ -1105,6 +1387,102 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn hot_path_distribution_records_only_post_invocations_with_bounded_percentiles(){
+        let mut h=HotPathDistribution::default();
+        let sample=HotPathMetrics{
+            signal_age_ns:Some(90),
+            ipc_handoff_ns:Some(20),
+            signal_to_risk_approval_ns:Some(40),
+            signal_to_post_invocation_ns:Some(250),
+            post_serialization_ns:Some(30),
+            post_success:Some(true),
+            ..HotPathMetrics::default()
+        };
+        h.observe(&sample);
+        h.observe(&HotPathMetrics::default());
+        let report=h.report();
+        assert_eq!(report["sample_count"],1);
+        assert_eq!(report["stages"]["owner_receive_to_post_invocation"]["p50_upper_ns"],255);
+        assert_eq!(report["stages"]["owner_receive_to_post_invocation"]["p95_upper_ns"],255);
+        assert_eq!(report["stages"]["post_serialization"]["p99_upper_ns"],31);
+        assert_eq!(report["stages"]["publisher_to_post_invocation"]["p50_upper_ns"],serde_json::Value::Null);
+    }
+    #[test]fn live_zero_fill_ioc_allows_one_fresh_quote_retry_then_requires_rearm(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=|at:u64,shift:i64|crate::Quote{bid:50_000_000_000+shift,ask:50_001_000_000+shift,
+            bid_size:100_000_000,ask_size:100_000_000,exchange_ns:at,received_ns:at,sequence:at};
+        let signal=|at:u64,shift:i64|{
+            let delta=q(at,shift);
+            let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+            Signal::new(Asset::Btc,binance,delta,at).unwrap()
+        };
+        let zero_receipt=|prepared:&Prepared,order_id:u64,reason:&str|{
+            let response=json!({"success":true,"result":{
+                "id":order_id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,
+                "client_order_id":prepared.intent.id,"side":"buy","size":1,"unfilled_size":1,
+                "reduce_only":false,"state":"cancelled","order_type":"limit_order","time_in_force":"ioc",
+                "limit_price":prepared.body["limit_price"],"cancellation_reason":reason
+            }});
+            demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap()
+        };
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+
+        let first_signal=signal(t,0);
+        let first=s.admit_and_begin(first_signal,t,product).unwrap();
+        s.mark_submission_attempted(&first).unwrap();
+        let first_receipt=zero_receipt(&first,123,"order_size_not_available_in_orderbook");
+        s.confirm(&first_receipt,0,true,None,t+1).unwrap();
+        assert_eq!(s.ioc_entry_attempts,1);
+        assert!(s.ioc_entry_retry_allowed);
+
+        // The retry must use a new synchronized market quote and reprice its limit.
+        let second_signal=signal(t+1_000_000,500_000);
+        let second=s.admit_and_begin(second_signal,t+1_000_000,product).unwrap();
+        assert_ne!(first.body["limit_price"],second.body["limit_price"]);
+        s.mark_submission_attempted(&second).unwrap();
+        let second_receipt=zero_receipt(&second,124,"order_size_not_available_in_orderbook");
+        s.confirm(&second_receipt,0,true,None,t+1_000_001).unwrap();
+        assert_eq!(s.ioc_entry_attempts,2);
+        assert!(!s.ioc_entry_retry_allowed);
+
+        // A third quote in the same entry episode and an immediate direction flip are blocked.
+        assert!(s.admit_and_begin(signal(t+2_000_000,1_000_000),t+2_000_000,product).is_none());
+        let flip_delta=q(t+2_500_000,0);
+        let flip_binance=crate::Quote{bid:flip_delta.bid-150_000_000,ask:flip_delta.ask-150_000_000,..flip_delta};
+        let flip=Signal::new(Asset::Btc,flip_binance,flip_delta,t+2_500_000).unwrap();
+        assert!(s.admit_and_begin(flip,t+2_500_000,product).is_none());
+        assert_eq!(s.ioc_entry_attempts,2);
+
+        // The strategy must observe a genuine Hold before the entry episode rearms.
+        assert!(s.admit_and_begin(Signal::new(Asset::Btc,q(t+3_000_000,1_000_000),q(t+3_000_000,1_000_000),t+3_000_000).unwrap(),
+            t+3_000_000,product).is_none());
+        assert_eq!(s.ioc_entry_attempts,0);
+        assert!(s.admit_and_begin(signal(t+4_000_000,1_500_000),t+4_000_000,product).is_some());
+    }
+
+    #[test]fn live_zero_fill_ioc_does_not_retry_exchange_risk_rejections(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let prepared=s.admit_and_begin(signal,t,product).unwrap();
+        s.mark_submission_attempted(&prepared).unwrap();
+        let response=json!({"success":true,"result":{
+            "id":125,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":prepared.intent.id,
+            "side":"buy","size":1,"unfilled_size":1,"reduce_only":false,"state":"cancelled",
+            "order_type":"limit_order","time_in_force":"ioc","limit_price":prepared.body["limit_price"],
+            "cancellation_reason":"risk_limits_breached"
+        }});
+        let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap();
+        s.confirm(&receipt,0,true,None,t+1).unwrap();
+        assert!(!s.ioc_entry_retry_allowed);
+        let delta=crate::Quote{exchange_ns:t+2,received_ns:t+2,sequence:2,..q};
+        let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+        let later=Signal::new(Asset::Btc,binance,delta,t+2).unwrap();
+        assert!(s.admit_and_begin(later,t+2,product).is_none());
+    }
     #[test]
     fn live_restart_recovery_requires_cooldown_and_three_checks_without_blocking_owned_exit(){
         let t=Instant::now();let mut r=RestartRecovery::new(t,true);
