@@ -60,15 +60,23 @@ jobs:
           binary="$root/bin/live-btc-execution"
           archive="$HOME/.hft-live-btc-current-$run.tar.gz"
           tmp=$(mktemp -d "$HOME/.hft-live-btc-current-XXXXXX")
-          trap 'rm -rf "$tmp"; rm -f "$archive"' EXIT
+          cleanup(){ rm -rf "$tmp"; rm -f "$archive" "$preflight"; }
+          trap cleanup EXIT
 
           systemctl --user is-active --quiet "$unit"
           live_pid=$(systemctl --user show "$unit" -p MainPID --value)
           collector_pid=$(systemctl --user show "$collector" -p MainPID --value)
           demo_pid=$(systemctl --user show "$demo" -p MainPID --value)
-          test "$live_pid" -gt 0 && test "$collector_pid" -gt 0 && test "$demo_pid" -gt 0
+          demo_state=$(systemctl --user is-active "$demo" 2>/dev/null || true)
+          test "$live_pid" -gt 0 && test "$collector_pid" -gt 0
+          [[ "$demo_pid" =~ ^[0-9]+$ ]]
           collector_hash=$(sha256sum "/proc/$collector_pid/exe" | awk '{print $1}')
-          demo_hash=$(sha256sum "/proc/$demo_pid/exe" | awk '{print $1}')
+          demo_hash=none
+          if [[ "$demo_pid" -gt 0 ]]; then
+              demo_hash=$(sha256sum "/proc/$demo_pid/exe" | awk '{print $1}')
+          fi
+          envfile="$HOME/.config/crypto-hft-engine/live-btc.env"
+          preflight="$HOME/.live-btc-current-preflight-$run.py"
           old_updated=$(python3 - "$root/public/live-btc.json" "$live_pid" <<'PY'
           import json,sys,time
           path,pid=sys.argv[1:]
@@ -92,6 +100,50 @@ jobs:
           PY
           )
           echo "LIVE_PRE_RESTART_FLAT_RECONCILED=YES"
+
+          # Independent, authenticated GET-only account verification.
+          # No POST, cancel, amend, or order-write endpoint is used here.
+          cat > "$preflight" <<'PY'
+          import hashlib,hmac,json,os,time,urllib.request
+          from urllib.parse import urlencode
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self,*args,**kwargs):
+                  return None
+          opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+          key=os.environ["HFT_LIVE_API_KEY"]
+          secret=os.environ["HFT_LIVE_API_SECRET"].encode()
+          account=int(os.environ["HFT_LIVE_ACCOUNT_ID"])
+          assert key and secret and account>0
+          def get(path,params=None,public=False):
+              query="?"+urlencode(params) if params else ""
+              ts=str(int(time.time()))
+              headers={"Accept":"application/json","User-Agent":"crypto-hft-live-activation-preflight"}
+              if not public:
+                  sig=hmac.new(secret,("GET"+ts+path+query).encode(),hashlib.sha256).hexdigest()
+                  headers.update({"api-key":key,"timestamp":ts,"signature":sig})
+              request=urllib.request.Request("https://api.india.delta.exchange"+path+query,headers=headers,method="GET")
+              with opener.open(request,timeout=8) as response:
+                  assert response.status==200
+                  value=json.loads(response.read(1048576))
+              assert value.get("success") is True
+              return value["result"]
+          product=get("/v2/products/BTCUSD",public=True)
+          assert product.get("symbol")=="BTCUSD" and product.get("trading_status")=="operational"
+          pid=int(product["id"])
+          profile=get("/v2/profile")
+          assert int(profile["id"])==account
+          position=get("/v2/positions",{"product_id":pid})
+          assert isinstance(position,dict) and int(position["size"])==0
+          active=get("/v2/orders",{"product_ids":pid,"state":"open,pending","page_size":50})
+          assert isinstance(active,list) and not active
+          print("DELTA_ACCOUNT_PROFILE=VERIFIED")
+          print("DELTA_BTC_POSITION=FLAT")
+          print("DELTA_ACTIVE_BTC_ORDERS=0")
+          PY
+          systemd-run --user --wait --pipe --collect --quiet --unit="live-btc-activation-preflight-$run" \
+            --property="EnvironmentFile=$envfile" --property=NoNewPrivileges=yes \
+            /usr/bin/python3 "$preflight"
+          rm -f "$preflight"
 
           tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
           (cd "$tmp" && sha256sum -c SHA256SUMS)
@@ -127,7 +179,12 @@ jobs:
           test "$collector_pid" = "$(systemctl --user show "$collector" -p MainPID --value)"
           test "$demo_pid" = "$(systemctl --user show "$demo" -p MainPID --value)"
           test "$collector_hash" = "$(sha256sum "/proc/$collector_pid/exe" | awk '{print $1}')"
-          test "$demo_hash" = "$(sha256sum "/proc/$demo_pid/exe" | awk '{print $1}')"
+          if [[ "$demo_pid" -gt 0 ]]; then
+              test "$demo_hash" = "$(sha256sum "/proc/$demo_pid/exe" | awk '{print $1}')"
+          else
+              test "$(systemctl --user show "$demo" -p MainPID --value)" = 0
+              test "$(systemctl --user is-active "$demo" 2>/dev/null || true)" = "$demo_state"
+          fi
 
           # A genuine signal may submit after startup. Do not require the account
           # to remain flat and never create a synthetic order for this check.
