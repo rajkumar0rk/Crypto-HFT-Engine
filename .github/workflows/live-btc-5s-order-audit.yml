@@ -152,7 +152,7 @@ jobs:
               "bars_incomplete":[b["start_utc"] for b in bars if not b["complete"]]}
           print("BTCUSDT_5S_SUMMARY",json.dumps(summary,separators=(",",":")),flush=True)
           # Align Delta and Binance 5-second candles on identical UTC bucket starts.
-          delta_by_time={int(x["time"]):x for x in (body.get("result") or []) if isinstance(x,dict) and "time" in x}
+          delta_by_time={int(x["time"]):x for x in (delta_5s.get("body",{}).get("result") or []) if isinstance(x,dict) and "time" in x}
           for b in bars:
               sec=int(datetime.fromisoformat(b["start_utc"]).timestamp())
               d=delta_by_time.get(sec)
