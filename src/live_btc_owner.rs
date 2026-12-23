@@ -165,6 +165,30 @@ fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,body:String,ser
         (result,stages,schedule_ns,elapsed_ns,post_completed_ns)
     })
 }
+
+// Launch the durable attempted-state write and the HTTP submission together.
+// The journal worker is queued first to give persistence a head start, but the
+// owner deliberately does not wait for its fsync/rename confirmation before POST.
+fn spawn_parallel_submission(
+    reader:std::rc::Rc<Reader>,
+    store:std::sync::Arc<Store>,
+    mut journal_state:State,
+    prepared:Prepared,
+    body:String,
+    serialization_ns:u64,
+    signal_started:Instant,
+    prepared_at:Instant,
+    signal_published_ns:Option<u64>
+)->(
+    tokio::task::JoinHandle<R<State>>,
+    tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>
+){
+    let journal_task=tokio::task::spawn_local(async move{
+        store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+    });
+    let post_task=spawn_timed_post(reader,prepared,body,serialization_ns,signal_started,prepared_at,signal_published_ns);
+    (journal_task,post_task)
+}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 struct ExecutionTrace{
     #[serde(default)] schema:String,
@@ -609,7 +633,9 @@ impl State{
     }
 }
 // Every committed state is an immutable, sequential journal record. Publish
-// through fsync+rename; a crash before rename leaves no submitted authority.
+// through fsync+rename. Parallel submission accepts a crash window where the
+// POST may be in flight before this record is durable; startup must reconcile
+// exchange position/orders and remain halted on any journal/venue mismatch.
 struct Store{dir:PathBuf,_lock:File}
 impl Store{
     fn open(dir:&Path)->R<Self>{
@@ -646,9 +672,9 @@ impl Store{
         serde_json::to_writer(&mut f,s)?;f.flush()?;f.sync_all()?;drop(f);
         fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
     }
-    // Run disk I/O off the current-thread market/account executor. The owner
-    // waits for the durable write-ahead intent and attempted marker before POST.
-    // Reconciliation begins only after the POST task has been dispatched.
+    // Run disk I/O off the current-thread market/account executor. Parallel
+    // submission deliberately starts POST without awaiting this worker; a failed
+    // commit must leave the lane halted and force exchange reconciliation.
     async fn commit_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
         let store=self.clone();let mut snapshot=s.clone();
         let committed=tokio::task::spawn_blocking(move||{
@@ -961,9 +987,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>>=None;
     let mut post_timing:Option<(u64,u64,bool)>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
-    // Retain the exact prepared body between durable write-ahead and POST.
-    // The second durable phase marks an attempted submission before network I/O.
+    // Retain the prepared identity until the parallel journal write completes.
+    // POST starts immediately; no durable-write confirmation gates submission.
     let mut pending_submission:Option<Prepared>=None;
+    let mut parallel_submission_started=false;
+    let mut parallel_journal_failed=false;
     let mut pending_submission_body:Option<String>=None;
     let mut attempted_marker_committed=false;
     let mut pending_owner_started:Option<Instant>=None;
@@ -1033,8 +1061,40 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=journal_task.take().unwrap();
-                s=h.await??; // Every order POST is gated by both durable phases.
-                if let Some(mut prepared)=pending_submission.clone(){
+                let journal_result=h.await.map_err(|e|e.to_string())
+                    .and_then(|result|result.map_err(|e|e.to_string()));
+                match journal_result{
+                    Ok(committed)=>s=committed,
+                    Err(e) if parallel_submission_started=>{
+                        // The POST may already have reached Delta. Keep the exact
+                        // in-memory client identity, halt new entries, and reconcile
+                        // against the exchange instead of restarting into a blind retry.
+                        parallel_journal_failed=true;
+                        s.integrity_halted=true;
+                        verification_failure=Some(format!("parallel_live_journal_commit_failed: {e}"));
+                        if exit_latch_pending&&s.pending.is_some(){s.exit_requested=true;}
+                        pending_submission=None;pending_submission_body=None;
+                        attempted_marker_committed=false;
+                        pending_owner_started=None;pending_prepared_at=None;
+                        parallel_submission_started=false;
+                        exit_latch_pending=false;
+                        state="parallel_journal_failed_reconcile_required";
+                        eprintln!("LIVE_PARALLEL_JOURNAL_COMMIT_FAILED action=halt_and_reconcile error={e}");
+                    }
+                    Err(e)=>return Err(std::io::Error::other(e).into()),
+                }
+                if parallel_submission_started{
+                    // The single durable snapshot now records the attempted
+                    // client identity. The POST was launched without waiting for
+                    // this confirmation and may still be in flight.
+                    if exit_latch_pending&&s.pending.is_some(){s.exit_requested=true;}
+                    pending_submission=None;pending_submission_body=None;
+                    attempted_marker_committed=false;
+                    pending_owner_started=None;pending_prepared_at=None;
+                    parallel_submission_started=false;
+                    exit_latch_pending=false;
+                    state="parallel_journal_persisted_post_in_flight";
+                }else if let Some(mut prepared)=pending_submission.clone(){
                     // If an exit signal superseded an entry while it was still
                     // only being persisted, do not submit an already-obsolete entry.
                     let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
@@ -1169,7 +1229,22 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if s.pending.is_some()&&pending_submission.is_none()&&post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
-                if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
+                if parallel_journal_failed{
+                    // Do not start another timing-only journal write after a
+                    // failed parallel commit. Carry the POST timestamps into the
+                    // reconciliation snapshot and resolve the order by client ID.
+                    if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
+                        if let Some(pending)=s.pending.as_mut(){
+                            pending.trace.post_started_ns=(post_started_ns>0).then_some(post_started_ns);
+                            pending.trace.post_completed_ns=(post_completed_ns>0).then_some(post_completed_ns);
+                            pending.trace.exchange_ack_ns=(post_ok&&post_completed_ns>0).then_some(post_completed_ns);
+                        }
+                    }
+                    let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
+                    reconcile_task=Some(tokio::task::spawn_local(async move{
+                        reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
+                    }));
+                }else if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
                     if let Some(pending)=s.pending.as_mut(){
                         pending.trace.post_started_ns=(post_started_ns>0).then_some(post_started_ns);
                         pending.trace.post_completed_ns=(post_completed_ns>0).then_some(post_completed_ns);
@@ -1210,15 +1285,29 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if journal::utc_ns()?>=prepared.valid_until_ns{
                                 state="emergency_exit_signal_expired";
                             }else{
-                                // Emergency exits use the same durable
-                                // write-ahead phases; never POST before identity is recoverable.
-                                s=next.clone();pending_submission=Some(prepared);
-                                attempted_marker_committed=false;pending_owner_started=None;
-                                let journal_store=store.clone();let mut journal_state=next;
-                                journal_task=Some(tokio::task::spawn_local(async move{
-                                    journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                                }));
-                                state="emergency_exit_intent_persisting";
+                                // A protective exit also dispatches POST in parallel with
+                                // the attempted-state journal commit; reconciliation remains mandatory.
+                                next.mark_submission_attempted(&prepared)?;
+                                let serialize_started=Instant::now();
+                                let body=prepared.body.to_string();
+                                let serialization_ns=elapsed_ns(serialize_started);
+                                let prepared_at=Instant::now();
+                                let signal_started=Instant::now();
+                                let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                                measured.post_serialization_ns=Some(serialization_ns);
+                                s=next.clone();
+                                pending_submission=Some(prepared.clone());
+                                pending_submission_body=None;
+                                attempted_marker_committed=true;
+                                pending_owner_started=None;pending_prepared_at=None;
+                                let (journal,post)=spawn_parallel_submission(
+                                    reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                                    signal_started,prepared_at,measured.ipc_published_ns
+                                );
+                                journal_task=Some(journal);post_task=Some(post);
+                                hot_path=measured;
+                                parallel_submission_started=true;
+                                state="emergency_exit_post_and_journal_in_parallel";
                             }
                         }
                     }
@@ -1283,13 +1372,27 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         if journal::utc_ns()?>=prepared.valid_until_ns{
                             state="queued_exit_signal_expired";
                         }else{
-                            s=next.clone();pending_submission=Some(prepared);
-                            attempted_marker_committed=false;pending_owner_started=None;
-                            let journal_store=store.clone();let mut journal_state=next;
-                            journal_task=Some(tokio::task::spawn_local(async move{
-                                journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                            }));
-                            state="queued_exit_intent_persisting";
+                            next.mark_submission_attempted(&prepared)?;
+                            let serialize_started=Instant::now();
+                            let body=prepared.body.to_string();
+                            let serialization_ns=elapsed_ns(serialize_started);
+                            let prepared_at=Instant::now();
+                            let signal_started=Instant::now();
+                            let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                            measured.post_serialization_ns=Some(serialization_ns);
+                            s=next.clone();
+                            pending_submission=Some(prepared.clone());
+                            pending_submission_body=None;
+                            attempted_marker_committed=true;
+                            pending_owner_started=None;pending_prepared_at=None;
+                            let (journal,post)=spawn_parallel_submission(
+                                reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                                signal_started,prepared_at,measured.ipc_published_ns
+                            );
+                            journal_task=Some(journal);post_task=Some(post);
+                            hot_path=measured;
+                            parallel_submission_started=true;
+                            state="queued_exit_post_and_journal_in_parallel";
                         }
                     }
                 }
@@ -1301,21 +1404,30 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
                 let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
                 if let Some(prepared)=prepared{
-                    // Complete in-memory order payload preparation before the
-                    // durable journal phases. The immutable serialized body is
-                    // then reused by the HTTP adapter without post-gate encoding.
+                    // Mark the client identity as possibly submitted in memory,
+                    // then launch the durable commit and HTTP POST concurrently.
+                    // The journal worker is queued first but its confirmation is
+                    // intentionally not a precondition for network submission.
+                    next.mark_submission_attempted(&prepared)?;
                     let serialize_started=Instant::now();
-                    pending_submission_body=Some(prepared.body.to_string());
-                    measured.post_serialization_ns=Some(elapsed_ns(serialize_started));
+                    let body=prepared.body.to_string();
+                    let serialization_ns=elapsed_ns(serialize_started);
+                    measured.post_serialization_ns=Some(serialization_ns);
+                    let prepared_at=Instant::now();
+                    s=next.clone();
+                    pending_submission=Some(prepared.clone());
+                    pending_submission_body=None;
+                    attempted_marker_committed=true;
+                    pending_owner_started=None;pending_prepared_at=None;
+                    let (journal,post)=spawn_parallel_submission(
+                        reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                        owner_to_post_started,prepared_at,measured.ipc_published_ns
+                    );
+                    journal_task=Some(journal);post_task=Some(post);
+                    measured.owner_to_post_launch_ns=Some(elapsed_ns(owner_to_post_started));
                     hot_path=measured;
-                    s=next.clone();pending_submission=Some(prepared);
-                    attempted_marker_committed=false;pending_owner_started=Some(owner_to_post_started);
-                    pending_prepared_at=Some(Instant::now());
-                    let journal_store=store.clone();let mut journal_state=next;
-                    journal_task=Some(tokio::task::spawn_local(async move{
-                        journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                    }));
-                    state="intent_persisting_before_post";
+                    parallel_submission_started=true;
+                    state="post_submitted_parallel_journal_persisting";
                 }
             }
         }
@@ -1558,56 +1670,65 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // journal worker, but the transport is exclusively a mock. There is no
     // production route, environment flag or credential access in this test.
     #[tokio::test(flavor="current_thread")]
-    async fn live_write_ahead_intent_and_attempt_marker_precede_mock_post(){
-        let t=1_775_000_000_000_000_000u64;
-        let d=std::env::temp_dir().join(format!("live-wal-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
-        let store=std::sync::Arc::new(Store::open(&d).unwrap());
-        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
-        store.commit_worker(&mut s).await.unwrap();
-        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
-        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
-        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
-        let p=s.admit(sig,t,product,10_000_000).unwrap();
-        s.begin(&p,sig,t).unwrap();
-        assert!(s.admit(sig,t,product,10_000_000).is_none());
+    async fn live_post_starts_without_waiting_for_parallel_journal_commit(){
+        tokio::task::LocalSet::new().run_until(async{
+            let t=1_775_000_000_000_000_000u64;
+            let d=std::env::temp_dir().join(format!("live-wal-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+            let store=std::sync::Arc::new(Store::open(&d).unwrap());
+            let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+            store.commit_worker(&mut s).await.unwrap();
+            let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+            let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+            let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+            let p=s.admit(sig,t,product,10_000_000).unwrap();
+            s.begin(&p,sig,t).unwrap();
+            assert!(s.admit(sig,t,product,10_000_000).is_none());
 
-        // Phase 1: the exact intent is durable, but a crash here proves no POST began.
-        store.commit_worker(&mut s).await.unwrap();
-        let staged=store.load().unwrap().unwrap();
-        assert_eq!(staged.pending.as_ref().unwrap().submission_attempted,Some(false));
+            // The attempted marker is placed in the same snapshot as the intent.
+            // Its durable write is deliberately held back to prove POST does not wait.
+            s.mark_submission_attempted(&p).unwrap();
+            let (release_tx,release_rx)=tokio::sync::oneshot::channel::<()>();
+            let journal_store=store.clone();
+            let mut journal_state=s.clone();
+            let journal_task=tokio::task::spawn_local(async move{
+                let _=release_rx.await;
+                journal_store.commit_worker(&mut journal_state).await
+            });
+            let (post_started_tx,post_started_rx)=tokio::sync::oneshot::channel::<()>();
+            let mock_post=tokio::task::spawn_local(async move{
+                post_started_tx.send(()).unwrap();
+                Err::<(),&str>("mock response timeout")
+            });
 
-        // Phase 2: durably record that the next operation may reach the exchange.
-        s.mark_submission_attempted(&p).unwrap();
-        store.commit_worker(&mut s).await.unwrap();
-        let attempted=store.load().unwrap().unwrap();
-        assert_eq!(attempted.pending.as_ref().unwrap().submission_attempted,Some(true));
+            // The mock POST starts while the journal task is intentionally blocked.
+            post_started_rx.await.unwrap();
+            assert!(!journal_task.is_finished(),"POST must not wait for fsync confirmation");
+            release_tx.send(()).unwrap();
+            assert!(mock_post.await.unwrap().is_err());
+            journal_task.await.unwrap().unwrap();
 
-        // Only now may the mock transport see the request. A lost response
-        // retains an ambiguous, non-resubmittable pending identity.
-        let mock_post=|intent:&Intent| {
-            let disk=store.load().unwrap().unwrap();
-            assert_eq!(disk.pending.as_ref().unwrap().intent,*intent);
-            assert_eq!(disk.pending.as_ref().unwrap().submission_attempted,Some(true));
-            Err::<(),&str>("mock response timeout")
-        };
-        assert!(mock_post(&p.intent).is_err());
+            let attempted=store.load().unwrap().unwrap();
+            assert_eq!(attempted.pending.as_ref().unwrap().intent,p.intent);
+            assert_eq!(attempted.pending.as_ref().unwrap().submission_attempted,Some(true));
 
-        drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
-        let mut s=store.load().unwrap().unwrap();
-        assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
-        assert!(!s.discard_unsubmitted());
-        assert!(s.admit(sig,t,product,10_000_000).is_none());
-        let exchange_order=json!({"success":true,"result":{
-            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
-            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"order_type":"limit_order",
-            "limit_price":p.body["limit_price"],"time_in_force":"ioc","post_only":false,"state":"closed"}});
-        let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&exchange_order,&p.intent,42,&p.body).unwrap();
-        assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
-        s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
-        store.commit_worker(&mut s).await.unwrap();
-        assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
-        assert_eq!(s.deferred.len(),1);
-        drop(store);fs::remove_dir_all(d).unwrap();
+            // A lost response retains the attempted client identity for reconciliation.
+            drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
+            let mut s=store.load().unwrap().unwrap();
+            assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
+            assert!(!s.discard_unsubmitted());
+            assert!(s.admit(sig,t,product,10_000_000).is_none());
+            let exchange_order=json!({"success":true,"result":{
+                "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
+                "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"order_type":"limit_order",
+                "limit_price":p.body["limit_price"],"time_in_force":"ioc","post_only":false,"state":"closed"}});
+            let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&exchange_order,&p.intent,42,&p.body).unwrap();
+            assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
+            s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
+            store.commit_worker(&mut s).await.unwrap();
+            assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
+            assert_eq!(s.deferred.len(),1);
+            drop(store);fs::remove_dir_all(d).unwrap();
+        }).await;
     }
     // A crash after write-ahead but before the attempted marker proves
     // the transport was never invoked, so restart can safely retire the intent.
