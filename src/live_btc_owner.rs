@@ -1238,15 +1238,29 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if journal::utc_ns()?>=prepared.valid_until_ns{
                                 state="emergency_exit_signal_expired";
                             }else{
-                                // Emergency exits use the same durable
-                                // write-ahead phases; never POST before identity is recoverable.
-                                s=next.clone();pending_submission=Some(prepared);
-                                attempted_marker_committed=false;pending_owner_started=None;
-                                let journal_store=store.clone();let mut journal_state=next;
-                                journal_task=Some(tokio::task::spawn_local(async move{
-                                    journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                                }));
-                                state="emergency_exit_intent_persisting";
+                                // A protective exit also dispatches POST in parallel with
+                                // the attempted-state journal commit; reconciliation remains mandatory.
+                                next.mark_submission_attempted(&prepared)?;
+                                let serialize_started=Instant::now();
+                                let body=prepared.body.to_string();
+                                let serialization_ns=elapsed_ns(serialize_started);
+                                let prepared_at=Instant::now();
+                                let signal_started=Instant::now();
+                                let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                                measured.post_serialization_ns=Some(serialization_ns);
+                                s=next.clone();
+                                pending_submission=Some(prepared.clone());
+                                pending_submission_body=None;
+                                attempted_marker_committed=true;
+                                pending_owner_started=None;pending_prepared_at=None;
+                                let (journal,post)=spawn_parallel_submission(
+                                    reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                                    signal_started,prepared_at,measured.ipc_published_ns
+                                );
+                                journal_task=Some(journal);post_task=Some(post);
+                                hot_path=measured;
+                                parallel_submission_started=true;
+                                state="emergency_exit_post_and_journal_in_parallel";
                             }
                         }
                     }
@@ -1311,13 +1325,27 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         if journal::utc_ns()?>=prepared.valid_until_ns{
                             state="queued_exit_signal_expired";
                         }else{
-                            s=next.clone();pending_submission=Some(prepared);
-                            attempted_marker_committed=false;pending_owner_started=None;
-                            let journal_store=store.clone();let mut journal_state=next;
-                            journal_task=Some(tokio::task::spawn_local(async move{
-                                journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                            }));
-                            state="queued_exit_intent_persisting";
+                            next.mark_submission_attempted(&prepared)?;
+                            let serialize_started=Instant::now();
+                            let body=prepared.body.to_string();
+                            let serialization_ns=elapsed_ns(serialize_started);
+                            let prepared_at=Instant::now();
+                            let signal_started=Instant::now();
+                            let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                            measured.post_serialization_ns=Some(serialization_ns);
+                            s=next.clone();
+                            pending_submission=Some(prepared.clone());
+                            pending_submission_body=None;
+                            attempted_marker_committed=true;
+                            pending_owner_started=None;pending_prepared_at=None;
+                            let (journal,post)=spawn_parallel_submission(
+                                reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                                signal_started,prepared_at,measured.ipc_published_ns
+                            );
+                            journal_task=Some(journal);post_task=Some(post);
+                            hot_path=measured;
+                            parallel_submission_started=true;
+                            state="queued_exit_post_and_journal_in_parallel";
                         }
                     }
                 }
@@ -1329,21 +1357,30 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
                 let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
                 if let Some(prepared)=prepared{
-                    // Complete in-memory order payload preparation before the
-                    // durable journal phases. The immutable serialized body is
-                    // then reused by the HTTP adapter without post-gate encoding.
+                    // Mark the client identity as possibly submitted in memory,
+                    // then launch the durable commit and HTTP POST concurrently.
+                    // The journal worker is queued first but its confirmation is
+                    // intentionally not a precondition for network submission.
+                    next.mark_submission_attempted(&prepared)?;
                     let serialize_started=Instant::now();
-                    pending_submission_body=Some(prepared.body.to_string());
-                    measured.post_serialization_ns=Some(elapsed_ns(serialize_started));
+                    let body=prepared.body.to_string();
+                    let serialization_ns=elapsed_ns(serialize_started);
+                    measured.post_serialization_ns=Some(serialization_ns);
+                    let prepared_at=Instant::now();
+                    s=next.clone();
+                    pending_submission=Some(prepared.clone());
+                    pending_submission_body=None;
+                    attempted_marker_committed=true;
+                    pending_owner_started=None;pending_prepared_at=None;
+                    let (journal,post)=spawn_parallel_submission(
+                        reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                        owner_to_post_started,prepared_at,measured.ipc_published_ns
+                    );
+                    journal_task=Some(journal);post_task=Some(post);
+                    measured.owner_to_post_launch_ns=Some(elapsed_ns(owner_to_post_started));
                     hot_path=measured;
-                    s=next.clone();pending_submission=Some(prepared);
-                    attempted_marker_committed=false;pending_owner_started=Some(owner_to_post_started);
-                    pending_prepared_at=Some(Instant::now());
-                    let journal_store=store.clone();let mut journal_state=next;
-                    journal_task=Some(tokio::task::spawn_local(async move{
-                        journal_store.commit_worker(&mut journal_state).await.map(|_|journal_state)
-                    }));
-                    state="intent_persisting_before_post";
+                    parallel_submission_started=true;
+                    state="post_submitted_parallel_journal_persisting";
                 }
             }
         }
