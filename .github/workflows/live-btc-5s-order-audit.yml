@@ -1,0 +1,95 @@
+name: Live BTC 5-second order audit (read-only)
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/live-btc-5s-order-audit.yml']
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: hft-live-readonly-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch historical aggregate trades from VPS and build 5-second bars
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
+          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'bash -s' <<'REMOTE'
+          set -euo pipefail
+          test "$(hostname -s)" = delta-demo-trading
+          python3 - <<'PY'
+          import json,time
+          from decimal import Decimal
+          from datetime import datetime,timezone
+          from urllib.parse import urlencode
+          from urllib.request import Request,build_opener,ProxyHandler
+
+          # Exact cancelled Delta order: 1806317023, BUY 46933, created 2026-12-23 13:32:37.619775 UTC.
+          target_ms=1798032757619
+          limit=Decimal("46933")
+          start=((target_ms-90_000)//5_000)*5_000
+          end=((target_ms+90_000)//5_000)*5_000
+          opener=build_opener(ProxyHandler({}))
+          bars=[]
+          print("TARGET_ORDER",json.dumps({"order_id":1806317023,"side":"buy","limit_price":str(limit),
+              "created_at_utc":"2026-12-23T13:32:37.619775Z","venue":"Binance USD-M BTCUSDT reference",
+              "bucket_ms":5000,"window_start_utc":datetime.fromtimestamp(start/1000,timezone.utc).isoformat(),
+              "window_end_utc":datetime.fromtimestamp(end/1000,timezone.utc).isoformat()},separators=(",",":")),flush=True)
+          for bucket in range(start,end,5000):
+              query=urlencode({"symbol":"BTCUSDT","startTime":bucket,"endTime":bucket+4999,"limit":1000})
+              req=Request("https://fapi.binance.com/fapi/v1/aggTrades?"+query,
+                  headers={"Accept":"application/json","User-Agent":"crypto-hft-readonly-5s-order-audit"},method="GET")
+              with opener.open(req,timeout=12) as response:
+                  body=response.read(2_000_001)
+                  if response.status!=200 or len(body)>2_000_000:
+                      raise RuntimeError("Binance aggTrades response invalid or oversized")
+              result=json.loads(body)
+              if not isinstance(result,list):
+                  raise RuntimeError("Binance aggTrades did not return a list: "+str(result)[:300])
+              trades=sorted((t for t in result if bucket<=int(t["T"])<bucket+5000),key=lambda t:int(t["T"]))
+              complete=len(result)<1000
+              if trades:
+                  prices=[Decimal(t["p"]) for t in trades]
+                  qty=sum((Decimal(t["q"]) for t in trades),Decimal(0))
+                  taker_buy=sum((Decimal(t["q"]) for t in trades if not bool(t["m"])),Decimal(0))
+                  row={"start_utc":datetime.fromtimestamp(bucket/1000,timezone.utc).isoformat(),
+                       "trades":len(trades),"open":str(prices[0]),"high":str(max(prices)),
+                       "low":str(min(prices)),"close":str(prices[-1]),"volume_btc":str(qty),
+                       "taker_buy_volume_btc":str(taker_buy),"complete":complete,
+                       "contains_order_time":bucket<=target_ms<bucket+5000}
+              else:
+                  row={"start_utc":datetime.fromtimestamp(bucket/1000,timezone.utc).isoformat(),
+                       "trades":0,"open":None,"high":None,"low":None,"close":None,
+                       "volume_btc":"0","taker_buy_volume_btc":"0","complete":complete,
+                       "contains_order_time":bucket<=target_ms<bucket+5000}
+              bars.append(row)
+              print("BTCUSDT_5S",json.dumps(row,separators=(",",":")),flush=True)
+          filled=[b for b in bars if b["trades"]]
+          summary={"bar_count":len(bars),"populated_bars":len(filled),
+              "min_trade_price":None if not filled else str(min(Decimal(b["low"]) for b in filled)),
+              "max_trade_price":None if not filled else str(max(Decimal(b["high"]) for b in filled)),
+              "order_5s_bar":next((b for b in bars if b["contains_order_time"]),None),
+              "bars_incomplete":[b["start_utc"] for b in bars if not b["complete"]]}
+          print("BTCUSDT_5S_SUMMARY",json.dumps(summary,separators=(",",":")),flush=True)
+          print("DELTA_5S_ORDERBOOK_EVIDENCE=NOT_AVAILABLE_FROM_HISTORICAL_REST")
+          print("AUDIT_READ_ONLY=YES")
+          PY
+          REMOTE
