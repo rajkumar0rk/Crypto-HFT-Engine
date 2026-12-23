@@ -234,3 +234,4 @@ jobs:
           REMOTE
 
 # Retry guarded Live BTC activation after read-only confirmation of fresh BTC signals, 2026-12-23.
+# Retry guarded Live BTC asymmetric IOC activation after read-only readiness audit 2026-12-23.
