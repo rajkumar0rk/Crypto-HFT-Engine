@@ -127,3 +127,5 @@ jobs:
 # Final read-only verification after Live BTC + single paper cutover.
 
 # Refresh read-only service inventory.
+
+# Read-only signal freshness follow-up after guarded Live activation preflight, 2026-12-23.
