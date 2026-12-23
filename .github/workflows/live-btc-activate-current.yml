@@ -232,3 +232,5 @@ jobs:
           echo "COLLECTOR_AND_DEMO_PROCESSES_UNCHANGED=YES"
           echo "NO_SYNTHETIC_TEST_ORDER_SUBMITTED=YES"
           REMOTE
+
+# Retry guarded Live BTC activation after read-only confirmation of fresh BTC signals, 2026-12-23.
