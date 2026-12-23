@@ -300,6 +300,49 @@ jobs:
           print("TARGET_ORDER_1M_CANDLES",json.dumps(candles,separators=(",",":")),flush=True)
           if candles:
               print("TARGET_ORDER_1M_RANGE",json.dumps({"count":len(candles),"min_low":str(min(D(c["low"]) for c in candles)),"max_high":str(max(D(c["high"]) for c in candles))},separators=(",",":")),flush=True)
+          # Build 5-second BTCUSDT reference bars from Binance USD-M historical aggregate trades.
+          # This is a cross-venue trade-price comparison, not Delta L1 order-book evidence.
+          from urllib.request import Request,build_opener,ProxyHandler
+          binance_opener=build_opener(ProxyHandler({}))
+          target_ms=target_order_epoch*1000
+          window_start=((target_ms-120_000)//5_000)*5_000
+          window_end=((target_ms+120_000)//5_000)*5_000
+          rows=[]
+          print("TARGET_ORDER_BINANCE_5S_BEGIN",json.dumps({"symbol":"BTCUSDT","start_ms":window_start,"end_ms":window_end,"target_ms":target_ms,"bucket_ms":5000}),flush=True)
+          for bucket in range(window_start,window_end,5000):
+              params=urlencode({"symbol":"BTCUSDT","startTime":bucket,"endTime":bucket+4999,"limit":1000})
+              request=Request("https://fapi.binance.com/fapi/v1/aggTrades?"+params,
+                              headers={"Accept":"application/json","User-Agent":"crypto-hft-readonly-5s-audit"},method="GET")
+              with binance_opener.open(request,timeout=10) as response:
+                  raw=response.read(2_000_001)
+                  if response.status!=200 or len(raw)>2_000_000: raise ValueError("Binance 5s response invalid/oversized")
+              trades=json.loads(raw)
+              if not isinstance(trades,list): raise ValueError("Binance aggTrades response is not a list")
+              if len(trades)>=1000: raise ValueError("Binance 5s bucket reached API limit; 5s bar may be incomplete")
+              trades=sorted((t for t in trades if bucket<=I(t["T"])<bucket+5000),key=lambda t:I(t["T"]))
+              if trades:
+                  prices=[D(t["p"]) for t in trades]
+                  qty=sum((D(t["q"]) for t in trades),Decimal(0))
+                  taker_buy=sum((D(t["q"]) for t in trades if not bool(t["m"])),Decimal(0))
+                  row={"start_utc":datetime.fromtimestamp(bucket/1000,timezone.utc).isoformat(),
+                       "trade_count":len(trades),"open":fmt(prices[0]),"high":fmt(max(prices)),
+                       "low":fmt(min(prices)),"close":fmt(prices[-1]),"volume_btc":fmt(qty),
+                       "taker_buy_volume_btc":fmt(taker_buy),
+                       "includes_order_second":bucket<=target_ms<bucket+5000}
+              else:
+                  row={"start_utc":datetime.fromtimestamp(bucket/1000,timezone.utc).isoformat(),
+                       "trade_count":0,"open":None,"high":None,"low":None,"close":None,
+                       "volume_btc":"0","taker_buy_volume_btc":"0",
+                       "includes_order_second":bucket<=target_ms<bucket+5000}
+              rows.append(row)
+              print("TARGET_ORDER_BINANCE_5S",json.dumps(row,separators=(",",":")),flush=True)
+          populated=[x for x in rows if x["trade_count"]>0]
+          summary={"bars":len(rows),"populated_bars":len(populated),
+                   "window_min_low":None if not populated else min(D(x["low"]) for x in populated).__str__(),
+                   "window_max_high":None if not populated else max(D(x["high"]) for x in populated).__str__(),
+                   "order_bucket":[x for x in rows if x["includes_order_second"]]}
+          print("TARGET_ORDER_BINANCE_5S_SUMMARY",json.dumps(summary,separators=(",",":")),flush=True)
+          print("TARGET_ORDER_BINANCE_5S_END",flush=True)
           # Signal samples retain action candidates, not bid/ask; print any samples near the order timestamp.
           signal_dir=root/"data/signal-samples"
           target_ms=target_order_epoch*1000
@@ -540,3 +583,4 @@ jobs:
 # Read-only targeted order-price audit requested 2026-12-23.
 
 # Read-only targeted order candle correlation for 1806317023, requested 2026-12-23.
+\n# Read-only Binance-derived 5-second trade bars around BTC order 1806317023, 2026-12-23.\n
