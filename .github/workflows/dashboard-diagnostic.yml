@@ -93,3 +93,4 @@ jobs:
             echo "ROUTE_${path//\//_}_HTTP=$code"
           done
           REMOTE
+# Read-only Live BTC readiness snapshot after bounded IOC activation guard, 2026-12-23.
