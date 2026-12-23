@@ -284,8 +284,8 @@ jobs:
               except Exception as exc:
                   print("ORDER_TIMING_ERROR",role,type(exc).__name__,str(exc)[:120],flush=True)
           print("ORDER_TIMING_CORRELATION_END",flush=True)
-          # Full order-by-id read for the slow 17 Dec exit; GET only.
-          slow_id=1787324302
+          # Full order-by-id read for the 23 Dec $46,933 cancelled BUY; GET only.
+          slow_id=1806317023
           detail=api(f"/v2/orders/{slow_id}")
           if isinstance(detail,dict):
               fields=("id","client_order_id","product_id","product_symbol","side","size","unfilled_size",
@@ -293,6 +293,26 @@ jobs:
                       "bracket_order","time_in_force","post_only","reduce_only","state","cancellation_reason",
                       "created_at","updated_at","filled_at","cancelled_at","expiry_time","paid_commission","commission")
               print("EXCHANGE_ORDER_DETAIL",json.dumps({k:detail.get(k) for k in fields},separators=(",",":")),flush=True)
+          # Reconstruct the surrounding traded-price context using Delta's public 1m OHLC endpoint.
+          target_order_epoch=1798032757
+          candles=api("/v2/history/candles",{"resolution":"1m","symbol":"BTCUSD","start":target_order_epoch-180,"end":target_order_epoch+180},public=True)
+          candles=sorted(candles,key=lambda c:I(c["time"]))
+          print("TARGET_ORDER_1M_CANDLES",json.dumps(candles,separators=(",",":")),flush=True)
+          if candles:
+              print("TARGET_ORDER_1M_RANGE",json.dumps({"count":len(candles),"min_low":str(min(D(c["low"]) for c in candles)),"max_high":str(max(D(c["high"]) for c in candles))},separators=(",",":")),flush=True)
+          # Signal samples retain action candidates, not bid/ask; print any samples near the order timestamp.
+          signal_dir=root/"data/signal-samples"
+          target_ms=target_order_epoch*1000
+          sample_file=signal_dir/f"{target_ms//3_600_000}.jsonl"
+          sample_matches=0
+          if sample_file.is_file() and not sample_file.is_symlink():
+              for line in sample_file.open():
+                  try: item=json.loads(line)
+                  except Exception: continue
+                  if abs(I(item.get("at_ms",0))-target_ms)<=15_000:
+                      sample_matches+=1
+                      print("TARGET_ORDER_SIGNAL_SAMPLE",json.dumps(item,separators=(",",":")),flush=True)
+          print("TARGET_ORDER_SIGNAL_SAMPLE_MATCHES",sample_matches,flush=True)
           events.sort(key=lambda x:x["created"])
           print("FILLED_ORDERS",len(events),flush=True)
           for n,e in enumerate(events,1):
@@ -518,3 +538,5 @@ jobs:
 # Read-only diagnostic refresh for guarded Live BTC activation preflight gate, 2026-12-23.
 
 # Read-only targeted order-price audit requested 2026-12-23.
+
+# Read-only targeted order candle correlation for 1806317023, requested 2026-12-23.
