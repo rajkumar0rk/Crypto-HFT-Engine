@@ -207,7 +207,7 @@ fn fill_stamps(fills:&[demo_reconcile::FillReceipt])->Vec<FillStamp>{
 fn retryable_ioc_zero_fill(e:&demo_reconcile::TerminalReceipt)->bool{
     e.order.filled==0&&matches!(e.order.terminal,crate::leadlag_execution::Terminal::Cancelled)&&
         matches!(e.diagnostics.cancellation_reason.as_deref(),
-            Some("order_size_exceed_available")|Some("order_size_not_available_in_orderbook"))
+            Some("order_size_exceed_available")|Some("order_size_not_available_in_orderbook")|Some("no_match_at_price"))
 }
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
@@ -1431,7 +1431,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let first_signal=signal(t,0);
         let first=s.admit_and_begin(first_signal,t,product).unwrap();
         s.mark_submission_attempted(&first).unwrap();
-        let first_receipt=zero_receipt(&first,123,"order_size_not_available_in_orderbook");
+        let first_receipt=zero_receipt(&first,123,"no_match_at_price");
         s.confirm(&first_receipt,0,true,None,t+1).unwrap();
         assert_eq!(s.ioc_entry_attempts,1);
         assert!(s.ioc_entry_retry_allowed);
