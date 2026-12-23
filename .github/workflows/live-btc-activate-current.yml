@@ -1,4 +1,5 @@
 name: Activate current BTC Live build with guarded preflight
+# Activation run includes the bounded no_match_at_price retry and 10 bps (0.10%) marketable IOC cap.
 on:
   push:
     branches: [main]
