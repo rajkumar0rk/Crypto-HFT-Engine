@@ -165,6 +165,30 @@ fn spawn_timed_post(reader:std::rc::Rc<Reader>,prepared:Prepared,body:String,ser
         (result,stages,schedule_ns,elapsed_ns,post_completed_ns)
     })
 }
+
+// Launch the durable attempted-state write and the HTTP submission together.
+// The journal worker is queued first to give persistence a head start, but the
+// owner deliberately does not wait for its fsync/rename confirmation before POST.
+fn spawn_parallel_submission(
+    reader:std::rc::Rc<Reader>,
+    store:std::sync::Arc<Store>,
+    mut journal_state:State,
+    prepared:Prepared,
+    body:String,
+    serialization_ns:u64,
+    signal_started:Instant,
+    prepared_at:Instant,
+    signal_published_ns:Option<u64>
+)->(
+    tokio::task::JoinHandle<R<State>>,
+    tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>
+){
+    let journal_task=tokio::task::spawn_local(async move{
+        store.commit_worker(&mut journal_state).await.map(|_|journal_state)
+    });
+    let post_task=spawn_timed_post(reader,prepared,body,serialization_ns,signal_started,prepared_at,signal_published_ns);
+    (journal_task,post_task)
+}
 #[derive(Clone,Debug,Default,Serialize,Deserialize)]
 struct ExecutionTrace{
     #[serde(default)] schema:String,
@@ -609,7 +633,9 @@ impl State{
     }
 }
 // Every committed state is an immutable, sequential journal record. Publish
-// through fsync+rename; a crash before rename leaves no submitted authority.
+// through fsync+rename. Parallel submission accepts a crash window where the
+// POST may be in flight before this record is durable; startup must reconcile
+// exchange position/orders and remain halted on any journal/venue mismatch.
 struct Store{dir:PathBuf,_lock:File}
 impl Store{
     fn open(dir:&Path)->R<Self>{
@@ -646,9 +672,9 @@ impl Store{
         serde_json::to_writer(&mut f,s)?;f.flush()?;f.sync_all()?;drop(f);
         fs::rename(tmp,path)?;File::open(&self.dir)?.sync_all()?;Ok(())
     }
-    // Run disk I/O off the current-thread market/account executor. The owner
-    // waits for the durable write-ahead intent and attempted marker before POST.
-    // Reconciliation begins only after the POST task has been dispatched.
+    // Run disk I/O off the current-thread market/account executor. Parallel
+    // submission deliberately starts POST without awaiting this worker; a failed
+    // commit must leave the lane halted and force exchange reconciliation.
     async fn commit_worker(self:&std::sync::Arc<Self>,s:&mut State)->R<()>{
         let store=self.clone();let mut snapshot=s.clone();
         let committed=tokio::task::spawn_blocking(move||{
@@ -961,9 +987,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut post_task:Option<tokio::task::JoinHandle<(R<Value>,live_btc::PostStageTiming,u64,u64,u64)>>=None;
     let mut post_timing:Option<(u64,u64,bool)>=None;
     let mut journal_task:Option<tokio::task::JoinHandle<R<State>>>=None;
-    // Retain the exact prepared body between durable write-ahead and POST.
-    // The second durable phase marks an attempted submission before network I/O.
+    // Retain the prepared identity until the parallel journal write completes.
+    // POST starts immediately; no durable-write confirmation gates submission.
     let mut pending_submission:Option<Prepared>=None;
+    let mut parallel_submission_started=false;
+    let mut parallel_journal_failed=false;
     let mut pending_submission_body:Option<String>=None;
     let mut attempted_marker_committed=false;
     let mut pending_owner_started:Option<Instant>=None;
