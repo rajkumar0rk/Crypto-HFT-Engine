@@ -1512,7 +1512,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert!(restored.migrate_legacy_no_match_retry());
         assert!(restored.ioc_entry_retry_allowed);
         assert!(!restored.migrate_legacy_no_match_retry());
-        let delta=crate::Quote{exchange_ns:t+2_000_000,received_ns:t+2_000_000,sequence:2,..q};
+        let delta=crate::Quote{bid:q.bid+1_000_000,ask:q.ask+1_000_000,exchange_ns:t+2_000_000,received_ns:t+2_000_000,sequence:2,..q};
         let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
         let fresh=Signal::new(Asset::Btc,binance,delta,t+2_000_000).unwrap();
         let retry=restored.admit_and_begin(fresh,t+2_000_000,product).unwrap();
