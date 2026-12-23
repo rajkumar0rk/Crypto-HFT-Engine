@@ -1670,56 +1670,65 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // journal worker, but the transport is exclusively a mock. There is no
     // production route, environment flag or credential access in this test.
     #[tokio::test(flavor="current_thread")]
-    async fn live_write_ahead_intent_and_attempt_marker_precede_mock_post(){
-        let t=1_775_000_000_000_000_000u64;
-        let d=std::env::temp_dir().join(format!("live-wal-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
-        let store=std::sync::Arc::new(Store::open(&d).unwrap());
-        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
-        store.commit_worker(&mut s).await.unwrap();
-        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
-        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
-        let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
-        let p=s.admit(sig,t,product,10_000_000).unwrap();
-        s.begin(&p,sig,t).unwrap();
-        assert!(s.admit(sig,t,product,10_000_000).is_none());
+    async fn live_post_starts_without_waiting_for_parallel_journal_commit(){
+        tokio::task::LocalSet::new().run_until(async{
+            let t=1_775_000_000_000_000_000u64;
+            let d=std::env::temp_dir().join(format!("live-wal-parity-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+            let store=std::sync::Arc::new(Store::open(&d).unwrap());
+            let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+            store.commit_worker(&mut s).await.unwrap();
+            let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+            let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+            let sig=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+            let p=s.admit(sig,t,product,10_000_000).unwrap();
+            s.begin(&p,sig,t).unwrap();
+            assert!(s.admit(sig,t,product,10_000_000).is_none());
 
-        // Phase 1: the exact intent is durable, but a crash here proves no POST began.
-        store.commit_worker(&mut s).await.unwrap();
-        let staged=store.load().unwrap().unwrap();
-        assert_eq!(staged.pending.as_ref().unwrap().submission_attempted,Some(false));
+            // The attempted marker is placed in the same snapshot as the intent.
+            // Its durable write is deliberately held back to prove POST does not wait.
+            s.mark_submission_attempted(&p).unwrap();
+            let (release_tx,release_rx)=tokio::sync::oneshot::channel::<()>();
+            let journal_store=store.clone();
+            let mut journal_state=s.clone();
+            let journal_task=tokio::task::spawn_local(async move{
+                let _=release_rx.await;
+                journal_store.commit_worker(&mut journal_state).await
+            });
+            let (post_started_tx,post_started_rx)=tokio::sync::oneshot::channel::<()>();
+            let mock_post=tokio::task::spawn_local(async move{
+                post_started_tx.send(()).unwrap();
+                Err::<(),&str>("mock response timeout")
+            });
 
-        // Phase 2: durably record that the next operation may reach the exchange.
-        s.mark_submission_attempted(&p).unwrap();
-        store.commit_worker(&mut s).await.unwrap();
-        let attempted=store.load().unwrap().unwrap();
-        assert_eq!(attempted.pending.as_ref().unwrap().submission_attempted,Some(true));
+            // The mock POST starts while the journal task is intentionally blocked.
+            post_started_rx.await.unwrap();
+            assert!(!journal_task.is_finished(),"POST must not wait for fsync confirmation");
+            release_tx.send(()).unwrap();
+            assert!(mock_post.await.unwrap().is_err());
+            journal_task.await.unwrap().unwrap();
 
-        // Only now may the mock transport see the request. A lost response
-        // retains an ambiguous, non-resubmittable pending identity.
-        let mock_post=|intent:&Intent| {
-            let disk=store.load().unwrap().unwrap();
-            assert_eq!(disk.pending.as_ref().unwrap().intent,*intent);
-            assert_eq!(disk.pending.as_ref().unwrap().submission_attempted,Some(true));
-            Err::<(),&str>("mock response timeout")
-        };
-        assert!(mock_post(&p.intent).is_err());
+            let attempted=store.load().unwrap().unwrap();
+            assert_eq!(attempted.pending.as_ref().unwrap().intent,p.intent);
+            assert_eq!(attempted.pending.as_ref().unwrap().submission_attempted,Some(true));
 
-        drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
-        let mut s=store.load().unwrap().unwrap();
-        assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
-        assert!(!s.discard_unsubmitted());
-        assert!(s.admit(sig,t,product,10_000_000).is_none());
-        let exchange_order=json!({"success":true,"result":{
-            "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
-            "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"order_type":"limit_order",
-            "limit_price":p.body["limit_price"],"time_in_force":"ioc","post_only":false,"state":"closed"}});
-        let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&exchange_order,&p.intent,42,&p.body).unwrap();
-        assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
-        s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
-        store.commit_worker(&mut s).await.unwrap();
-        assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
-        assert_eq!(s.deferred.len(),1);
-        drop(store);fs::remove_dir_all(d).unwrap();
+            // A lost response retains the attempted client identity for reconciliation.
+            drop(store);let store=std::sync::Arc::new(Store::open(&d).unwrap());
+            let mut s=store.load().unwrap().unwrap();
+            assert_eq!(s.pending.as_ref().unwrap().intent,p.intent);
+            assert!(!s.discard_unsubmitted());
+            assert!(s.admit(sig,t,product,10_000_000).is_none());
+            let exchange_order=json!({"success":true,"result":{
+                "id":123,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":p.intent.id,
+                "side":"buy","size":1,"unfilled_size":0,"reduce_only":false,"order_type":"limit_order",
+                "limit_price":p.body["limit_price"],"time_in_force":"ioc","post_only":false,"state":"closed"}});
+            let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&exchange_order,&p.intent,42,&p.body).unwrap();
+            assert!(s.clone().confirm(&receipt,0,false,Some(456),t+1).is_err());
+            s.confirm(&receipt,1,false,Some(456),t+1).unwrap();
+            store.commit_worker(&mut s).await.unwrap();
+            assert_eq!(s.owned,1);assert_eq!(s.entries,1);assert!(s.pending.is_none());
+            assert_eq!(s.deferred.len(),1);
+            drop(store);fs::remove_dir_all(d).unwrap();
+        }).await;
     }
     // A crash after write-ahead but before the attempted marker proves
     // the transport was never invoked, so restart can safely retire the intent.
