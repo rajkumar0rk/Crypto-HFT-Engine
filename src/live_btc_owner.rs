@@ -1061,8 +1061,40 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if journal_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=journal_task.take().unwrap();
-                s=h.await??; // Every order POST is gated by both durable phases.
-                if let Some(mut prepared)=pending_submission.clone(){
+                let journal_result=h.await.map_err(|e|e.to_string())
+                    .and_then(|result|result.map_err(|e|e.to_string()));
+                match journal_result{
+                    Ok(committed)=>s=committed,
+                    Err(e) if parallel_submission_started=>{
+                        // The POST may already have reached Delta. Keep the exact
+                        // in-memory client identity, halt new entries, and reconcile
+                        // against the exchange instead of restarting into a blind retry.
+                        parallel_journal_failed=true;
+                        s.integrity_halted=true;
+                        verification_failure=Some(format!("parallel_live_journal_commit_failed: {e}"));
+                        if exit_latch_pending&&s.pending.is_some(){s.exit_requested=true;}
+                        pending_submission=None;pending_submission_body=None;
+                        attempted_marker_committed=false;
+                        pending_owner_started=None;pending_prepared_at=None;
+                        parallel_submission_started=false;
+                        exit_latch_pending=false;
+                        state="parallel_journal_failed_reconcile_required";
+                        eprintln!("LIVE_PARALLEL_JOURNAL_COMMIT_FAILED action=halt_and_reconcile error={e}");
+                    }
+                    Err(e)=>return Err(std::io::Error::other(e).into()),
+                }
+                if parallel_submission_started{
+                    // The single durable snapshot now records the attempted
+                    // client identity. The POST was launched without waiting for
+                    // this confirmation and may still be in flight.
+                    if exit_latch_pending&&s.pending.is_some(){s.exit_requested=true;}
+                    pending_submission=None;pending_submission_body=None;
+                    attempted_marker_committed=false;
+                    pending_owner_started=None;pending_prepared_at=None;
+                    parallel_submission_started=false;
+                    exit_latch_pending=false;
+                    state="parallel_journal_persisted_post_in_flight";
+                }else if let Some(mut prepared)=pending_submission.clone(){
                     // If an exit signal superseded an entry while it was still
                     // only being persisted, do not submit an already-obsolete entry.
                     let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
@@ -1197,7 +1229,22 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if s.pending.is_some()&&pending_submission.is_none()&&post_task.is_none()&&journal_task.is_none()&&reconcile_task.is_none()&&last_reconcile.elapsed()>=Duration::from_millis(500){
                 last_reconcile=Instant::now();
-                if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
+                if parallel_journal_failed{
+                    // Do not start another timing-only journal write after a
+                    // failed parallel commit. Carry the POST timestamps into the
+                    // reconciliation snapshot and resolve the order by client ID.
+                    if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
+                        if let Some(pending)=s.pending.as_mut(){
+                            pending.trace.post_started_ns=(post_started_ns>0).then_some(post_started_ns);
+                            pending.trace.post_completed_ns=(post_completed_ns>0).then_some(post_completed_ns);
+                            pending.trace.exchange_ack_ns=(post_ok&&post_completed_ns>0).then_some(post_completed_ns);
+                        }
+                    }
+                    let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
+                    reconcile_task=Some(tokio::task::spawn_local(async move{
+                        reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
+                    }));
+                }else if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
                     if let Some(pending)=s.pending.as_mut(){
                         pending.trace.post_started_ns=(post_started_ns>0).then_some(post_started_ns);
                         pending.trace.post_completed_ns=(post_completed_ns>0).then_some(post_completed_ns);
