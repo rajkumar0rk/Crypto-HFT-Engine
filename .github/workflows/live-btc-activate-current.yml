@@ -91,7 +91,7 @@ jobs:
           assert 0<=age<10000
           assert s.get("account_preflight_verified") is True
           assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
-          assert s.get("orders_enabled") is True and s.get("signal_fresh") is True
+          assert s.get("orders_enabled") is True
           assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
           for k in ("post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight"):
               assert s.get(k) is False
@@ -101,6 +101,34 @@ jobs:
           print(s["updated_ms"])
           PY
           )
+          # Require three distinct consecutive owner snapshots with a fresh BTC signal.
+          # This prevents a restart decision based on one transient 1-second status sample,
+          # while failing closed if the feed does not recover within 30 seconds.
+          stable=0
+          last_signal_status_ms=0
+          for n in $(seq 1 30); do
+            sample=$(python3 - "$root/public/live-btc.json" <<'PY'
+          import json,sys,time
+          s=json.load(open(sys.argv[1]))
+          age=time.time()*1000-float(s["updated_ms"])
+          assert 0<=age<3000
+          assert s.get("mode")=="live_btc_execution"
+          assert s.get("orders_enabled") is True and s.get("signal_fresh") is True
+          assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+          print(int(s["updated_ms"]))
+          PY
+            ) || sample=""
+            if [[ "$sample" =~ ^[0-9]+$ ]] && (( sample > last_signal_status_ms )); then
+              stable=$((stable+1))
+              last_signal_status_ms=$sample
+            else
+              stable=0
+            fi
+            if (( stable >= 3 )); then break; fi
+            sleep 1
+          done
+          test "$stable" -ge 3
+          echo "LIVE_SIGNAL_FRESH_CONSECUTIVE_SNAPSHOTS=$stable"
           echo "LIVE_PRE_RESTART_FLAT_RECONCILED=YES"
 
           # Independent, authenticated GET-only account verification.
