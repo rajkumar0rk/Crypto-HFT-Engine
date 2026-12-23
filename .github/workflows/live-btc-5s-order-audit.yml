@@ -73,6 +73,14 @@ jobs:
           b1=delta_1m.get("body",{})
           print("DELTA_HISTORICAL_1M",json.dumps({"http_status":delta_1m.get("http_status"),
               "success":b1.get("success"),"candles":b1.get("result")},separators=(",",":")),flush=True)
+          # Probe undocumented 1-second history for a tighter order-arrival comparison.
+          delta_1s=delta_get("/v2/history/candles",{"resolution":"1s","symbol":"BTCUSD","start":1798032750,"end":1798032765})
+          b1s=delta_1s.get("body",{})
+          c1s=b1s.get("result") if isinstance(b1s.get("result"),list) else []
+          print("DELTA_HISTORICAL_1S_PROBE",json.dumps({"http_status":delta_1s.get("http_status"),
+              "success":b1s.get("success"),"error":b1s.get("error"),
+              "candles":c1s if b1s.get("success") is True else None,
+              "transport_error":delta_1s.get("error"),"detail":delta_1s.get("detail")},separators=(",",":")),flush=True)
           recent=delta_get("/v2/trades/BTCUSD",{})
           rb=recent.get("body",{})
           rtrades=(rb.get("result") or {}).get("trades",[]) if isinstance(rb.get("result"),dict) else []
@@ -143,6 +151,20 @@ jobs:
               "order_5s_bar":next((b for b in bars if b["contains_order_time"]),None),
               "bars_incomplete":[b["start_utc"] for b in bars if not b["complete"]]}
           print("BTCUSDT_5S_SUMMARY",json.dumps(summary,separators=(",",":")),flush=True)
+          # Align Delta and Binance 5-second candles on identical UTC bucket starts.
+          delta_by_time={int(x["time"]):x for x in (body.get("result") or []) if isinstance(x,dict) and "time" in x}
+          for b in bars:
+              sec=int(datetime.fromisoformat(b["start_utc"]).timestamp())
+              d=delta_by_time.get(sec)
+              if d:
+                  delta_row={"start_utc":b["start_utc"],
+                      "binance":{"open":b["open"],"high":b["high"],"low":b["low"],"close":b["close"]},
+                      "delta":{"open":d.get("open"),"high":d.get("high"),"low":d.get("low"),"close":d.get("close")},
+                      "low_difference_delta_minus_binance":None if d.get("low") is None or b["low"] is None else str(Decimal(str(d["low"]))-Decimal(str(b["low"]))),
+                      "contains_order_time":b["contains_order_time"]}
+                  print("DELTA_BINANCE_5S_COMPARISON",json.dumps(delta_row,separators=(",",":")),flush=True)
+          print("DELTA_5S_ORDER_BUCKET",json.dumps(delta_by_time.get(1798032755),separators=(",",":")),flush=True)
+          print("BINANCE_5S_ORDER_BUCKET",json.dumps(next((x for x in bars if x["contains_order_time"]),None),separators=(",",":")),flush=True)
           print("DELTA_5S_ORDERBOOK_EVIDENCE=NOT_AVAILABLE_FROM_HISTORICAL_REST")
           print("AUDIT_READ_ONLY=YES")
           PY
