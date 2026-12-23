@@ -375,7 +375,11 @@ impl State{
         if self.owned!=0||self.pending.is_some()||self.ioc_entry_attempts!=1||
             self.ioc_entry_retry_allowed||self.ioc_entry_side.is_none(){return false}
         let Some(last)=self.last_terminal.as_ref() else{return false};
-        let order=&last["order"];
+        // last_terminal.order is a TerminalReceipt; its exchange OrderEvidence
+        // is nested one level deeper. Validate the client id stored on that
+        // evidence, not the numeric exchange order id.
+        let receipt=&last["order"];
+        let order=&receipt["order"];
         let side=match self.ioc_entry_side {Some(Direction::Buy)=>"Buy",Some(Direction::Sell)=>"Sell",None=>return false};
         let eligible=last["position_lots"].as_i64()==Some(0)&&
             order["filled"].as_i64()==Some(0)&&order["terminal"]=="Cancelled"&&
@@ -383,8 +387,8 @@ impl State{
             u(&order["product_id"])==Some(self.pid)&&
             u(&order["size"])==Some(self.config.lots as u64)&&
             order["id"].as_str().is_some_and(|id|id.starts_with("lb-"))&&
-            last.pointer("/order/diagnostics/time_in_force").and_then(Value::as_str)==Some("ioc")&&
-            last.pointer("/order/diagnostics/cancellation_reason").and_then(Value::as_str)==Some("no_match_at_price");
+            receipt.pointer("/diagnostics/time_in_force").and_then(Value::as_str)==Some("ioc")&&
+            receipt.pointer("/diagnostics/cancellation_reason").and_then(Value::as_str)==Some("no_match_at_price");
         if eligible{self.ioc_entry_retry_allowed=true;}
         eligible
     }
