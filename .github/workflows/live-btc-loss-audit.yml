@@ -514,3 +514,5 @@ jobs:
 # Read-only process snapshot during guarded BTC paper cutover.
 
 # Trigger read-only follow-up audit for persistent Live order cancellations, 2026-12-23.
+
+# Read-only diagnostic refresh for guarded Live BTC activation preflight gate, 2026-12-23.
