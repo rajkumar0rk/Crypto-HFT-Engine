@@ -1,9 +1,9 @@
 name: Activate current BTC Live build with guarded preflight
-# Activation run includes the bounded no_match_at_price retry and 10 bps (0.10%) marketable IOC cap.
+# Activation run includes the bounded no_match_at_price retry and asymmetric 5 bp (0.05%) adverse IOC limits.
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/live-btc-activate-current.yml']
+    paths: ['.github/workflows/live-btc-activate-current.yml', 'src/live_btc.rs']
   workflow_dispatch:
 permissions:
   contents: read
