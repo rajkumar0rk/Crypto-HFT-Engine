@@ -29,8 +29,17 @@ pub const LEVERAGE:u32=10;
 // Exit uses the quarter-ppm denominator in the evaluator below.
 pub const LIVE_ENTRY_GAP_PPM:i128=1667;
 pub const LIVE_EXIT_GAP_QUARTER_PPM:i128=1667;
-/// Maximum Live BTC IOC limit-price deviation from the accepted Delta BBO: 0.10%.
-pub const LIVE_IOC_PRICE_CAP_PPM:u32=1_000;
+/// BTC IOC asymmetric price allowances, measured from the accepted Delta execution-side BBO.
+/// BUY accepts the signal ask and better prices down to 0.10% lower; its exchange limit caps
+/// the adverse side at 0.05% higher. Better-than-band prices remain valid price improvement.
+pub const LIVE_IOC_BUY_FAVOURABLE_PPM:u32=1_000;
+pub const LIVE_IOC_BUY_ADVERSE_PPM:u32=500;
+/// SELL accepts the signal bid and better prices up to 0.10% higher; its exchange limit caps
+/// the adverse side at 0.05% lower. Better-than-band prices remain valid price improvement.
+pub const LIVE_IOC_SELL_ADVERSE_PPM:u32=500;
+pub const LIVE_IOC_SELL_FAVOURABLE_PPM:u32=1_000;
+/// `Prepared.price_cap_ppm` stores the adverse-side limit protection (0.05%).
+pub const LIVE_IOC_PRICE_CAP_PPM:u32=500;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
@@ -85,18 +94,21 @@ fn result(v:&Value)->R<&Value>{if v["success"]!=true{return Err("unsuccessful re
 fn complete(v:&Value)->bool{match v.get("meta").and_then(|v|v.get("after")){None|Some(Value::Null)=>true,Some(Value::String(s))=>s.is_empty(),_=>false}}
 fn rows(v:&Value)->R<&Vec<Value>>{if !complete(v){return Err("incomplete account response".into())}result(v)?.as_array().ok_or_else(||"invalid account response".into())}
 fn positive_fixed(v:&Value,d:u32)->Option<i64>{crate::fixed(v.as_str()?,d).filter(|p|*p>0)}
-/// Convert a Live BTC intent into a price-capped, marketable limit IOC.
-/// The 10 bp (0.10%) cap is measured from the Delta BBO carried by the accepted signal.
+/// Convert a Live BTC intent into a marketable limit IOC with asymmetric allowances.
+/// BUY: reference Delta ask, favourable side -0.10%, adverse-side limit +0.05%.
+/// SELL: reference Delta bid, adverse-side limit -0.05%, favourable side +0.10%.
+/// The exchange limit enforces the adverse boundary; better fills may exceed the favourable
+/// allowance because limit orders intentionally accept any price improvement.
 /// No Demo payload builder or Demo order settings are modified.
 pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Prepared>{
     if p.asset!=Asset::Btc||s.asset!=Asset::Btc||prepared.intent.product_id!=p.id||
         p.tick_micro<=0||s.delta.bid<=0||s.delta.ask<s.delta.bid{return None}
     let tick=p.tick_micro as i128;
     let (raw,limit)=if prepared.intent.side==Direction::Buy{
-        let raw=(s.delta.ask as i128).checked_mul(10_010)?/10_000;
+        let raw=(s.delta.ask as i128).checked_mul(10_005)?/10_000;
         (raw,raw/tick*tick)
     }else{
-        let raw=(s.delta.bid as i128).checked_mul(9_990)?.checked_add(9_999)?/10_000;
+        let raw=(s.delta.bid as i128).checked_mul(9_995)?.checked_add(9_999)?/10_000;
         let rounded=raw.checked_add(tick-1)?/tick*tick;
         (raw,rounded)
     };
@@ -533,16 +545,18 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
             assert!(order.limit_micro>0);
             #[cfg(feature="live-orders")]assert!(submission_shape_config(order,t,config));
         }
-        // A buy must cross the current ask, but cannot pay more than the 10 bp cap.
+        // A buy must cross the current ask, but cannot pay more than the 5 bp adverse cap.
         assert_eq!(buy.intent.side,Direction::Buy);
         assert!(!buy.intent.reduce_only);
         assert!(buy.limit_micro>=q.ask);
-        assert!((buy.limit_micro as i128)<=q.ask as i128*10_010/10_000);
-        // A sell must cross the current bid, while staying within the same cap.
+        assert!((buy.limit_micro as i128)<=q.ask as i128*10_005/10_000);
+        // A sell must cross the current bid, while staying within the 5 bp adverse cap.
         assert_eq!(sell.intent.side,Direction::Sell);
         assert!(!sell.intent.reduce_only);
         assert!(sell.limit_micro<=q.bid);
-        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_990+9_999)/10_000));
+        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_995+9_999)/10_000));
+        assert_eq!(buy.limit_micro,50_026_000_000); // $50,001 ask +0.05%, rounded down to $0.10 tick.
+        assert_eq!(sell.limit_micro,49_975_000_000); // $50,000 bid -0.05%, rounded up to $0.10 tick.
         assert_eq!(close_long.intent.side,Direction::Sell);
         assert!(close_long.intent.reduce_only);
         assert_eq!(close_long.body["reduce_only"],true);
