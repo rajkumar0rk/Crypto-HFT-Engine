@@ -80,6 +80,10 @@ jobs:
                   print("NATIVE_PAPER_ENTRIES="+str(p.get("entries")))
                   print("NATIVE_PAPER_CLOSED="+str(p.get("closed")))
                   print("NATIVE_PAPER_ASSETS_PRESENT="+str(isinstance(p.get("assets"),list)))
+                  for a in n.get("assets",[]):
+                      prefix="NATIVE_ASSET_"+str(a.get("asset","UNKNOWN"))
+                      for key in ("quote_updates","valid_pairs","fresh","signal_age_ms","flat_candidate","long_candidate","short_candidate"):
+                          print(prefix+"_"+key.upper()+"="+str(a.get(key)))
                   print("PAPER_GAP_VARIANTS="+str(n.get("paper_gap_variants")))
               if name=="live-btc.json":
                   for k in ("mode","asset","state","orders_enabled","signal_fresh","updated_ms","capital_micro","lots","leverage","owned_lots","pending"):
@@ -87,6 +91,10 @@ jobs:
               if name=="leadlag.json":
                   print("LEADLAG_STRATEGIES="+str([(x.get("asset"),x.get("paper_state"),x.get("error")) for x in s.get("strategies",[])]))
           PY
+          echo "COLLECTOR_LOG_HINTS"
+          journalctl --user -u crypto-hft-engine-collector.service -n 120 --no-pager 2>/dev/null | grep -E 'raw source|Delta depth|queue failure|Portfolio startup|collector|native-only' | tail -n 35 || true
+          echo "LIVE_IPC_SOCKET"
+          stat -c 'type=%F mode=%a mtime=%y' "$root/data/live-btc-ipc.sock" 2>/dev/null || echo "live-btc-ipc.sock=MISSING"
           echo "DASHBOARD_ROUTES"
           for path in / /status.json /leadlag.json; do
             code="$(curl -sS --max-time 4 -o /tmp/dash-response -w '%{http_code}' "http://127.0.0.1:18765$path" || true)"
