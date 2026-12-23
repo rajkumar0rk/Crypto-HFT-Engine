@@ -49,6 +49,60 @@ jobs:
           end=((target_ms+90_000)//5_000)*5_000
           opener=build_opener(ProxyHandler({}))
           bars=[]
+          # Probe Delta's historical endpoints and inspect the VPS for archived Delta raw ticks.
+          from pathlib import Path
+          delta_base="https://api.india.delta.exchange"
+          def delta_get(path,params):
+              url=delta_base+path+"?"+urlencode(params)
+              req=Request(url,headers={"Accept":"application/json","User-Agent":"crypto-hft-readonly-delta-5s-audit"},method="GET")
+              try:
+                  with opener.open(req,timeout=10) as response:
+                      body=response.read(2_000_001)
+                      if len(body)>2_000_000: return {"http_status":response.status,"error":"response_oversized"}
+                      return {"http_status":response.status,"body":json.loads(body)}
+              except Exception as exc:
+                  return {"error":type(exc).__name__,"detail":str(exc)[:500]}
+          delta_5s=delta_get("/v2/history/candles",{"resolution":"5s","symbol":"BTCUSD","start":1798032577,"end":1798032937})
+          body=delta_5s.get("body",{})
+          print("DELTA_HISTORICAL_5S_PROBE",json.dumps({
+              "http_status":delta_5s.get("http_status"),"success":body.get("success"),
+              "error":body.get("error"),"result_type":type(body.get("result")).__name__,
+              "result_sample":body.get("result") if isinstance(body.get("result"),list) else None,
+              "transport_error":delta_5s.get("error"),"detail":delta_5s.get("detail")},separators=(",",":")),flush=True)
+          delta_1m=delta_get("/v2/history/candles",{"resolution":"1m","symbol":"BTCUSD","start":1798032600,"end":1798032900})
+          b1=delta_1m.get("body",{})
+          print("DELTA_HISTORICAL_1M",json.dumps({"http_status":delta_1m.get("http_status"),
+              "success":b1.get("success"),"candles":b1.get("result")},separators=(",",":")),flush=True)
+          recent=delta_get("/v2/trades/BTCUSD",{})
+          rb=recent.get("body",{})
+          rtrades=(rb.get("result") or {}).get("trades",[]) if isinstance(rb.get("result"),dict) else []
+          latest=[]
+          for t in rtrades[-5:]:
+              latest.append({k:t.get(k) for k in ("timestamp","price","side","size")})
+          print("DELTA_RECENT_TRADES_CHECK",json.dumps({"http_status":recent.get("http_status"),
+              "success":rb.get("success"),"returned_trades":len(rtrades),"latest_trades":latest,
+              "target_order_epoch_s":1798032757},separators=(",",":")),flush=True)
+          # Search retained VPS files for Delta raw/orderbook history covering the target date.
+          data=Path.home()/".local/share/crypto-hft-engine"/"data"
+          sessions=[]
+          for base in (data/"live",data/"sessions"):
+              if base.exists():
+                  for p in sorted(base.rglob("raw.ticks.gz")):
+                      st=p.stat()
+                      sessions.append({"path":str(p.relative_to(data)),"bytes":st.st_size,
+                          "mtime_utc":datetime.fromtimestamp(st.st_mtime,timezone.utc).isoformat()})
+          print("DELTA_RAW_TICK_ARCHIVES",json.dumps(sessions,separators=(",",":")),flush=True)
+          candidates=[]
+          if data.exists():
+              for p in data.rglob("*"):
+                  if not p.is_file(): continue
+                  name=str(p.relative_to(data)).lower()
+                  if any(k in name for k in ("5s","5-sec","5_sec","candle","tick","market-data","market_data")):
+                      st=p.stat()
+                      candidates.append({"path":str(p.relative_to(data)),"bytes":st.st_size,
+                          "mtime_utc":datetime.fromtimestamp(st.st_mtime,timezone.utc).isoformat()})
+                      if len(candidates)>=100: break
+          print("DELTA_5S_LOCAL_FILE_CANDIDATES",json.dumps(candidates,separators=(",",":")),flush=True)
           print("TARGET_ORDER",json.dumps({"order_id":1806317023,"side":"buy","limit_price":str(limit),
               "created_at_utc":"2026-12-23T13:32:37.619775Z","venue":"Binance USD-M BTCUSDT reference",
               "bucket_ms":5000,"window_start_utc":datetime.fromtimestamp(start/1000,timezone.utc).isoformat(),
