@@ -29,6 +29,8 @@ pub const LEVERAGE:u32=10;
 // Exit uses the quarter-ppm denominator in the evaluator below.
 pub const LIVE_ENTRY_GAP_PPM:i128=1667;
 pub const LIVE_EXIT_GAP_QUARTER_PPM:i128=1667;
+/// Maximum Live BTC IOC limit-price deviation from the accepted Delta BBO: 0.10%.
+pub const LIVE_IOC_PRICE_CAP_PPM:u32=1_000;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
@@ -84,17 +86,17 @@ fn complete(v:&Value)->bool{match v.get("meta").and_then(|v|v.get("after")){None
 fn rows(v:&Value)->R<&Vec<Value>>{if !complete(v){return Err("incomplete account response".into())}result(v)?.as_array().ok_or_else(||"invalid account response".into())}
 fn positive_fixed(v:&Value,d:u32)->Option<i64>{crate::fixed(v.as_str()?,d).filter(|p|*p>0)}
 /// Convert a Live BTC intent into a price-capped, marketable limit IOC.
-/// The 5 bp cap is measured from the Delta BBO carried by the accepted signal.
+/// The 10 bp (0.10%) cap is measured from the Delta BBO carried by the accepted signal.
 /// No Demo payload builder or Demo order settings are modified.
 pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Prepared>{
     if p.asset!=Asset::Btc||s.asset!=Asset::Btc||prepared.intent.product_id!=p.id||
         p.tick_micro<=0||s.delta.bid<=0||s.delta.ask<s.delta.bid{return None}
     let tick=p.tick_micro as i128;
     let (raw,limit)=if prepared.intent.side==Direction::Buy{
-        let raw=(s.delta.ask as i128).checked_mul(10_005)?/10_000;
+        let raw=(s.delta.ask as i128).checked_mul(10_010)?/10_000;
         (raw,raw/tick*tick)
     }else{
-        let raw=(s.delta.bid as i128).checked_mul(9_995)?.checked_add(9_999)?/10_000;
+        let raw=(s.delta.bid as i128).checked_mul(9_990)?.checked_add(9_999)?/10_000;
         let rounded=raw.checked_add(tick-1)?/tick*tick;
         (raw,rounded)
     };
@@ -105,7 +107,7 @@ pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Pre
     prepared.limit_micro=i64::try_from(limit).ok()?;
     prepared.reference_bid_micro=s.delta.bid;
     prepared.reference_ask_micro=s.delta.ask;
-    prepared.price_cap_ppm=500;
+    prepared.price_cap_ppm=LIVE_IOC_PRICE_CAP_PPM;
     prepared.body["order_type"]=json!("limit_order");
     prepared.body["limit_price"]=json!(price);
     prepared.body["time_in_force"]=json!("ioc");
@@ -374,7 +376,7 @@ fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
     if i.product_id==0||i.size<=0||i.size>c.lots||p.body["size"]!=i.size||p.body["product_id"]!=i.product_id||
         p.body["side"]!=if buy{"buy"}else{"sell"}||p.body["reduce_only"]!=i.reduce_only||p.body["client_order_id"]!=i.id||
         p.limit_micro<=0||positive_fixed(&p.body["limit_price"],6)!=Some(p.limit_micro)||
-        p.price_cap_ppm!=500||p.reference_bid_micro<=0||p.reference_ask_micro<p.reference_bid_micro{return false}
+        p.price_cap_ppm!=LIVE_IOC_PRICE_CAP_PPM||p.reference_bid_micro<=0||p.reference_ask_micro<p.reference_bid_micro{return false}
     let limit=p.limit_micro as i128;
     let bid=p.reference_bid_micro as i128;
     let ask=p.reference_ask_micro as i128;
@@ -531,16 +533,16 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
             assert!(order.limit_micro>0);
             #[cfg(feature="live-orders")]assert!(submission_shape_config(order,t,config));
         }
-        // A buy must cross the current ask, but cannot pay more than the 5 bp cap.
+        // A buy must cross the current ask, but cannot pay more than the 10 bp cap.
         assert_eq!(buy.intent.side,Direction::Buy);
         assert!(!buy.intent.reduce_only);
         assert!(buy.limit_micro>=q.ask);
-        assert!((buy.limit_micro as i128)<=q.ask as i128*10_005/10_000);
+        assert!((buy.limit_micro as i128)<=q.ask as i128*10_010/10_000);
         // A sell must cross the current bid, while staying within the same cap.
         assert_eq!(sell.intent.side,Direction::Sell);
         assert!(!sell.intent.reduce_only);
         assert!(sell.limit_micro<=q.bid);
-        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_995+9_999)/10_000));
+        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_990+9_999)/10_000));
         assert_eq!(close_long.intent.side,Direction::Sell);
         assert!(close_long.intent.reduce_only);
         assert_eq!(close_long.body["reduce_only"],true);
@@ -560,7 +562,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(a.body["size"],1);assert_eq!(a.body["reduce_only"],false);
         #[cfg(feature="live-orders")]{
             assert!(submission_shape(&a,t));
-            let mut wrong_cap=a.clone();wrong_cap.price_cap_ppm=501;
+            let mut wrong_cap=a.clone();wrong_cap.price_cap_ppm=LIVE_IOC_PRICE_CAP_PPM+1;
             assert!(!submission_shape(&wrong_cap,t));
             let mut non_marketable=a.clone();non_marketable.reference_ask_micro=a.limit_micro+1;
             assert!(!submission_shape(&non_marketable,t));

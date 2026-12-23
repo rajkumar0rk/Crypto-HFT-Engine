@@ -207,7 +207,7 @@ fn fill_stamps(fills:&[demo_reconcile::FillReceipt])->Vec<FillStamp>{
 fn retryable_ioc_zero_fill(e:&demo_reconcile::TerminalReceipt)->bool{
     e.order.filled==0&&matches!(e.order.terminal,crate::leadlag_execution::Terminal::Cancelled)&&
         matches!(e.diagnostics.cancellation_reason.as_deref(),
-            Some("order_size_exceed_available")|Some("order_size_not_available_in_orderbook"))
+            Some("order_size_exceed_available")|Some("order_size_not_available_in_orderbook")|Some("no_match_at_price"))
 }
 const DAY_NS:u64=86_400_000_000_000;
 const IST_NS:u64=19_800_000_000_000;
@@ -367,6 +367,30 @@ impl State{
         self.last_signal_ns=s.observed_ns;
         hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
+    }
+    // One-time recovery for journals written before no_match_at_price was
+    // admitted by the bounded zero-fill retry policy. Only the exact last
+    // strategy-owned, flat, terminal IOC receipt may unlock its one retry.
+    fn migrate_legacy_no_match_retry(&mut self)->bool{
+        if self.owned!=0||self.pending.is_some()||self.ioc_entry_attempts!=1||
+            self.ioc_entry_retry_allowed||self.ioc_entry_side.is_none(){return false}
+        let Some(last)=self.last_terminal.as_ref() else{return false};
+        // last_terminal.order is a TerminalReceipt; its exchange OrderEvidence
+        // is nested one level deeper. Validate the client id stored on that
+        // evidence, not the numeric exchange order id.
+        let receipt=&last["order"];
+        let order=&receipt["order"];
+        let side=match self.ioc_entry_side {Some(Direction::Buy)=>"Buy",Some(Direction::Sell)=>"Sell",None=>return false};
+        let eligible=last["position_lots"].as_i64()==Some(0)&&
+            order["filled"].as_i64()==Some(0)&&order["terminal"]=="Cancelled"&&
+            order["reduce_only"]==false&&order["side"]==side&&
+            u(&order["product_id"])==Some(self.pid)&&
+            u(&order["size"])==Some(self.config.lots as u64)&&
+            order["id"].as_str().is_some_and(|id|id.starts_with("lb-"))&&
+            receipt.pointer("/diagnostics/time_in_force").and_then(Value::as_str)==Some("ioc")&&
+            receipt.pointer("/diagnostics/cancellation_reason").and_then(Value::as_str)==Some("no_match_at_price");
+        if eligible{self.ioc_entry_retry_allowed=true;}
+        eligible
     }
     fn mark_submission_attempted(&mut self,prepared:&Prepared)->R<()>{
         let pending=self.pending.as_mut().ok_or("no pending Live intent to submit")?;
@@ -916,6 +940,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
         let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit_worker(&mut s).await?;s
     };
+    // Persist a narrowly validated recovery of the current pre-fix no-match
+    // IOC state so its single fresh-quote retry is not lost until a Hold re-arm.
+    if s.migrate_legacy_no_match_retry(){store.commit_worker(&mut s).await?;}
     // A Some(false) pending record is a write-ahead intent for which this
     // process never started the POST. It is safe to retire after a crash.
     if s.discard_unsubmitted(){store.commit_worker(&mut s).await?;}
@@ -1431,7 +1458,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let first_signal=signal(t,0);
         let first=s.admit_and_begin(first_signal,t,product).unwrap();
         s.mark_submission_attempted(&first).unwrap();
-        let first_receipt=zero_receipt(&first,123,"order_size_not_available_in_orderbook");
+        let first_receipt=zero_receipt(&first,123,"no_match_at_price");
         s.confirm(&first_receipt,0,true,None,t+1).unwrap();
         assert_eq!(s.ioc_entry_attempts,1);
         assert!(s.ioc_entry_retry_allowed);
@@ -1461,6 +1488,38 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert!(s.admit_and_begin(signal(t+4_000_000,1_500_000),t+4_000_000,product).is_some());
     }
 
+    #[test]fn live_restart_migrates_only_legacy_no_match_entry_retry(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let prepared=s.admit_and_begin(signal,t,product).unwrap();
+        s.mark_submission_attempted(&prepared).unwrap();
+        let response=json!({"success":true,"result":{
+            "id":126,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":prepared.intent.id,
+            "side":"buy","size":1,"unfilled_size":1,"reduce_only":false,"state":"cancelled",
+            "order_type":"limit_order","time_in_force":"ioc","limit_price":prepared.body["limit_price"],
+            "cancellation_reason":"no_match_at_price"
+        }});
+        let receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap();
+        s.confirm(&receipt,0,true,None,t+1).unwrap();
+        assert!(s.ioc_entry_retry_allowed);
+        // Simulate the serialized legacy journal written by the pre-fix binary.
+        s.ioc_entry_retry_allowed=false;
+        let encoded=serde_json::to_vec(&s).unwrap();
+        let mut restored:State=serde_json::from_slice(&encoded).unwrap();
+        assert!(restored.migrate_legacy_no_match_retry());
+        assert!(restored.ioc_entry_retry_allowed);
+        assert!(!restored.migrate_legacy_no_match_retry());
+        let delta=crate::Quote{bid:q.bid+1_000_000,ask:q.ask+1_000_000,exchange_ns:t+2_000_000,received_ns:t+2_000_000,sequence:2,..q};
+        let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+        let fresh=Signal::new(Asset::Btc,binance,delta,t+2_000_000).unwrap();
+        let retry=restored.admit_and_begin(fresh,t+2_000_000,product).unwrap();
+        assert_ne!(prepared.body["limit_price"],retry.body["limit_price"]);
+        restored.mark_submission_attempted(&retry).unwrap();
+        assert_eq!(restored.ioc_entry_attempts,2);
+    }
     #[test]fn live_zero_fill_ioc_does_not_retry_exchange_risk_rejections(){
         let t=1_775_000_000_000_000_000u64;
         let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
