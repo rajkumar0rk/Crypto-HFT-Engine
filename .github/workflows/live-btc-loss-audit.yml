@@ -1,4 +1,4 @@
-name: Live BTC loss audit (read-only) # refresh Live service and exchange state read-only; activation follow-up snapshot 2026-12-18; trade comparison refresh 2026-12-18 11:10 IST; pre-Live-latency-optimization safety snapshot 2026-12-18; post-activation Live read-only verification 2026-12-18 07:14 UTC
+name: Live BTC loss audit (read-only) # pre-asymmetric-IOC-deployment readiness check 2026-12-23; refresh Live service and exchange state read-only; activation follow-up snapshot 2026-12-18; trade comparison refresh 2026-12-18 11:10 IST; pre-Live-latency-optimization safety snapshot 2026-12-18; post-activation Live read-only verification 2026-12-18 07:14 UTC
 on:
   push:
     branches: [main]
