@@ -516,3 +516,5 @@ jobs:
 # Trigger read-only follow-up audit for persistent Live order cancellations, 2026-12-23.
 
 # Read-only diagnostic refresh for guarded Live BTC activation preflight gate, 2026-12-23.
+
+# Read-only targeted order-price audit requested 2026-12-23.
