@@ -43,6 +43,22 @@ jobs:
           status=json.loads(Path(sys.argv[1]).read_text())
           native=Path(sys.argv[2])
           root=native.parent.parent
+          live_status_path=root/"public/live-btc.json"
+          if live_status_path.is_file():
+              live=json.loads(live_status_path.read_text())
+              print("LIVE_OWNER_STATUS",json.dumps({k:live.get(k) for k in (
+                  "state","updated_ms","signal_fresh","orders_enabled","account_preflight_verified",
+                  "live_signal_event_ready","live_signal_event_sequence","live_signal_event_head_sequence",
+                  "live_signal_event_queue_pending","live_signal_event_sequence_gap","owned_lots","pending",
+                  "actual_entries","actual_closed","actual_net_micro","ioc_entry_attempts_in_signal_episode",
+                  "ioc_entry_retry_available","last_cancellation_reason","daily_loss_halted","integrity_halted",
+                  "restart_recovery_verified","verification_failure")},separators=(",",":")))
+              print("LIVE_PENDING_TRACE",json.dumps(live.get("pending_execution_trace"),separators=(",",":")))
+              print("LIVE_ENTRY_TRACE",json.dumps(live.get("entry_execution_trace"),separators=(",",":")))
+              print("LIVE_EXIT_TRACES",json.dumps(live.get("exit_execution_traces"),separators=(",",":")))
+              print("LIVE_LAST_TERMINAL",json.dumps(live.get("last_terminal_order"),separators=(",",":")))
+          else:
+              print("LIVE_OWNER_STATUS_UNAVAILABLE")
           assert status.get("state")=="running"
           age=time.time()*1000-status["updated_ms"]
           assert 0<=age<=10000, f"stale collector status: {age:.0f}ms"
