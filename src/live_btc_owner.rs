@@ -5,7 +5,8 @@ use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
-const LIVE_EVENT_MAX_AGE_NS:u64=100_000_000;
+const LIVE_EVENT_MAX_AGE_NS:u64=crate::leadlag::MAX_AGE_NS;
+const MAX_ENTRY_IOC_ATTEMPTS:u8=3;
 
 fn fresh_paper_snapshot_signal(signal:Option<Signal>,now:u64,publisher_ready:bool)->Option<Signal>{
     if !publisher_ready{return None}
@@ -279,6 +280,35 @@ struct Deferred{
     intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64,
     #[serde(default)] trace:ExecutionTrace,
 }
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+struct SignalDiagnostic{
+    signal_key:u64,signal_observed_ns:u64,evaluated_ns:u64,action_code:u8,decision_code:u8,
+}
+fn signal_action_code(a:crate::leadlag::Action)->u8{match a{
+    crate::leadlag::Action::Hold=>0,crate::leadlag::Action::OpenLong=>1,
+    crate::leadlag::Action::OpenShort=>2,crate::leadlag::Action::CloseLong=>3,
+    crate::leadlag::Action::CloseShort=>4,
+}}
+fn signal_action_label(code:u8)->&'static str{match code{
+    0=>"Hold",1=>"OpenLong",2=>"OpenShort",3=>"CloseLong",4=>"CloseShort",_=>"Unknown",
+}}
+fn signal_decision_label(code:u8)->&'static str{match code{
+    1=>"pending_order_blocks_signal",2=>"duplicate_or_out_of_order_signal",
+    3=>"hold_rearmed_entry_episode",4=>"entry_ioc_retry_budget_exhausted",
+    5=>"entry_direction_changed_waiting_for_hold",6=>"order_prepared_for_submission",
+    10=>"invalid_position_or_pending",11=>"signal_hold",12=>"product_margin_or_initial_stop_rejected",
+    13=>"risk_budget_non_positive",14=>"protective_stop_invalid",
+    15=>"ioc_price_band_or_marketability_rejected",16=>"signal_expired_before_post",
+    17=>"risk_budget_overflow",18=>"initial_protective_stop_missing",
+    _=>"order_planning_rejected",
+}}
+fn plan_decision_code(reason:&str)->u8{match reason{
+    "invalid_position_or_pending"=>10,"signal_hold"=>11,
+    "product_margin_or_initial_stop_rejected"=>12,"risk_budget_non_positive"=>13,
+    "protective_stop_invalid"=>14,"ioc_price_band_or_marketability_rejected"=>15,
+    "signal_expired_before_post"=>16,"risk_budget_overflow"=>17,
+    "initial_protective_stop_missing"=>18,_=>19,
+}}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
     #[serde(default)] config:LiveConfig,
@@ -288,6 +318,7 @@ struct State{
     day:u64,day_start_e8:i128,day_halted:bool,integrity_halted:bool,
     posted_net_e8:Option<i128>,last_trade:Option<Value>,last_terminal:Option<Value>,
     stop_verified:bool,last_signal_ns:u64,
+    #[serde(default)] last_signal_diagnostic:Option<SignalDiagnostic>,
     // Durable reduce-only request observed while an earlier order is unresolved.
     #[serde(default)] exit_requested:bool,
     #[serde(default)] stop_id:Option<u64>,
@@ -314,13 +345,13 @@ impl State{
         if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,last_signal_diagnostic:None,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
             entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![],
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
         self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&
-        self.ioc_entry_attempts<=2&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
+        self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
         self.deferred.iter().all(|d|d.receipt.matches(&d.intent)&&d.receipt.order.filled>0&&d.intent.size>0&&d.intent.size<=self.config.lots&&d.intent.product_id==self.pid&&d.confirmed_ns>=d.started_ns)&&
@@ -358,27 +389,41 @@ impl State{
     fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         self.admit_and_begin_timed(s,now,p,Instant::now(),&mut HotPathMetrics::default())
     }
+    fn note_signal_decision(&mut self,s:Signal,now:u64,action:crate::leadlag::Action,decision_code:u8){
+        self.last_signal_diagnostic=Some(SignalDiagnostic{
+            signal_key:s.trace_key(),signal_observed_ns:s.observed_ns,evaluated_ns:now,
+            action_code:signal_action_code(action),decision_code
+        });
+    }
     fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,hot_path:&mut HotPathMetrics)->Option<Prepared>{
         let risk_started=Instant::now();
-        if self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
         let action=self.config.action(s,self.owned);
+        if self.pending.is_some(){
+            self.note_signal_decision(s,now,action,1);return None
+        }
+        if s.observed_ns<=self.last_signal_ns{
+            self.note_signal_decision(s,now,action,2);return None
+        }
         if self.owned==0&&action==crate::leadlag::Action::Hold{
             // A completed return below the entry threshold rearms the next signal episode.
             self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
             self.last_signal_ns=s.observed_ns;
+            self.note_signal_decision(s,now,action,3);
             return None
         }
-        // Reject exhausted or direction-flipped entry episodes before allocating
-        // an order body. This is the final local admission/risk gate.
+        // Bounded retries are allowed only after independently verified zero-fill
+        // liquidity cancellations. Each retry uses a new Paper quote pair and IOC limit.
         if self.owned==0&&self.ioc_entry_attempts>0{
             let candidate_side=match action{
                 crate::leadlag::Action::OpenLong=>Some(Direction::Buy),
                 crate::leadlag::Action::OpenShort=>Some(Direction::Sell),
                 _=>None,
             };
-            if candidate_side!=self.ioc_entry_side||self.ioc_entry_attempts>=2||!self.ioc_entry_retry_allowed{
-                self.last_signal_ns=s.observed_ns;
-                return None
+            if candidate_side!=self.ioc_entry_side{
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,5);return None
+            }
+            if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||!self.ioc_entry_retry_allowed{
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,4);return None
             }
         }
         let risk_completed=Instant::now();
@@ -389,14 +434,22 @@ impl State{
             preparation_started.duration_since(risk_completed).as_nanos().min(u64::MAX as u128) as u64
         );
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
-        let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config);
+        let prepared=live_btc::plan_config_diagnostic(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config);
         hot_path.order_preparation_ns=Some(elapsed_ns(preparation_started));
         hot_path.risk_to_order_preparation_ns=Some(elapsed_ns(risk_completed));
-        let prepared=prepared?;
+        let prepared=match prepared{
+            Ok(p)=>p,
+            Err(reason)=>{
+                self.last_signal_ns=s.observed_ns;
+                self.note_signal_decision(s,now,action,plan_decision_code(reason));
+                return None
+            }
+        };
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
+        self.note_signal_decision(s,now,action,6);
         hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
     }
@@ -438,11 +491,11 @@ impl State{
                 self.ioc_entry_attempts=0;
                 self.ioc_entry_retry_allowed=false;
             }
-            if self.ioc_entry_attempts>=2||(self.ioc_entry_attempts==1&&!self.ioc_entry_retry_allowed){
+            if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||(self.ioc_entry_attempts>0&&!self.ioc_entry_retry_allowed){
                 return Err("Live entry IOC retry budget exhausted until signal re-arms".into())
             }
             self.ioc_entry_attempts+=1;
-            if self.ioc_entry_attempts>=2{self.ioc_entry_retry_allowed=false;}
+            if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS{self.ioc_entry_retry_allowed=false;}
         }
         pending.submission_attempted=Some(true);Ok(())
     }
@@ -494,7 +547,7 @@ impl State{
             if !intent.reduce_only{
                 // Retry only a verified zero-fill IOC cancelled by insufficient
                 // executable book size. The next attempt uses a newer synchronized quote.
-                self.ioc_entry_retry_allowed=self.ioc_entry_attempts==1&&
+                self.ioc_entry_retry_allowed=self.ioc_entry_attempts<MAX_ENTRY_IOC_ATTEMPTS&&
                     self.ioc_entry_side==Some(intent.side)&&retryable_ioc_zero_fill(e);
             }
         }else{
@@ -913,8 +966,15 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
        "ioc_entry_attempts_in_signal_episode":s.ioc_entry_attempts,
+       "ioc_entry_attempt_limit":MAX_ENTRY_IOC_ATTEMPTS,
+       "last_signal_decision":s.last_signal_diagnostic.map(|d|json!({
+           "signal_id":Signal::trace_id_from_key(Asset::Btc,d.signal_key),
+           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,
+           "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
+           "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
+       })),
        "ioc_entry_retry_available":s.ioc_entry_retry_allowed,
-       "ioc_entry_retry_policy":"one fresh-quote retry after verified zero-fill order-book liquidity cancellation; re-arm after entry gap returns to hold",
+       "ioc_entry_retry_policy":"up to two fresh-quote retries after verified zero-fill liquidity cancellation; re-arm after entry gap returns to hold",
        "last_terminal_order":s.last_terminal.as_ref().and_then(|v|v.get("order")),
        "last_cancellation_reason":s.last_terminal.as_ref().and_then(|v|v.pointer("/order/diagnostics/cancellation_reason")),
        "pending_submission_attempted":s.pending.as_ref().and_then(|p|p.submission_attempted),
@@ -1602,7 +1662,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
-    #[test]fn paper_snapshot_fallback_requires_ready_publisher_and_100ms_freshness(){
+    #[test]fn paper_snapshot_fallback_requires_ready_publisher_and_paper_300ms_freshness(){
         let t=1_775_000_000_000_000_000u64;
         let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:1,ask_size:1,
             exchange_ns:t,received_ns:t,sequence:1};
@@ -1610,6 +1670,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             exchange_ns:t,received_ns:t,sequence:2};
         let signal=Signal::new(Asset::Btc,b,q,t).unwrap();
         assert_eq!(fresh_paper_snapshot_signal(Some(signal),t,true),Some(signal));
+        assert_eq!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS,true),Some(signal));
         assert!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS+1,true).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t,false).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t-1,true).is_none());
@@ -1634,7 +1695,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert_eq!(report["stages"]["post_serialization"]["p99_upper_ns"],31);
         assert_eq!(report["stages"]["publisher_to_post_invocation"]["p50_upper_ns"],serde_json::Value::Null);
     }
-    #[test]fn live_zero_fill_ioc_allows_one_fresh_quote_retry_then_requires_rearm(){
+    #[test]fn live_zero_fill_ioc_allows_two_fresh_quote_retries_then_requires_rearm(){
         let t=1_775_000_000_000_000_000u64;
         let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
         let q=|at:u64,shift:i64|crate::Quote{bid:50_000_000_000+shift,ask:50_001_000_000+shift,
@@ -1671,15 +1732,25 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let second_receipt=zero_receipt(&second,124,"order_size_not_available_in_orderbook");
         s.confirm(&second_receipt,0,true,None,t+1_000_001).unwrap();
         assert_eq!(s.ioc_entry_attempts,2);
+        assert!(s.ioc_entry_retry_allowed);
+
+        // A second bounded retry uses another fresh Paper quote pair.
+        let third_signal=signal(t+2_000_000,1_000_000);
+        let third=s.admit_and_begin(third_signal,t+2_000_000,product).unwrap();
+        assert_ne!(second.body["limit_price"],third.body["limit_price"]);
+        s.mark_submission_attempted(&third).unwrap();
+        let third_receipt=zero_receipt(&third,125,"no_match_at_price");
+        s.confirm(&third_receipt,0,true,None,t+2_000_001).unwrap();
+        assert_eq!(s.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
         assert!(!s.ioc_entry_retry_allowed);
 
-        // A third quote in the same entry episode and an immediate direction flip are blocked.
-        assert!(s.admit_and_begin(signal(t+2_000_000,1_000_000),t+2_000_000,product).is_none());
-        let flip_delta=q(t+2_500_000,0);
+        // Further zero-fill orders and direction flips are blocked until a genuine Hold.
+        assert!(s.admit_and_begin(signal(t+2_500_000,1_500_000),t+2_500_000,product).is_none());
+        let flip_delta=q(t+2_750_000,0);
         let flip_binance=crate::Quote{bid:flip_delta.bid-150_000_000,ask:flip_delta.ask-150_000_000,..flip_delta};
-        let flip=Signal::new(Asset::Btc,flip_binance,flip_delta,t+2_500_000).unwrap();
-        assert!(s.admit_and_begin(flip,t+2_500_000,product).is_none());
-        assert_eq!(s.ioc_entry_attempts,2);
+        let flip=Signal::new(Asset::Btc,flip_binance,flip_delta,t+2_750_000).unwrap();
+        assert!(s.admit_and_begin(flip,t+2_750_000,product).is_none());
+        assert_eq!(s.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
 
         // The strategy must observe a genuine Hold before the entry episode rearms.
         assert!(s.admit_and_begin(Signal::new(Asset::Btc,q(t+3_000_000,1_000_000),q(t+3_000_000,1_000_000),t+3_000_000).unwrap(),
