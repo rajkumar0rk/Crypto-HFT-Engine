@@ -1527,6 +1527,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
         }
+        if startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!live_event_initialized&&state=="waiting_for_signal"{
+            state="waiting_for_paper_signal_publisher";
+        }
         // Evaluate the owned-position exit rule on every owner-loop turn,
         // including while POST or terminal/position verification is in flight.
         if last_status.elapsed()>=Duration::from_secs(1){
@@ -1562,7 +1565,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
             v["verification_failure"]=json!(verification_failure);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none());
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&live_event_initialized&&!signal_event_gap);
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             if status_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=status_task.take().unwrap();
