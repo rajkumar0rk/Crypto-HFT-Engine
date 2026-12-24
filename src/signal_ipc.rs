@@ -99,7 +99,10 @@ impl Default for Latest{
 impl Latest{
     fn accept(&mut self,p:Packet,now:u64)->bool{
         if p.sent_ns==0||p.sent_ns>now||now-p.sent_ns>HEARTBEAT_NS{return false}
-        if self.live_event_epoch!=0&&p.live_event_epoch!=0&&p.live_event_epoch<self.live_event_epoch{return false}
+        // Once an event-capable Paper publisher is observed, never downgrade
+        // to a legacy latest-value-only publisher after a rollback/restart.
+        if self.live_event_epoch!=0&&p.live_event_epoch==0{return false}
+        if self.live_event_epoch!=0&&p.live_event_epoch<self.live_event_epoch{return false}
         match p.payload{
             Payload::Production(s)=>{
                 let mut accepted=false;
@@ -286,6 +289,22 @@ impl Drop for Receiver{fn drop(&mut self){self.task.abort();let _=fs::remove_fil
         assert_eq!(second.signal.unwrap().trace_id(),hold.trace_id());
         assert!(matches!(latest.live_event_after(2),Ok(None)));
         drop(rx);fs::remove_dir_all(d).unwrap();
+    }
+    #[test]fn legacy_publisher_cannot_downgrade_a_ready_paper_event_channel(){
+        let t=10_000_000_000u64;
+        let q=crate::Quote{bid:100,ask:101,bid_size:1,ask_size:1,exchange_ns:t,received_ns:t,sequence:1};
+        let signal=Signal::new(Asset::Btc,q,q,t).unwrap();
+        let mut latest=Latest::default();
+        let event=PublishedLiveEvent{sequence:1,published_ns:t,signal:Some(signal)};
+        let paper_packet=Packet{sent_ns:t,payload:Payload::Production([Some(signal),None]),live_event_epoch:7,
+            live_event_sequence:1,live_event_base_sequence:0,live_events:vec![event]};
+        assert!(latest.accept(paper_packet,t+1));
+        let legacy_packet=Packet{sent_ns:t+2,payload:Payload::Production([Some(signal),None]),
+            live_event_epoch:0,live_event_sequence:0,live_event_base_sequence:0,live_events:Vec::new()};
+        assert!(!latest.accept(legacy_packet,t+3));
+        assert_eq!(latest.live_event_epoch(),7);
+        assert_eq!(latest.live_event_head_sequence(),1);
+        assert!(latest.live_event_after(1).unwrap().is_none());
     }
     #[test]fn live_event_sequence_gap_is_reported_instead_of_silently_skipped(){
         let t=10_000_000_000;
