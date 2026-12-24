@@ -1,5 +1,10 @@
 name: Deploy real-time signal IPC publishers
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/collector-signal-ipc.yml'
+      - 'deploy/vps/collector-signal-ipc.sh'
   workflow_run:
     workflows: ["Activate current BTC Live build with guarded preflight"]
     types: [completed]
@@ -12,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   snapshot:
-    if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-22.04
     env:
       SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
