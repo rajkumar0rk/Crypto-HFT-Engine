@@ -1,15 +1,9 @@
 name: Deploy real-time signal IPC publishers
 on:
-  push:
+  workflow_run:
+    workflows: ["Activate current BTC build with guarded preflight"]
+    types: [completed]
     branches: [main]
-    paths:
-      - '.github/workflows/collector-signal-ipc.yml'
-      - 'src/continuous.rs'
-      - 'src/leadlag.rs'
-      - 'src/leadlag_native_paper.rs'
-      - 'src/leadlag_runtime.rs'
-      - 'src/signal_ipc.rs'
-      - 'deploy/vps/collector-signal-ipc.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,10 +12,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   snapshot:
+    if: ${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-22.04
+    env:
+      SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: dtolnay/rust-toolchain@1.88.0
       - name: Test and build checkpoint-only collector
         run: |
@@ -50,4 +49,4 @@ jobs:
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading && test -f "$HOME/.local/share/crypto-hft-engine/data/native-paper/active"'
           scp "${opts[@]}" collector.tar.gz "$VPS_USER@$VPS_HOST:.hft-checkpoint-only-$GITHUB_RUN_ID.tar.gz"
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $GITHUB_SHA" < deploy/vps/collector-signal-ipc.sh
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID $SOURCE_COMMIT" < deploy/vps/collector-signal-ipc.sh
