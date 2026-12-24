@@ -988,7 +988,7 @@ fn prior_status_proves_gap_only(path:&Path,now_ns:u64)->bool{
     let Ok(doc)=File::open(path).and_then(|f|serde_json::from_reader::<_,Value>(f).map_err(std::io::Error::other))else{return false};
     let now_ms=now_ns/1_000_000;
     let Some(updated)=doc["updated_ms"].as_u64()else{return false};
-    if updated>now_ms||now_ms-updated>10_000{return false}
+    if updated>now_ms||now_ms-updated>60_000{return false}
     let seq=doc["live_signal_event_sequence"].as_u64();
     let head=doc["live_signal_event_head_sequence"].as_u64();
     doc["mode"]=="live_btc_execution"&&doc["state"]=="integrity_halted"&&
