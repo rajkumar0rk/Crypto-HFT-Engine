@@ -1,10 +1,10 @@
 name: Activate current BTC Live build with guarded preflight
 # Activation run includes the bounded no_match_at_price retry and asymmetric 5 bp (0.05%) adverse IOC limits.
 on:
-  push:
+  workflow_run:
+    workflows: ["Deploy real-time signal IPC publishers"]
+    types: [completed]
     branches: [main]
-    paths: ['.github/workflows/live-btc-activate-current.yml', 'src/live_btc.rs']
-  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -12,10 +12,15 @@ concurrency:
   cancel-in-progress: false
 jobs:
   activate:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
     runs-on: ubuntu-22.04
+    env:
+      SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
       - uses: dtolnay/rust-toolchain@1.88.0
       - name: Test and build the production Live BTC owner
         run: |
@@ -24,7 +29,7 @@ jobs:
           cargo build --release --features live-orders --bin live-btc-execution
           mkdir package
           install -m 0600 target/release/live-btc-execution package/live-btc-execution
-          printf '%s\n' "$GITHUB_SHA" > package/COMMIT
+          printf '%s\n' "$SOURCE_COMMIT" > package/COMMIT
           (cd package && sha256sum live-btc-execution COMMIT > SHA256SUMS)
           tar -czf live-btc-current.tar.gz -C package .
       - name: Guarded deployment to the existing Live BTC owner
@@ -48,7 +53,7 @@ jobs:
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
           scp "${opts[@]}" live-btc-current.tar.gz "$VPS_USER@$VPS_HOST:.hft-live-btc-current-$GITHUB_RUN_ID.tar.gz"
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" <<'REMOTE'
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $SOURCE_COMMIT $GITHUB_RUN_ID" <<'REMOTE'
           set -euo pipefail
           umask 077
           commit="$1"; run="$2"
@@ -236,6 +241,9 @@ jobs:
               assert s.get("account_preflight_verified") is True
               assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
               assert s.get("order_pool_warmed") is True and s.get("signal_fresh") is True
+              assert s.get("live_signal_event_ready") is True
+              assert s.get("live_signal_event_head_sequence",0)>=1
+              assert s.get("live_signal_event_sequence_gap") is False
               assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
               p=s.get("execution_latency_percentiles",{})
               print("POST_RESTART_STATE="+str(s.get("state")))
