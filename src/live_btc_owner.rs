@@ -389,27 +389,41 @@ impl State{
     fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
         self.admit_and_begin_timed(s,now,p,Instant::now(),&mut HotPathMetrics::default())
     }
+    fn note_signal_decision(&mut self,s:Signal,now:u64,action:crate::leadlag::Action,decision_code:u8){
+        self.last_signal_diagnostic=Some(SignalDiagnostic{
+            signal_key:s.trace_key(),signal_observed_ns:s.observed_ns,evaluated_ns:now,
+            action_code:signal_action_code(action),decision_code
+        });
+    }
     fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,hot_path:&mut HotPathMetrics)->Option<Prepared>{
         let risk_started=Instant::now();
-        if self.pending.is_some()||s.observed_ns<=self.last_signal_ns{return None}
         let action=self.config.action(s,self.owned);
+        if self.pending.is_some(){
+            self.note_signal_decision(s,now,action,1);return None
+        }
+        if s.observed_ns<=self.last_signal_ns{
+            self.note_signal_decision(s,now,action,2);return None
+        }
         if self.owned==0&&action==crate::leadlag::Action::Hold{
             // A completed return below the entry threshold rearms the next signal episode.
             self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
             self.last_signal_ns=s.observed_ns;
+            self.note_signal_decision(s,now,action,3);
             return None
         }
-        // Reject exhausted or direction-flipped entry episodes before allocating
-        // an order body. This is the final local admission/risk gate.
+        // Bounded retries are allowed only after independently verified zero-fill
+        // liquidity cancellations. Each retry uses a new Paper quote pair and IOC limit.
         if self.owned==0&&self.ioc_entry_attempts>0{
             let candidate_side=match action{
                 crate::leadlag::Action::OpenLong=>Some(Direction::Buy),
                 crate::leadlag::Action::OpenShort=>Some(Direction::Sell),
                 _=>None,
             };
-            if candidate_side!=self.ioc_entry_side||self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||!self.ioc_entry_retry_allowed{
-                self.last_signal_ns=s.observed_ns;
-                return None
+            if candidate_side!=self.ioc_entry_side{
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,5);return None
+            }
+            if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||!self.ioc_entry_retry_allowed{
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,4);return None
             }
         }
         let risk_completed=Instant::now();
@@ -420,14 +434,22 @@ impl State{
             preparation_started.duration_since(risk_completed).as_nanos().min(u64::MAX as u128) as u64
         );
         let id=format!("lb-{:016x}",self.seq.checked_add(1)?);
-        let prepared=live_btc::plan_config(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config);
+        let prepared=live_btc::plan_config_diagnostic(p,s,now,self.config.capital_micro,self.owned,false,&id,self.config);
         hot_path.order_preparation_ns=Some(elapsed_ns(preparation_started));
         hot_path.risk_to_order_preparation_ns=Some(elapsed_ns(risk_completed));
-        let prepared=prepared?;
+        let prepared=match prepared{
+            Ok(p)=>p,
+            Err(reason)=>{
+                self.last_signal_ns=s.observed_ns;
+                self.note_signal_decision(s,now,action,plan_decision_code(reason));
+                return None
+            }
+        };
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
+        self.note_signal_decision(s,now,action,6);
         hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
     }
