@@ -5,7 +5,8 @@ use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
-const LIVE_EVENT_MAX_AGE_NS:u64=100_000_000;
+const LIVE_EVENT_MAX_AGE_NS:u64=crate::leadlag::MAX_AGE_NS;
+const MAX_ENTRY_IOC_ATTEMPTS:u8=3;
 
 fn fresh_paper_snapshot_signal(signal:Option<Signal>,now:u64,publisher_ready:bool)->Option<Signal>{
     if !publisher_ready{return None}
@@ -320,7 +321,7 @@ impl State{
     }
     fn valid(&self)->bool{
         self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&
-        self.ioc_entry_attempts<=2&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
+        self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
         self.deferred.iter().all(|d|d.receipt.matches(&d.intent)&&d.receipt.order.filled>0&&d.intent.size>0&&d.intent.size<=self.config.lots&&d.intent.product_id==self.pid&&d.confirmed_ns>=d.started_ns)&&
@@ -376,7 +377,7 @@ impl State{
                 crate::leadlag::Action::OpenShort=>Some(Direction::Sell),
                 _=>None,
             };
-            if candidate_side!=self.ioc_entry_side||self.ioc_entry_attempts>=2||!self.ioc_entry_retry_allowed{
+            if candidate_side!=self.ioc_entry_side||self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||!self.ioc_entry_retry_allowed{
                 self.last_signal_ns=s.observed_ns;
                 return None
             }
@@ -438,11 +439,11 @@ impl State{
                 self.ioc_entry_attempts=0;
                 self.ioc_entry_retry_allowed=false;
             }
-            if self.ioc_entry_attempts>=2||(self.ioc_entry_attempts==1&&!self.ioc_entry_retry_allowed){
+            if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||(self.ioc_entry_attempts>0&&!self.ioc_entry_retry_allowed){
                 return Err("Live entry IOC retry budget exhausted until signal re-arms".into())
             }
             self.ioc_entry_attempts+=1;
-            if self.ioc_entry_attempts>=2{self.ioc_entry_retry_allowed=false;}
+            if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS{self.ioc_entry_retry_allowed=false;}
         }
         pending.submission_attempted=Some(true);Ok(())
     }
@@ -494,7 +495,7 @@ impl State{
             if !intent.reduce_only{
                 // Retry only a verified zero-fill IOC cancelled by insufficient
                 // executable book size. The next attempt uses a newer synchronized quote.
-                self.ioc_entry_retry_allowed=self.ioc_entry_attempts==1&&
+                self.ioc_entry_retry_allowed=self.ioc_entry_attempts<MAX_ENTRY_IOC_ATTEMPTS&&
                     self.ioc_entry_side==Some(intent.side)&&retryable_ioc_zero_fill(e);
             }
         }else{
@@ -914,7 +915,7 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
        "ioc_entry_attempts_in_signal_episode":s.ioc_entry_attempts,
        "ioc_entry_retry_available":s.ioc_entry_retry_allowed,
-       "ioc_entry_retry_policy":"one fresh-quote retry after verified zero-fill order-book liquidity cancellation; re-arm after entry gap returns to hold",
+       "ioc_entry_retry_policy":"up to two fresh-quote retries after verified zero-fill liquidity cancellation; re-arm after entry gap returns to hold",
        "last_terminal_order":s.last_terminal.as_ref().and_then(|v|v.get("order")),
        "last_cancellation_reason":s.last_terminal.as_ref().and_then(|v|v.pointer("/order/diagnostics/cancellation_reason")),
        "pending_submission_attempted":s.pending.as_ref().and_then(|p|p.submission_attempted),
@@ -1634,7 +1635,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert_eq!(report["stages"]["post_serialization"]["p99_upper_ns"],31);
         assert_eq!(report["stages"]["publisher_to_post_invocation"]["p50_upper_ns"],serde_json::Value::Null);
     }
-    #[test]fn live_zero_fill_ioc_allows_one_fresh_quote_retry_then_requires_rearm(){
+    #[test]fn live_zero_fill_ioc_allows_two_fresh_quote_retries_then_requires_rearm(){
         let t=1_775_000_000_000_000_000u64;
         let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
         let q=|at:u64,shift:i64|crate::Quote{bid:50_000_000_000+shift,ask:50_001_000_000+shift,
@@ -1671,15 +1672,25 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let second_receipt=zero_receipt(&second,124,"order_size_not_available_in_orderbook");
         s.confirm(&second_receipt,0,true,None,t+1_000_001).unwrap();
         assert_eq!(s.ioc_entry_attempts,2);
+        assert!(s.ioc_entry_retry_allowed);
+
+        // A second bounded retry uses another fresh Paper quote pair.
+        let third_signal=signal(t+2_000_000,1_000_000);
+        let third=s.admit_and_begin(third_signal,t+2_000_000,product).unwrap();
+        assert_ne!(second.body["limit_price"],third.body["limit_price"]);
+        s.mark_submission_attempted(&third).unwrap();
+        let third_receipt=zero_receipt(&third,125,"no_match_at_price");
+        s.confirm(&third_receipt,0,true,None,t+2_000_001).unwrap();
+        assert_eq!(s.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
         assert!(!s.ioc_entry_retry_allowed);
 
-        // A third quote in the same entry episode and an immediate direction flip are blocked.
-        assert!(s.admit_and_begin(signal(t+2_000_000,1_000_000),t+2_000_000,product).is_none());
-        let flip_delta=q(t+2_500_000,0);
+        // Further zero-fill orders and direction flips are blocked until a genuine Hold.
+        assert!(s.admit_and_begin(signal(t+2_500_000,1_500_000),t+2_500_000,product).is_none());
+        let flip_delta=q(t+2_750_000,0);
         let flip_binance=crate::Quote{bid:flip_delta.bid-150_000_000,ask:flip_delta.ask-150_000_000,..flip_delta};
-        let flip=Signal::new(Asset::Btc,flip_binance,flip_delta,t+2_500_000).unwrap();
-        assert!(s.admit_and_begin(flip,t+2_500_000,product).is_none());
-        assert_eq!(s.ioc_entry_attempts,2);
+        let flip=Signal::new(Asset::Btc,flip_binance,flip_delta,t+2_750_000).unwrap();
+        assert!(s.admit_and_begin(flip,t+2_750_000,product).is_none());
+        assert_eq!(s.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
 
         // The strategy must observe a genuine Hold before the entry episode rearms.
         assert!(s.admit_and_begin(Signal::new(Asset::Btc,q(t+3_000_000,1_000_000),q(t+3_000_000,1_000_000),t+3_000_000).unwrap(),
