@@ -238,11 +238,12 @@ impl Observer{
         if let Some((asset,v,q))=decode_l1(source,bytes,received){
             let i=if asset==Asset::Btc{0}else{1};
             self.updates[i]+=1;
-            let d=self.engine.update(asset,v,Some(q),now,None,None);
             let signal=if asset==Asset::Btc{
                 self.shadow.on_quote(asset,v,q,now);
                 self.shadow.paper_signal(asset,now)
-            }else{d.map(|d|d.signal)};
+            }else{
+                self.engine.update(asset,v,Some(q),now,None,None).map(|d|d.signal)
+            };
             self.last[i]=signal;
             self.valid_pairs[i]+=u64::from(signal.is_some());
         }else{
