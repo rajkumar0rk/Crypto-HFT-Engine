@@ -84,11 +84,17 @@ impl Publisher{
         self.last_demo=valid;self.publish(Payload::Demo(d),now,changed,false);
     }
 }
-#[derive(Clone,Copy,Default,Debug)]
+#[derive(Clone,Copy,Debug)]
 pub struct Latest{
     production:[Option<Signal>;2],demo:[Option<DemoQuote>;2],prod_ns:u64,demo_ns:u64,prod_rx_ns:u64,demo_rx_ns:u64,
     live_event_epoch:u64,live_event_base_sequence:u64,live_event_head_sequence:u64,
     live_events:[Option<LiveSignalEvent>;LIVE_EVENT_CAP],
+}
+impl Default for Latest{
+    fn default()->Self{
+        Self{production:[None;2],demo:[None;2],prod_ns:0,demo_ns:0,prod_rx_ns:0,demo_rx_ns:0,
+            live_event_epoch:0,live_event_base_sequence:0,live_event_head_sequence:0,live_events:[None;LIVE_EVENT_CAP]}
+    }
 }
 impl Latest{
     fn accept(&mut self,p:Packet,now:u64)->bool{
