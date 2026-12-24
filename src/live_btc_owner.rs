@@ -353,7 +353,7 @@ impl State{
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
-        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.signal_gap_recovery_checks<=3&&
+        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
         self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
@@ -381,7 +381,7 @@ impl State{
         if self.signal_gap_recovery_checks>=3{self.signal_gap_recovery_required=false;}
         true
     }
-    fn can_change_config(&self)->bool{self.owned==0&&self.pending.is_none()&&self.deferred.is_empty()&&self.entry.is_none()&&self.exit_legs.is_empty()&&self.posted_net_e8.is_some()&&!self.integrity_halted}
+    fn can_change_config(&self)->bool{self.owned==0&&self.pending.is_none()&&self.deferred.is_empty()&&self.entry.is_none()&&self.exit_legs.is_empty()&&self.posted_net_e8.is_some()&&!self.integrity_halted&&!self.signal_gap_recovery_required}
     fn change_config(&mut self,c:LiveConfig)->R<()>{
         if !c.valid()||!self.can_change_config(){return Err("configuration change requires a reconciled flat journal".into())}
         self.config=c;
@@ -998,7 +998,7 @@ fn prior_status_proves_gap_only(path:&Path,now_ns:u64)->bool{
         doc["live_signal_event_ready"]==true&&doc["live_signal_event_sequence_gap"]==false&&
         doc["live_signal_event_queue_pending"]==false&&seq.is_some()&&seq==head&&head.unwrap_or(0)>0&&
         doc["owned_lots"].as_i64()==Some(0)&&doc["pending"]==false&&
-        doc["deferred_accounting"].as_u64()==Some(0)&&doc["daily_loss_halted"]==false&&
+        doc["deferred_accounting"].as_u64()==Some(0)&&doc["actual_net_micro"].as_i64().is_some()&&doc["daily_loss_halted"]==false&&
         doc["post_submission_in_flight"]==false&&doc["intent_persistence_in_flight"]==false&&
         doc["post_verification_in_flight"]==false
 }
