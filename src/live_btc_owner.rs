@@ -1662,7 +1662,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
-    #[test]fn paper_snapshot_fallback_requires_ready_publisher_and_100ms_freshness(){
+    #[test]fn paper_snapshot_fallback_requires_ready_publisher_and_paper_300ms_freshness(){
         let t=1_775_000_000_000_000_000u64;
         let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:1,ask_size:1,
             exchange_ns:t,received_ns:t,sequence:1};
@@ -1670,6 +1670,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             exchange_ns:t,received_ns:t,sequence:2};
         let signal=Signal::new(Asset::Btc,b,q,t).unwrap();
         assert_eq!(fresh_paper_snapshot_signal(Some(signal),t,true),Some(signal));
+        assert_eq!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS,true),Some(signal));
         assert!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS+1,true).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t,false).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t-1,true).is_none());
