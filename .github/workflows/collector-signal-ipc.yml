@@ -1,7 +1,7 @@
 name: Deploy real-time signal IPC publishers
 on:
   workflow_run:
-    workflows: ["Activate current BTC build with guarded preflight"]
+    workflows: ["Activate current BTC Live build with guarded preflight"]
     types: [completed]
     branches: [main]
   workflow_dispatch:
