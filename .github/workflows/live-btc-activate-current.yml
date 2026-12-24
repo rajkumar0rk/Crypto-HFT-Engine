@@ -292,6 +292,8 @@ jobs:
               print("POST_RESTART_ORDERS_ENABLED="+str(s.get("orders_enabled")))
               print("POST_RESTART_PENDING="+str(s.get("pending")))
               print("POST_RESTART_OWNED_LOTS="+str(s.get("owned_lots")))
+              print("POST_RESTART_SIGNAL_GAP_RECOVERY_REQUIRED="+str(s.get("signal_gap_recovery_required")))
+              print("POST_RESTART_SIGNAL_GAP_RECOVERY_CHECKS="+str(s.get("signal_gap_recovery_checks")))
               print("POST_RESTART_SNAPSHOT_AGE_MS="+str(round(age)))
               print("LIVE_POST_SAMPLE_COUNT="+str(p.get("sample_count",0)))
               print("LIVE_POST_LATENCY_PERCENTILES="+json.dumps(p.get("stages",{}),separators=(",",":")))
