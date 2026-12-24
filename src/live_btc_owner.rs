@@ -7,6 +7,13 @@ use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const LIVE_EVENT_MAX_AGE_NS:u64=100_000_000;
 
+fn fresh_paper_snapshot_signal(signal:Option<Signal>,now:u64,publisher_ready:bool)->Option<Signal>{
+    if !publisher_ready{return None}
+    let signal=signal?;
+    if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
+    Signal::new(signal.asset,signal.binance,signal.delta,now)
+}
+
 #[derive(Clone,Copy,Default)]
 struct HotPathMetrics{
     signal_age_ns:Option<u64>,
@@ -1015,8 +1022,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let now=journal::utc_ns()?;
         let latest=*events.borrow_and_update();
         let sig=latest.signals(now)[0];
-        // New entries require a fresh sequenced event from the Paper signal path.
-        // The latest snapshot remains available for current-quote and exit monitoring.
+        // Latest quotes are from the Paper Runtime. Permit them only after the
+        // sequenced Paper publisher is identified and the signal is <=100ms old.
         let mut admission_signal=None;
         let mut admission_ipc_timestamps=None;
         let mut event_queue_pending=false;
@@ -1030,20 +1037,25 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             live_event_cursor=latest.live_event_base_sequence();
         }
         if live_event_initialized{
+            admission_signal=fresh_paper_snapshot_signal(sig,now,true);
+            admission_ipc_timestamps=admission_signal.and_then(|_|latest.production_timestamps_ns());
             match latest.live_event_after(live_event_cursor){
                 Ok(Some(event))=>{
                     live_event_cursor=event.sequence;
-                    admission_signal=event.signal.and_then(|signal|{
-                        if now.saturating_sub(signal.observed_ns)>LIVE_EVENT_MAX_AGE_NS{return None}
+                    if let Some(signal)=event.signal.and_then(|signal|{
+                        if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
                         Signal::new(signal.asset,signal.binance,signal.delta,now)
-                    });
-                    admission_ipc_timestamps=Some((event.published_ns,event.received_ns));
+                    }){
+                        admission_signal=Some(signal);
+                        admission_ipc_timestamps=Some((event.published_ns,event.received_ns));
+                    }
                     event_queue_pending=latest.has_live_event_after(live_event_cursor);
                 }
                 Ok(None)=>{}
                 Err(())=>{
                     live_event_cursor=latest.live_event_head_sequence();
                     admission_signal=None;
+                    admission_ipc_timestamps=None;
                     event_queue_pending=false;
                     signal_event_gap=true;
                 }
@@ -1581,6 +1593,18 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn paper_snapshot_fallback_requires_ready_publisher_and_100ms_freshness(){
+        let t=1_775_000_000_000_000_000u64;
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:1,ask_size:1,
+            exchange_ns:t,received_ns:t,sequence:1};
+        let b=crate::Quote{bid:50_113_000_000,ask:50_114_000_000,bid_size:1,ask_size:1,
+            exchange_ns:t,received_ns:t,sequence:2};
+        let signal=Signal::new(Asset::Btc,b,q,t).unwrap();
+        assert_eq!(fresh_paper_snapshot_signal(Some(signal),t,true),Some(signal));
+        assert!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS+1,true).is_none());
+        assert!(fresh_paper_snapshot_signal(Some(signal),t,false).is_none());
+        assert!(fresh_paper_snapshot_signal(Some(signal),t-1,true).is_none());
+    }
     #[test]fn hot_path_distribution_records_only_post_invocations_with_bounded_percentiles(){
         let mut h=HotPathDistribution::default();
         let sample=HotPathMetrics{
