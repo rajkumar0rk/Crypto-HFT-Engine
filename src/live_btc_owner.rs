@@ -1015,8 +1015,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let now=journal::utc_ns()?;
         let latest=*events.borrow_and_update();
         let sig=latest.signals(now)[0];
-        let mut admission_signal=sig;
-        let mut admission_ipc_timestamps=latest.production_timestamps_ns();
+        // New entries require a fresh sequenced event from the Paper signal path.
+        // The latest snapshot remains available for current-quote and exit monitoring.
+        let mut admission_signal=None;
+        let mut admission_ipc_timestamps=None;
         let mut event_queue_pending=false;
         let mut signal_event_gap=false;
         if latest.live_event_epoch()!=0&&(!live_event_initialized||latest.live_event_epoch()!=live_event_epoch){
@@ -1533,6 +1535,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
             v["execution_latency"]=hot_path.report();
             v["execution_latency_percentiles"]=hot_path_distribution.report();
+            v["live_signal_event_ready"]=json!(live_event_initialized&&!signal_event_gap);
             v["live_signal_event_epoch"]=json!(live_event_epoch);
             v["live_signal_event_sequence"]=json!(live_event_cursor);
             v["live_signal_event_head_sequence"]=json!(latest.live_event_head_sequence());
