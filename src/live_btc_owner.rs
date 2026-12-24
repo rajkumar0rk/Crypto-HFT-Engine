@@ -1019,11 +1019,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let mut admission_ipc_timestamps=latest.production_timestamps_ns();
         let mut event_queue_pending=false;
         let mut signal_event_gap=false;
-        if !live_event_initialized||latest.live_event_epoch()!=live_event_epoch{
+        if latest.live_event_epoch()!=0&&(!live_event_initialized||latest.live_event_epoch()!=live_event_epoch){
             live_event_initialized=true;
             live_event_epoch=latest.live_event_epoch();
-            live_event_cursor=latest.live_event_head_sequence();
-        }else{
+            // Replay the publisher's retained window on first attach/restart.
+            // Signal age and the durable last_signal_ns guard prevent stale or
+            // already-admitted events from creating another Live order.
+            live_event_cursor=latest.live_event_base_sequence();
+        }
+        if live_event_initialized{
             match latest.live_event_after(live_event_cursor){
                 Ok(Some(event))=>{
                     live_event_cursor=event.sequence;
