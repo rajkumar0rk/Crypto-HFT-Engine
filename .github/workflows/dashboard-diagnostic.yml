@@ -200,7 +200,7 @@ jobs:
               x=float(v)/(1e9 if ns else 1)
               return datetime.fromtimestamp(x,ist).isoformat(timespec="seconds")
           data=root/"data"
-          dirs=[data/"native-paper",*(data/f"native-paper-{g}" for g in (1250,1667,2222))]
+          dirs=[data/"native-paper-live-1667",data/"native-paper",*(data/f"native-paper-{g}" for g in (1250,1667,2222))]
           for d in dirs:
               if not d.is_dir():
                   print("NATIVE_LANE_MISSING",str(d.relative_to(root)),flush=True);continue
