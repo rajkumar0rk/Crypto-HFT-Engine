@@ -53,7 +53,7 @@ jobs:
                   "actual_entries","actual_closed","actual_net_micro","ioc_entry_attempts_in_signal_episode",
                   "ioc_entry_attempt_limit","ioc_entry_retry_available","last_signal_decision",
                   "last_cancellation_reason","daily_loss_halted","integrity_halted",
-                  "restart_recovery_verified","verification_failure")},separators=(",",":")))
+                  "restart_recovery_verified","restart_recovery_checks","verification_failure")},separators=(",",":")))
               print("LIVE_PENDING_TRACE",json.dumps(live.get("pending_execution_trace"),separators=(",",":")))
               print("LIVE_ENTRY_TRACE",json.dumps(live.get("entry_execution_trace"),separators=(",",":")))
               print("LIVE_EXIT_TRACES",json.dumps(live.get("exit_execution_traces"),separators=(",",":")))
