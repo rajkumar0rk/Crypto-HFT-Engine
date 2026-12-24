@@ -30,7 +30,7 @@ jobs:
           bash -n deploy/vps/collector-signal-ipc.sh
           mkdir -m 0700 package
           install -m 0600 target/release/crypto-hft-engine package/crypto-hft-engine
-          printf '%s\\n' "$SOURCE_COMMIT" > package/COMMIT
+          printf '%s\n' "$SOURCE_COMMIT" > package/COMMIT
           (cd package && sha256sum crypto-hft-engine COMMIT > SHA256SUMS)
           tar -czf collector.tar.gz -C package .
       - name: Cut over collector without changing Demo service or deleting history
