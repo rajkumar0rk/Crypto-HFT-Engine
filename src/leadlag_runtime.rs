@@ -26,19 +26,6 @@ impl Runtime{
     pub fn market(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence)->Option<Trade>{
         self.market_with_rules(a,v,q,now,p,None)
     }
-    /// Apply the exact synchronized signal produced by the collector observer.
-    /// The runtime still updates its local quote cache for paper fill pricing,
-    /// but it does not independently reconstruct a second signal pair.
-    pub(crate) fn market_percent_with_signal(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence,gap_ppm:u32,canonical:Option<Signal>)->Option<Trade>{
-        if !matches!(v,Venue::Delta|Venue::Binance){return None}
-        let i=idx(a);
-        let _=self.shared.update(a,v,q,now,self.paper[i].position.as_ref().map(|p|p.side),self.demo[i].position());
-        let signal=canonical.filter(|s|s.asset==a&&Signal::new(a,s.binance,s.delta,now).is_some());
-        self.signal[i]=signal.map(|s|(s,s.evaluate()));
-        let action=signal.map(|s|s.evaluate_percent_paper(gap_ppm).for_position(self.paper[i].position.as_ref().map(|p|p.side))).unwrap_or(Action::Hold);
-        let (signal_key,signal_ns)=signal.map(|s|(s.trace_key(),s.observed_ns)).unwrap_or_default();
-        self.paper[i].step_action_traced(a,now,action,self.shared.quote(a,Venue::Delta,now),p.terms,p.funding,p.mark,signal_key,signal_ns)
-    }
     pub(crate) fn market_percent(&mut self,a:Asset,v:Venue,q:Option<Quote>,now:u64,p:PaperEvidence,gap_ppm:u32)->Option<Trade>{
         self.market_with_rules(a,v,q,now,p,Some(gap_ppm))
     }
@@ -135,21 +122,6 @@ impl Runtime{
     fn demo(t:u64,position_lots:i32)->DemoEvidence{DemoEvidence{product:Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},
         quote:DemoQuote{quote:q(50_000_000_000,50_001_000_000,t),mark_micro:50_000_000_000,mark_at:t},account_verified:true,isolated_10x:true,
         position_lots,available_micro:100_000_000,snapshot_ns:t,protection_verified:position_lots!=0}}
-    #[test]fn paper_percent_path_uses_the_observers_exact_signal_id(){
-        let t=T;
-        let delta=q(50_000_000_000,50_001_000_000,t);
-        let binance=q(50_113_000_000,50_114_000_000,t+1);
-        let mut canonical=Shared::default();
-        assert!(canonical.update(Asset::Btc,Venue::Delta,Some(delta),t,None,None).is_none());
-        let decision=canonical.update(Asset::Btc,Venue::Binance,Some(binance),t+1,None,None).unwrap();
-        let mut runtime=Runtime::new(12,13).unwrap();
-        let none=PaperEvidence{terms:None,funding:None,mark:None};
-        runtime.market_percent_with_signal(Asset::Btc,Venue::Delta,Some(delta),t,none,1667,None);
-        runtime.market_percent_with_signal(Asset::Btc,Venue::Binance,Some(binance),t+1,evidence(t+1),1667,Some(decision.signal));
-        let position=runtime.paper[0].position.unwrap();
-        assert_eq!(position.entry_signal_key,decision.signal.trace_key());
-        assert_eq!(position.entry_signal_ns,decision.signal.observed_ns);
-    }
     #[test]fn raw_ingestion_routes_both_assets_and_invalidates_gaps(){
         let mut r=Runtime::new(12,13).unwrap();
         let t=1_775_000_000_000_000_000;
