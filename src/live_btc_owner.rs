@@ -318,6 +318,9 @@ struct State{
     day:u64,day_start_e8:i128,day_halted:bool,integrity_halted:bool,
     posted_net_e8:Option<i128>,last_trade:Option<Value>,last_terminal:Option<Value>,
     stop_verified:bool,last_signal_ns:u64,
+    #[serde(default)] signal_gap_recovery_required:bool,
+    #[serde(default)] signal_gap_recovery_checks:u8,
+    #[serde(default)] signal_gap_recovery_last_key:Option<u64>,
     #[serde(default)] last_signal_diagnostic:Option<SignalDiagnostic>,
     // Durable reduce-only request observed while an earlier order is unresolved.
     #[serde(default)] exit_requested:bool,
@@ -345,12 +348,12 @@ impl State{
         if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,last_signal_diagnostic:None,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,signal_gap_recovery_required:false,signal_gap_recovery_checks:0,signal_gap_recovery_last_key:None,last_signal_diagnostic:None,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
             entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![],
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
-        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&
+        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.signal_gap_recovery_checks<=3&&
         self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
@@ -358,6 +361,25 @@ impl State{
         (self.deferred.is_empty().then_some(self.entry.is_some()==(self.owned!=0)&&self.entry.as_ref().map_or(self.exit_legs.is_empty(),|e|e.lots-self.exit_legs.iter().map(|l|l.lots).sum::<i32>()==self.owned.abs())).unwrap_or(true))&&
         (!self.exit_requested||self.owned!=0||self.pending.as_ref().is_some_and(|p|!p.intent.reduce_only&&p.intent.before==0))&&
         self.pending.as_ref().is_none_or(|p|p.intent.product_id==self.pid&&p.intent.size>0&&p.intent.size<=self.config.lots&&p.intent.before==self.owned&&p.intent.size==(if p.intent.reduce_only{self.owned.abs()}else{self.config.lots})&&p.started_ns>0)
+    }
+    fn observe_signal_gap_recovery(&mut self,signal:Option<Signal>,good_snapshot:bool)->bool{
+        if !self.signal_gap_recovery_required{return false}
+        if !good_snapshot{
+            let changed=self.signal_gap_recovery_checks!=0||self.signal_gap_recovery_last_key.is_some();
+            self.signal_gap_recovery_checks=0;self.signal_gap_recovery_last_key=None;
+            return changed
+        }
+        let Some(signal)=signal else{
+            let changed=self.signal_gap_recovery_checks!=0||self.signal_gap_recovery_last_key.is_some();
+            self.signal_gap_recovery_checks=0;self.signal_gap_recovery_last_key=None;
+            return changed
+        };
+        let key=signal.trace_key();
+        if self.signal_gap_recovery_last_key==Some(key){return false}
+        self.signal_gap_recovery_last_key=Some(key);
+        self.signal_gap_recovery_checks=self.signal_gap_recovery_checks.saturating_add(1).min(3);
+        if self.signal_gap_recovery_checks>=3{self.signal_gap_recovery_required=false;}
+        true
     }
     fn can_change_config(&self)->bool{self.owned==0&&self.pending.is_none()&&self.deferred.is_empty()&&self.entry.is_none()&&self.exit_legs.is_empty()&&self.posted_net_e8.is_some()&&!self.integrity_halted}
     fn change_config(&mut self,c:LiveConfig)->R<()>{
@@ -960,10 +982,31 @@ fn exit_position(s:&State)->i32{
     s.pending.as_ref().filter(|p|!p.intent.reduce_only&&p.intent.before==0)
         .map(|p|if p.intent.side==Direction::Buy{p.intent.size}else{-p.intent.size}).unwrap_or(0)
 }
+fn prior_status_proves_gap_only(path:&Path,now_ns:u64)->bool{
+    let Ok(meta)=fs::symlink_metadata(path)else{return false};
+    if !meta.file_type().is_file()||meta.len()>1_048_576{return false}
+    let Ok(doc)=File::open(path).and_then(|f|serde_json::from_reader::<_,Value>(f).map_err(std::io::Error::other))else{return false};
+    let now_ms=now_ns/1_000_000;
+    let Some(updated)=doc["updated_ms"].as_u64()else{return false};
+    if updated>now_ms||now_ms-updated>10_000{return false}
+    let seq=doc["live_signal_event_sequence"].as_u64();
+    let head=doc["live_signal_event_head_sequence"].as_u64();
+    doc["mode"]=="live_btc_execution"&&doc["state"]=="integrity_halted"&&
+        doc["verification_failure"]=="live_signal_event_sequence_gap"&&
+        doc["integrity_halted"]==true&&doc["orders_enabled"]==false&&
+        doc["account_preflight_verified"]==true&&doc["signal_fresh"]==true&&
+        doc["live_signal_event_ready"]==true&&doc["live_signal_event_sequence_gap"]==false&&
+        doc["live_signal_event_queue_pending"]==false&&seq.is_some()&&seq==head&&head.unwrap_or(0)>0&&
+        doc["owned_lots"].as_i64()==Some(0)&&doc["pending"]==false&&
+        doc["deferred_accounting"].as_u64()==Some(0)&&doc["daily_loss_halted"]==false&&
+        doc["post_submission_in_flight"]==false&&doc["intent_persistence_in_flight"]==false&&
+        doc["post_verification_in_flight"]==false
+}
 fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
     json!({"mode":"live_btc_execution","asset":"BTC","strategy":"lead-lag-b-bid-ask","state":state,"updated_ms":now/1_000_000,
        "capital_micro":s.config.capital_micro,"lots":s.config.lots,"leverage":s.config.leverage,"entry_gap_ppm":live_btc::LIVE_ENTRY_GAP_PPM,"entry_gap_pct":live_btc::LIVE_ENTRY_GAP_PPM as f64/10_000.0,"exit_gap_quarter_ppm":live_btc::LIVE_EXIT_GAP_QUARTER_PPM,"exit_gap_pct":live_btc::LIVE_EXIT_GAP_QUARTER_PPM as f64/40_000.0,"daily_loss_micro":s.config.daily_loss_micro,"account_preflight_verified":true,"available_micro":available,
-       "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&s.pending.is_none(),
+       "signal_fresh":fresh,"orders_enabled":!s.integrity_halted&&!s.signal_gap_recovery_required&&s.pending.is_none(),
+       "signal_gap_recovery_required":s.signal_gap_recovery_required,"signal_gap_recovery_checks":s.signal_gap_recovery_checks,
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
        "ioc_entry_attempts_in_signal_episode":s.ioc_entry_attempts,
@@ -1036,6 +1079,27 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
         let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit_worker(&mut s).await?;s
     };
+    // A sequence gap is recoverable only when the last live status proves
+    // that the gap itself was the sole halt, the current feed is contiguous,
+    // and a fresh authenticated account preflight confirms a flat account.
+    let prior_gap_status=prior_status_proves_gap_only(&out,journal::utc_ns()?);
+    let mut migrated_gap_halt=false;
+    if s.integrity_halted&&prior_gap_status&&s.owned==0&&s.pending.is_none()&&s.deferred.is_empty()&&
+        s.entry.is_none()&&s.exit_legs.is_empty()&&!s.day_halted{
+        match reader.preflight(account).await{
+            Ok((verified_product,available)) if verified_product.id==p.id&&available>=config.capital_micro=>{
+                let mut next=s.clone();
+                next.integrity_halted=false;
+                next.signal_gap_recovery_required=true;
+                next.signal_gap_recovery_checks=0;
+                next.signal_gap_recovery_last_key=None;
+                store.commit_worker(&mut next).await?;s=next;
+                migrated_gap_halt=true;
+                eprintln!("LIVE_RECOVERED_ONLY_PAPER_SIGNAL_GAP_HALT=YES");
+            }
+            _=>eprintln!("LIVE_RECOVERED_ONLY_PAPER_SIGNAL_GAP_HALT=NO_ACCOUNT_PREFLIGHT"),
+        }
+    }
     // Persist a narrowly validated recovery of an exhausted legacy no-match
     // IOC episode so one remaining bounded fresh-quote retry is not lost.
     if s.migrate_legacy_no_match_retry(){store.commit_worker(&mut s).await?;}
@@ -1076,7 +1140,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Status-file I/O must never hold up the signal owner loop.
     let mut status_task:Option<tokio::task::JoinHandle<std::io::Result<()>>>=None;
     let mut last_cashflow=Instant::now()-Duration::from_secs(60);
-    let mut verification_failure:Option<String>=None;
+    let mut verification_failure:Option<String>=if migrated_gap_halt{
+        Some("paper_signal_sequence_recovery_pending".into())
+    }else if prior_gap_status&&s.integrity_halted{
+        Some("live_signal_event_sequence_gap".into())
+    }else if s.signal_gap_recovery_required{
+        Some("paper_signal_sequence_recovery_pending".into())
+    }else{None};
     let mut hot_path=HotPathMetrics::default();
     let mut hot_path_distribution=HotPathDistribution::default();
     loop{
@@ -1130,9 +1200,27 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         }
         let mut state="waiting_for_signal";
         if signal_event_gap&&!s.integrity_halted{
-            let mut next=s.clone();next.integrity_halted=true;
-            store.commit_worker(&mut next).await?;s=next;
+            // A sequence gap blocks new entries but is recoverable after the
+            // publisher resumes with fresh, contiguous Paper quote snapshots.
+            // Never convert this transport condition into a permanent account/
+            // journal integrity halt.
+            let mut next=s.clone();
+            next.signal_gap_recovery_required=true;
+            next.signal_gap_recovery_checks=0;
+            next.signal_gap_recovery_last_key=None;
+            if next!=s{store.commit_worker(&mut next).await?;s=next;}
             verification_failure=Some("live_signal_event_sequence_gap".into());
+        }
+        if s.signal_gap_recovery_required{
+            let good_snapshot=!signal_event_gap&&paper_publisher_ready&&!event_queue_pending&&admission_signal.is_some();
+            let mut next=s.clone();
+            if next.observe_signal_gap_recovery(admission_signal,good_snapshot){
+                store.commit_worker(&mut next).await?;s=next;
+                if !s.signal_gap_recovery_required&&matches!(
+                    verification_failure.as_deref(),
+                    Some("live_signal_event_sequence_gap"|"paper_signal_sequence_recovery_pending")
+                ){verification_failure=None;}
+            }
         }
         // Wallet cashflow is sampled in the background only while flat. A
         // completed snapshot is applied only to the exact state sequence it
@@ -1487,6 +1575,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
             else if !recovery.permits(s.owned){state="waiting_for_restart_recovery";}
+            else if s.signal_gap_recovery_required&&s.owned==0{state="recovering_paper_signal_sequence";}
             else if s.exit_requested&&s.owned!=0{
                 state="queued_reduce_only_exit";
                 if let Some(signal)=sig{
@@ -1521,7 +1610,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }
                 }
             }
-            else if let Some(signal)=admission_signal{
+            else if let Some(signal)=admission_signal.filter(|signal|
+                !s.signal_gap_recovery_required||
+                matches!(s.config.action(*signal,s.owned),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort)
+            ){
                 let owner_to_post_started=Instant::now();
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
@@ -1632,7 +1724,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
             v["verification_failure"]=json!(verification_failure);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap);
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!s.signal_gap_recovery_required&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap);
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             if status_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=status_task.take().unwrap();
