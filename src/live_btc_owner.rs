@@ -5,6 +5,14 @@ use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
+const LIVE_EVENT_MAX_AGE_NS:u64=100_000_000;
+
+fn fresh_paper_snapshot_signal(signal:Option<Signal>,now:u64,publisher_ready:bool)->Option<Signal>{
+    if !publisher_ready{return None}
+    let signal=signal?;
+    if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
+    Signal::new(signal.asset,signal.binance,signal.delta,now)
+}
 
 #[derive(Clone,Copy,Default)]
 struct HotPathMetrics{
@@ -935,6 +943,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
     let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
+    let mut live_event_epoch=0u64;let mut live_event_cursor=0u64;let mut live_event_initialized=false;
     let store=std::sync::Arc::new(Store::open(&root.join("data/live-btc/orders"))?);
     let out=root.join("public/live-btc.json");
     let p=reader.identity_product(account).await?;
@@ -1010,8 +1019,60 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut hot_path=HotPathMetrics::default();
     let mut hot_path_distribution=HotPathDistribution::default();
     loop{
-        let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
+        let now=journal::utc_ns()?;
+        let latest=*events.borrow_and_update();
+        let sig=latest.signals(now)[0];
+        // Latest quotes are from the Paper Runtime. Permit them only after the
+        // sequenced Paper publisher is identified and the signal is <=100ms old.
+        let mut admission_signal=None;
+        let mut admission_ipc_timestamps=None;
+        let mut event_queue_pending=false;
+        let mut signal_event_gap=false;
+        let mut paper_publisher_ready=false;
+        if latest.live_event_epoch()!=0&&(!live_event_initialized||latest.live_event_epoch()!=live_event_epoch){
+            live_event_initialized=true;
+            live_event_epoch=latest.live_event_epoch();
+            // Replay the publisher's retained window on first attach/restart.
+            // Signal age and the durable last_signal_ns guard prevent stale or
+            // already-admitted events from creating another Live order.
+            live_event_cursor=latest.live_event_base_sequence();
+        }
+        if live_event_initialized{
+            // An epoch heartbeat alone is not readiness. Require at least one
+            // real sequenced Paper signal before allowing snapshot retries.
+            paper_publisher_ready=latest.live_event_head_sequence()>0;
+            admission_signal=fresh_paper_snapshot_signal(sig,now,paper_publisher_ready);
+            admission_ipc_timestamps=admission_signal.and_then(|_|latest.production_timestamps_ns());
+            match latest.live_event_after(live_event_cursor){
+                Ok(Some(event))=>{
+                    live_event_cursor=event.sequence;
+                    if let Some(signal)=event.signal.and_then(|signal|{
+                        if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
+                        Signal::new(signal.asset,signal.binance,signal.delta,now)
+                    }){
+                        admission_signal=Some(signal);
+                        admission_ipc_timestamps=Some((event.published_ns,event.received_ns));
+                    }
+                    event_queue_pending=latest.has_live_event_after(live_event_cursor);
+                }
+                Ok(None)=>{}
+                Err(())=>{
+                    live_event_cursor=latest.live_event_head_sequence();
+                    admission_signal=None;
+                    admission_ipc_timestamps=None;
+                    event_queue_pending=false;
+                    signal_event_gap=true;
+                    paper_publisher_ready=false;
+                }
+            }
+            paper_publisher_ready=paper_publisher_ready&&latest.live_event_head_sequence()>0;
+        }
         let mut state="waiting_for_signal";
+        if signal_event_gap&&!s.integrity_halted{
+            let mut next=s.clone();next.integrity_halted=true;
+            store.commit_worker(&mut next).await?;s=next;
+            verification_failure=Some("live_signal_event_sequence_gap".into());
+        }
         // Wallet cashflow is sampled in the background only while flat. A
         // completed snapshot is applied only to the exact state sequence it
         // observed; it never delays a signal or order POST.
@@ -1023,8 +1084,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         // unresolved entry. Persist the exit request before reconciliation can
         // clear pending state and the market signal can disappear.
         let exit_position=exit_position(&s);
-        let exit_signal_observed=exit_position!=0&&sig.is_some_and(|signal|
-            matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
+        let exit_signal_observed=exit_position!=0&&(
+            sig.is_some_and(|signal|matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort))||
+            admission_signal.is_some_and(|signal|matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort))
+        );
         if s.pending.is_some()&&exit_signal_observed&&!s.exit_requested{
             if journal_task.is_some(){exit_latch_pending=true;}
             else{let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;}
@@ -1397,11 +1460,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }
                 }
             }
-            else if let Some(signal)=sig{
+            else if let Some(signal)=admission_signal{
                 let owner_to_post_started=Instant::now();
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
-                let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                let mut measured=HotPathMetrics::for_signal(signal,t,admission_ipc_timestamps);
                 let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
                 if let Some(prepared)=prepared{
                     // Mark the client identity as possibly submitted in memory,
@@ -1470,6 +1533,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
         }
+        if startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!paper_publisher_ready&&state=="waiting_for_signal"{
+            state="waiting_for_paper_signal_publisher";
+        }
         // Evaluate the owned-position exit rule on every owner-loop turn,
         // including while POST or terminal/position verification is in flight.
         if last_status.elapsed()>=Duration::from_secs(1){
@@ -1490,6 +1556,12 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
             v["execution_latency"]=hot_path.report();
             v["execution_latency_percentiles"]=hot_path_distribution.report();
+            v["live_signal_event_ready"]=json!(paper_publisher_ready&&!signal_event_gap);
+            v["live_signal_event_epoch"]=json!(live_event_epoch);
+            v["live_signal_event_sequence"]=json!(live_event_cursor);
+            v["live_signal_event_head_sequence"]=json!(latest.live_event_head_sequence());
+            v["live_signal_event_queue_pending"]=json!(event_queue_pending);
+            v["live_signal_event_sequence_gap"]=json!(signal_event_gap);
             v["order_pool_warmed"]=json!(reader.order_pool_warmed());
             let private_status=*private_ws.borrow_and_update();
             v["private_ws"]=private_status.report(crate::status::unix_ms());
@@ -1499,7 +1571,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
             v["verification_failure"]=json!(verification_failure);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none());
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap);
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             if status_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=status_task.take().unwrap();
@@ -1511,21 +1583,37 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             last_status=Instant::now();
         }
-        tokio::select!{
-            _=events.changed()=>{},
-            _=accounting_notify.notified()=>{},
-            _=private_wake.notified()=>{
-                // Wake the existing REST reconciler immediately. This is a
-                // hint only: it cannot clear pending state or confirm a fill.
-                last_reconcile=Instant::now()-Duration::from_millis(500);
-            },
-            _=private_ws.changed()=>{},
-            _=tokio::time::sleep(Duration::from_millis(100))=>{}
+        if event_queue_pending{
+            tokio::task::yield_now().await;
+        }else{
+            tokio::select!{
+                _=events.changed()=>{},
+                _=accounting_notify.notified()=>{},
+                _=private_wake.notified()=>{
+                    // Wake the existing REST reconciler immediately. This is a
+                    // hint only: it cannot clear pending state or confirm a fill.
+                    last_reconcile=Instant::now()-Duration::from_millis(500);
+                },
+                _=private_ws.changed()=>{},
+                _=tokio::time::sleep(Duration::from_millis(100))=>{}
+            }
         }
     }
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn paper_snapshot_fallback_requires_ready_publisher_and_100ms_freshness(){
+        let t=1_775_000_000_000_000_000u64;
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:1,ask_size:1,
+            exchange_ns:t,received_ns:t,sequence:1};
+        let b=crate::Quote{bid:50_113_000_000,ask:50_114_000_000,bid_size:1,ask_size:1,
+            exchange_ns:t,received_ns:t,sequence:2};
+        let signal=Signal::new(Asset::Btc,b,q,t).unwrap();
+        assert_eq!(fresh_paper_snapshot_signal(Some(signal),t,true),Some(signal));
+        assert!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS+1,true).is_none());
+        assert!(fresh_paper_snapshot_signal(Some(signal),t,false).is_none());
+        assert!(fresh_paper_snapshot_signal(Some(signal),t-1,true).is_none());
+    }
     #[test]fn hot_path_distribution_records_only_post_invocations_with_bounded_percentiles(){
         let mut h=HotPathDistribution::default();
         let sample=HotPathMetrics{

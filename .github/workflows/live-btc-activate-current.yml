@@ -3,7 +3,10 @@ name: Activate current BTC Live build with guarded preflight
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/live-btc-activate-current.yml', 'src/live_btc.rs']
+    paths:
+      - '.github/workflows/live-btc-activate-current.yml'
+      - 'src/live_btc.rs'
+      - 'src/live_btc_owner.rs'
   workflow_dispatch:
 permissions:
   contents: read
@@ -237,6 +240,13 @@ jobs:
               assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
               assert s.get("order_pool_warmed") is True and s.get("signal_fresh") is True
               assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+              if s.get("live_signal_event_ready") is True:
+                  assert s.get("live_signal_event_head_sequence",0)>=1
+                  assert s.get("live_signal_event_sequence_gap") is False
+                  assert s.get("orders_enabled") is True
+              else:
+                  assert s.get("state")=="waiting_for_paper_signal_publisher"
+                  assert s.get("orders_enabled") is False
               p=s.get("execution_latency_percentiles",{})
               print("POST_RESTART_STATE="+str(s.get("state")))
               print("POST_RESTART_ORDERS_ENABLED="+str(s.get("orders_enabled")))

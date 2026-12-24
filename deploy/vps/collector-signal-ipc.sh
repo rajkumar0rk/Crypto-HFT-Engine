@@ -1,158 +1,214 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-run="$1";commit="$2"
+run="$1"
+commit="$2"
 [[ "$run" =~ ^[0-9]+$ && "$commit" =~ ^[a-f0-9]{40}$ ]]
 test "$(hostname -s)" = delta-demo-trading
+
 root="$HOME/.local/share/crypto-hft-engine"
-unit=crypto-hft-engine-collector.service
-worker=crypto-hft-engine-worker.service
+collector=crypto-hft-engine-collector.service
+live=crypto-hft-engine-live-btc-execution.service
+archive="$HOME/.hft-checkpoint-only-$run.tar.gz"
+
 test -f "$root/data/native-paper/active"
+test -f "$root/data/native-paper-live-1667/active"
 ! systemctl --user is-active --quiet crypto-hft-engine-leadlag-paper.service
-test "$(df -Pk "$root"|awk 'NR==2{print $4}')" -ge 6291456
+systemctl --user is-active --quiet "$collector"
+systemctl --user is-active --quiet "$live"
+test "$(df -Pk "$root" | awk 'NR==2{print $4}')" -ge 1048576
 test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 262144
-stage=$(mktemp -d "$HOME/.hft-no-raw-XXXXXX")
-trap 'rm -rf "$stage"; rm -f "$HOME/.hft-checkpoint-only-$run.tar.gz"' EXIT
-tar -xzf "$HOME/.hft-checkpoint-only-$run.tar.gz" -C "$stage"
-(cd "$stage" && sha256sum -c SHA256SUMS)
-bash -n "$stage/live.sh"
-backup="$root/backup-before-no-raw-$run"
-mkdir "$backup"
-cp -a "$root/bin/crypto-hft-engine" "$root/bin/demo-market-monitor" "$root/bin/live.sh" "$root/DEPLOYED_COMMIT" "$backup/"
-# Validate the current native paper ledger, then stop the sole paper owner.
-python3 - "$root/public/status.json" <<'PY'
-import json,sys,time
-s=json.load(open(sys.argv[1]))
-assert s["state"]=="running" and 0<=time.time()*1000-s["updated_ms"]<20000
-p=s["native_leadlag"]["paper_shadow"]
-assert p["authoritative"] and not p["journal_failed"]
-print("BEFORE_CUTOVER",json.dumps({"events":s["events"],"paper":[{k:a.get(k) for k in ("asset","entries","closed","position")} for a in p["assets"]]}))
-PY
-systemctl --user stop "$unit"
-test "$(systemctl --user show "$unit" -p Result --value)" = success
-cp -a "$root/data/portfolio-checkpoint.json" "$root/public/status.json" "$backup/"
-python3 - "$backup/portfolio-checkpoint.json" <<'PY'
-import json,sys
-v=json.load(open(sys.argv[1]));assert v["version"] in (1,2)
-print("CHECKPOINT_BEFORE",v["version"],v["portfolio"]["events"])
-PY
-# Once a v2 checkpoint is committed do not revert to an old reader.
-# The new binary can read both formats; all old raw archives remain untouched.
-install -m 0755 "$stage/crypto-hft-engine" "$root/bin/crypto-hft-engine.new"
-mv "$root/bin/crypto-hft-engine.new" "$root/bin/crypto-hft-engine"
-install -m 0700 "$stage/live.sh" "$root/bin/live.sh.new"
-mv "$root/bin/live.sh.new" "$root/bin/live.sh"
-systemctl --user reset-failed "$unit"
-systemctl --user start "$unit"
-verify(){
-  for i in $(seq 1 30); do
-    sleep 2
-    if python3 - "$root" "$backup" <<'PY'
-import json,sys,time,pathlib
-r,b=map(pathlib.Path,sys.argv[1:]);s=json.loads((r/"public/status.json").read_text())
-old=json.loads((b/"portfolio-checkpoint.json").read_text())
-c=json.loads((r/"data/portfolio-checkpoint.json").read_text())
-assert s["state"]=="running" and s["raw_tick_recording"] is False
-assert c["version"]==2 and c["index"]==c["offset"]==0
-assert s["events"]>=old["portfolio"]["events"] and str(old["portfolio"]["anchor"])==s["anchor_ns"]
-assert 0<=time.time()*1000-s["updated_ms"]<10000
-n=s["native_leadlag"];p=n["paper_shadow"]
-assert p["authoritative"] and not p["journal_failed"] and not n["orders_enabled"]
-assert all(a["fresh"] for a in n["assets"])
-assert not (r/"data/live"/s["session"]).exists()
-assert (r/"data/signal-samples").is_dir()
-print("NO_RAW_VERIFIED",json.dumps({"session":s["session"],"events":s["events"],"checkpoint_version":c["version"],"paper":[{k:a.get(k) for k in ("asset","entries","closed")} for a in p["assets"]]}))
-PY
-    then return 0; fi
-  done
-  return 1
+
+live_pid="$(systemctl --user show "$live" -p MainPID --value)"
+collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
+test "$live_pid" -gt 0 && test "$collector_pid" -gt 0
+live_hash="$(sha256sum "/proc/$live_pid/exe" | awk '{print $1}')"
+collector_hash="$(sha256sum "/proc/$collector_pid/exe" | awk '{print $1}')"
+
+unit_snapshot(){
+  local state pid
+  state="$(systemctl --user is-active "$1" 2>/dev/null || true)"
+  pid="$(systemctl --user show "$1" -p MainPID --value 2>/dev/null || true)"
+  test -n "$state" || state=unknown
+  test -n "$pid" || pid=0
+  printf '%s:%s' "$state" "$pid"
 }
-verify
-# Public-only monitor publishes executable Demo quotes. Restart only this
-# read-only producer; the explicitly armed execution owner is not restarted.
-install -m 0700 "$stage/demo-market-monitor" "$root/bin/demo-market-monitor.ipc-new"
-mv "$root/bin/demo-market-monitor.ipc-new" "$root/bin/demo-market-monitor"
-systemctl --user restart crypto-hft-engine-demo-market-monitor.service
-for i in $(seq 1 20); do
-  if python3 - "$root/data/demo-public-market.json" <<'PY'
+worker_snapshot="$(unit_snapshot crypto-hft-engine-worker.service)"
+dashboard_snapshot="$(unit_snapshot crypto-hft-engine-dashboard.service)"
+demo_snapshot="$(unit_snapshot crypto-hft-engine-demo-execution.service)"
+monitor_snapshot="$(unit_snapshot crypto-hft-engine-demo-market-monitor.service)"
+
+# The new Live owner must already be installed and safe. If the old publisher
+# is still running, Live must explicitly be waiting with entry admission off.
+python3 - "$root/public/live-btc.json" "$live_pid" <<'PY_LIVE_GUARD'
 import json,sys,time
-s=json.load(open(sys.argv[1]));assert s["connected"] and 0<=time.time()-s["updated_ns"]/1e9<2 and all(a["fresh"] for a in s["assets"])
-PY
-  then echo "DEMO_PUBLIC_IPC_PRODUCER_READY";break;fi
-  if [[ "$i" == 20 ]];then exit 1;fi
+path,pid=sys.argv[1:]
+s=json.load(open(path))
+with open("/proc/"+pid+"/environ","rb") as f:
+    flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+age=time.time()*1000-float(s["updated_ms"])
+ready=s.get("live_signal_event_ready") is True
+assert flags==["HFT_LIVE_WRITE=YES"]
+assert s.get("mode")=="live_btc_execution" and 0<=age<10000
+assert s.get("account_preflight_verified") is True
+assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
+assert s.get("signal_fresh") is True
+assert s.get("live_signal_event_sequence_gap") is False
+if ready:
+    assert s.get("orders_enabled") is True
+else:
+    assert s.get("state")=="waiting_for_paper_signal_publisher"
+    assert s.get("orders_enabled") is False
+assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
+for key in ("post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight"):
+    assert s.get(key) is False
+assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+print("LIVE_PRE_COLLECTOR_RESTART_GATE=PASS", "paper_publisher_ready="+str(ready))
+PY_LIVE_GUARD
+
+# Capture the authoritative Paper ledger before restart; no paper file is edited.
+before="$HOME/.paper-signal-before-$run.json"
+python3 - "$root/public/status.json" "$before" <<'PY_PAPER_GUARD'
+import json,sys,time
+source,dest=sys.argv[1:]
+s=json.load(open(source))
+age=time.time()*1000-float(s["updated_ms"])
+assert s.get("state")=="running" and 0<=age<20000
+p=s["native_leadlag"]["paper_shadow"]
+assert p.get("authoritative") is True and p.get("journal_failed") is False
+assert p.get("orders_enabled") is False
+rows=p["assets"]
+assert {x["asset"] for x in rows}=={"BTC","ETH"}
+json.dump({"events":s.get("events"),"anchor_ns":s.get("anchor_ns"),"assets":{
+    x["asset"]:{"entries":x["entries"],"closed":x["closed"],"position":x.get("position")}
+    for x in rows}},open(dest,"w"))
+print("PAPER_STATE_BEFORE",json.dumps(json.load(open(dest)),separators=(",",":")))
+PY_PAPER_GUARD
+
+stage="$(mktemp -d "$HOME/.hft-paper-signal-$run-XXXXXX")"
+backup="$root/backup-paper-signal-publisher-$run"
+changed=0
+verified=0
+cleanup(){
+  rc=$?
+  if test "$changed" = 1 && test "$verified" != 1; then
+    set +e
+    systemctl --user stop "$collector"
+    install -m 0755 "$backup/crypto-hft-engine" "$root/bin/crypto-hft-engine.rollback"
+    mv -f "$root/bin/crypto-hft-engine.rollback" "$root/bin/crypto-hft-engine"
+    systemctl --user reset-failed "$collector"
+    systemctl --user start "$collector"
+    echo "COLLECTOR_PAPER_SIGNAL_ROLLBACK=$?"
+    test "$live_pid" = "$(systemctl --user show "$live" -p MainPID --value)"
+    echo "LIVE_OWNER_REMAINS_UNCHANGED=YES"
+  fi
+  rm -rf "$stage"
+  rm -f "$archive" "$before"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$stage"
+(cd "$stage" && sha256sum -c SHA256SUMS)
+test "$(cat "$stage/COMMIT")" = "$commit"
+expected_hash="$(sha256sum "$stage/crypto-hft-engine" | awk '{print $1}')"
+test -x "$root/bin/crypto-hft-engine"
+mkdir -m 0700 "$backup"
+cp -a "$root/bin/crypto-hft-engine" "$backup/crypto-hft-engine"
+if test -f "$root/DEPLOYED_COMMIT"; then cp -a "$root/DEPLOYED_COMMIT" "$backup/DEPLOYED_COMMIT"; fi
+
+install -m 0755 "$stage/crypto-hft-engine" "$root/bin/crypto-hft-engine.new"
+test "$(sha256sum "$root/bin/crypto-hft-engine.new" | awk '{print $1}')" = "$expected_hash"
+mv -f "$root/bin/crypto-hft-engine.new" "$root/bin/crypto-hft-engine"
+changed=1
+
+systemctl --user restart "$collector"
+systemctl --user is-active --quiet "$collector"
+new_collector_pid="$(systemctl --user show "$collector" -p MainPID --value)"
+test "$new_collector_pid" -gt 0 && test "$new_collector_pid" != "$collector_pid"
+new_collector_hash="$(sha256sum "/proc/$new_collector_pid/exe" | awk '{print $1}')"
+test "$new_collector_hash" = "$expected_hash"
+test "$live_pid" = "$(systemctl --user show "$live" -p MainPID --value)"
+test "$live_hash" = "$(sha256sum "/proc/$live_pid/exe" | awk '{print $1}')"
+
+# Paper must recover from its existing journal with unchanged completed history.
+paper_ok=0
+for n in $(seq 1 30); do
+  if python3 - "$root" "$before" <<'PY_PAPER_AFTER'
+import json,sys,time,pathlib
+root,before=map(pathlib.Path,sys.argv[1:])
+s=json.loads((root/"public/status.json").read_text())
+old=json.loads(before.read_text())
+age=time.time()*1000-float(s["updated_ms"])
+assert s.get("state")=="running" and 0<=age<10000
+assert str(old["anchor_ns"])==s["anchor_ns"]
+assert s.get("events",0)>=old["events"]
+n=s["native_leadlag"];p=n["paper_shadow"]
+assert p.get("authoritative") is True and p.get("journal_failed") is False and p.get("orders_enabled") is False
+rows={x["asset"]:x for x in p["assets"]}
+observer_rows={x["asset"]:x for x in n["assets"]}
+assert set(rows)=={"BTC","ETH"} and set(observer_rows)=={"BTC","ETH"}
+assert observer_rows["BTC"].get("fresh") is True
+for asset,prior in old["assets"].items():
+    cur=rows[asset]
+    assert cur["entries"]>=prior["entries"] and cur["closed"]>=prior["closed"],asset
+    bp=prior.get("position"); ap=cur.get("position")
+    if bp is not None and ap is not None:
+        assert bp["side"]==ap["side"] and bp["entry"]==ap["entry"],asset
+    elif bp is not None:
+        assert cur["closed"]>prior["closed"],asset
+print("PAPER_STATE_AFTER",json.dumps({
+    "events":s.get("events"),
+    "assets":[{"asset":x["asset"],"entries":x["entries"],"closed":x["closed"],"position":x.get("position") is not None} for x in p["assets"]]
+},separators=(",",":")))
+PY_PAPER_AFTER
+  then paper_ok=1; break; fi
   sleep 2
 done
-# The collector can no longer generate raw segments. Keep every old archive,
-# including any ready files the worker has not compressed yet.
-systemctl --user disable --now "$worker"
-! systemctl --user is-active --quiet "$worker"
-systemctl --user start crypto-hft-engine-leadlag-dashboard.service
-curl -fsS --max-time 5 http://127.0.0.1:18765/leadlag.json | python3 -c 'import json,sys;s=json.load(sys.stdin);assert len(s["strategies"])==2 and all(a["source"]=="native_rust" for a in s["strategies"]);print("NATIVE_PAPER_HISTORY_VERIFIED",json.dumps([{k:a.get(k) for k in ("asset","entries","closed")} for a in s["strategies"]]))'
-# If the Demo owner is already running, its exclusive receiver is the
-# authoritative end-to-end probe. Never bind over or unlink its socket.
-# Check two advancing status samples plus fresh ages for BOTH publishers.
-if systemctl --user is-active --quiet crypto-hft-engine-demo-execution.service; then
-  python3 - "$root/data" <<'PY_ACTIVE'
-import json,pathlib,sys,time
-d=pathlib.Path(sys.argv[1])
-assert (d/"signal-ipc.sock").is_socket()
-deadline=time.monotonic()+20
-first=None
-while time.monotonic()<deadline:
-    try:
-        s=json.loads((d/"demo-execution-status.json").read_text())
-        now=time.time_ns()
-        stamp=s["updated_ns"]
-        ages=s["signal_ipc_age_ms"]
-        if (s.get("mode")=="demo_execution" and s.get("signal_transport")=="unix_datagram"
-            and 0<=now-stamp<3_000_000_000 and len(ages)==2
-            and all(type(a) is int and 0<=a<=500 for a in ages)):
-            if first is None: first=stamp
-            elif stamp>first:
-                print("LIVE_IPC_VERIFIED_EXISTING_RECEIVER",json.dumps({"ages_ms":ages,"advanced":True}))
-                break
-    except (OSError,ValueError,KeyError,TypeError):
-        pass
-    time.sleep(.25)
-else:
-    raise SystemExit("Existing Demo receiver did not report two fresh IPC publishers")
-PY_ACTIVE
-else
-# An inactive owner permits a temporary test receiver only while the
-# exclusive lock is held. A concurrent start must fail this probe safely.
-python3 - "$root/data" <<'PY'
-import fcntl,sys,socket,time,json,os,pathlib
-d=pathlib.Path(sys.argv[1]);assert d.stat().st_mode & 0o077==0
-path=d/"signal-ipc.sock"
-with (d/"signal-ipc.lock").open("a") as lock:
-    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-    if path.exists():
-        assert path.is_socket()
-        path.unlink()
-    s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM)
-    try:
-        s.bind(str(path));os.chmod(path,0o600);s.settimeout(2)
-        seen={};end=time.monotonic()+12
-        while time.monotonic()<end:
-            try:v=json.loads(s.recv(4096))
-            except socket.timeout:continue
-            now=time.time_ns()
-            if not 0<=now-v["sent_ns"]<=500_000_000:continue
-            for key,rows in v["payload"].items():
-                if key in ("Production","Demo") and len(rows)==2 and all(x is not None for x in rows):
-                    seen[key]=round((now-v["sent_ns"])/1e6,3)
-            if len(seen)==2:break
-        assert len(seen)==2, "both fresh IPC publishers not verified"
-        print("LIVE_IPC_VERIFIED",seen)
-    finally:
-        s.close();path.unlink(missing_ok=True)
-PY
-fi
-# Install the upgraded consumer only after verifying producers. Preserve the
-# local-arm policy; do not restart the authenticated service from CI.
-"$stage/demo-execution" --help
-install -m 0700 "$stage/demo-execution" "$root/bin/demo-execution.ipc-new"
-mv "$root/bin/demo-execution.ipc-new" "$root/bin/demo-execution"
-printf '%s\n' "$commit" > "$root/DEMO_EXECUTION_COMMIT"
-printf '%s\n' "$commit" > "$root/DEPLOYED_COMMIT"
-echo "IPC_PRODUCERS_DEPLOYED; no archive or trade journal deleted; Demo execution requires local activation"
+test "$paper_ok" = 1
+
+# Confirm the Paper-generated sequenced events reach the already-running Live
+# receiver. A ready queue may have an order in flight by the time it is sampled.
+live_ready=0
+for n in $(seq 1 30); do
+  if python3 - "$root/public/live-btc.json" <<'PY_LIVE_READY'
+import json,sys,time
+s=json.load(open(sys.argv[1]))
+age=time.time()*1000-float(s["updated_ms"])
+assert s.get("mode")=="live_btc_execution" and 0<=age<10000
+assert s.get("live_signal_event_ready") is True
+assert s.get("live_signal_event_head_sequence",0)>=1
+assert s.get("live_signal_event_sequence_gap") is False
+assert s.get("signal_fresh") is True
+assert s.get("account_preflight_verified") is True
+assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
+assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+assert s.get("orders_enabled") is True
+print("PAPER_SIGNAL_QUEUE_READY",json.dumps({
+    "sequence":s.get("live_signal_event_sequence"),
+    "head":s.get("live_signal_event_head_sequence"),
+    "orders_enabled":s.get("orders_enabled"),
+    "pending":s.get("pending"),
+    "owned_lots":s.get("owned_lots")
+},separators=(",",":")))
+PY_LIVE_READY
+  then live_ready=1; break; fi
+  sleep 1
+done
+test "$live_ready" = 1
+
+# These services must not be restarted or disabled by this signal-publisher update.
+test "$worker_snapshot" = "$(unit_snapshot crypto-hft-engine-worker.service)"
+test "$dashboard_snapshot" = "$(unit_snapshot crypto-hft-engine-dashboard.service)"
+test "$demo_snapshot" = "$(unit_snapshot crypto-hft-engine-demo-execution.service)"
+test "$monitor_snapshot" = "$(unit_snapshot crypto-hft-engine-demo-market-monitor.service)"
+systemctl --user is-active --quiet "$collector"
+systemctl --user is-active --quiet "$live"
+
+printf '%s\n' "$commit" > "$root/COLLECTOR_COMMIT.tmp"
+mv -f "$root/COLLECTOR_COMMIT.tmp" "$root/COLLECTOR_COMMIT"
+verified=1
+echo "PAPER_SIGNAL_PUBLISHER_DEPLOYED=$commit"
+echo "LIVE_RECEIVER_PAPER_EVENT_QUEUE_READY=YES"
+echo "LIVE_DEMO_WORKER_DASHBOARD_UNCHANGED=YES"
+echo "PAPER_JOURNAL_AND_HISTORY_PRESERVED=YES"

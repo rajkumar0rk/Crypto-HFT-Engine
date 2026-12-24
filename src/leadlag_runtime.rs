@@ -18,6 +18,11 @@ pub struct Runtime{
 }
 fn idx(a:Asset)->usize{if a==Asset::Btc{0}else{1}}
 impl Runtime{
+    /// Latest synchronized signal produced by this Runtime's own paper market path.
+    pub(crate) fn paper_signal(&self,a:Asset,now:u64)->Option<Signal>{
+        let (signal,_)=self.signal[idx(a)]?;
+        Signal::new(a,signal.binance,signal.delta,now)
+    }
     pub fn new(btc:u64,eth:u64)->Option<Self>{
         if btc==eth{return None}
         Some(Self{shared:Shared::default(),paper:[Paper::default(),Paper::default()],
