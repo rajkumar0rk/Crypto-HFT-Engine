@@ -16,6 +16,7 @@ jobs:
       - run: python3 -m unittest discover -s leadlag -p test_migration_export.py
       - run: python3 -m unittest discover -s tests -p test_live_ioc_shadow.py
       - run: bash -n deploy/vps/install-live-ioc-shadow.sh
+      - run: bash -n deploy/vps/collector-signal-ipc.sh
       - run: python3 -m py_compile deploy/vps/live-ioc-shadow.py
       - run: cargo build --release
       - run: /usr/bin/time -v ./target/release/crypto-hft-engine bench 1000000
