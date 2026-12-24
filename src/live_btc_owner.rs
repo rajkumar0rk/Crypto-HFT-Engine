@@ -280,6 +280,35 @@ struct Deferred{
     intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64,
     #[serde(default)] trace:ExecutionTrace,
 }
+#[derive(Clone,Copy,Debug,Serialize,Deserialize)]
+struct SignalDiagnostic{
+    signal_key:u64,signal_observed_ns:u64,evaluated_ns:u64,action_code:u8,decision_code:u8,
+}
+fn signal_action_code(a:crate::leadlag::Action)->u8{match a{
+    crate::leadlag::Action::Hold=>0,crate::leadlag::Action::OpenLong=>1,
+    crate::leadlag::Action::OpenShort=>2,crate::leadlag::Action::CloseLong=>3,
+    crate::leadlag::Action::CloseShort=>4,
+}}
+fn signal_action_label(code:u8)->&'static str{match code{
+    0=>"Hold",1=>"OpenLong",2=>"OpenShort",3=>"CloseLong",4=>"CloseShort",_=>"Unknown",
+}}
+fn signal_decision_label(code:u8)->&'static str{match code{
+    1=>"pending_order_blocks_signal",2=>"duplicate_or_out_of_order_signal",
+    3=>"hold_rearmed_entry_episode",4=>"entry_ioc_retry_budget_exhausted",
+    5=>"entry_direction_changed_waiting_for_hold",6=>"order_prepared_for_submission",
+    10=>"invalid_position_or_pending",11=>"signal_hold",12=>"product_margin_or_initial_stop_rejected",
+    13=>"risk_budget_non_positive",14=>"protective_stop_invalid",
+    15=>"ioc_price_band_or_marketability_rejected",16=>"signal_expired_before_post",
+    17=>"risk_budget_overflow",18=>"initial_protective_stop_missing",
+    _=>"order_planning_rejected",
+}}
+fn plan_decision_code(reason:&str)->u8{match reason{
+    "invalid_position_or_pending"=>10,"signal_hold"=>11,
+    "product_margin_or_initial_stop_rejected"=>12,"risk_budget_non_positive"=>13,
+    "protective_stop_invalid"=>14,"ioc_price_band_or_marketability_rejected"=>15,
+    "signal_expired_before_post"=>16,"risk_budget_overflow"=>17,
+    "initial_protective_stop_missing"=>18,_=>19,
+}}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
     #[serde(default)] config:LiveConfig,
@@ -289,6 +318,7 @@ struct State{
     day:u64,day_start_e8:i128,day_halted:bool,integrity_halted:bool,
     posted_net_e8:Option<i128>,last_trade:Option<Value>,last_terminal:Option<Value>,
     stop_verified:bool,last_signal_ns:u64,
+    #[serde(default)] last_signal_diagnostic:Option<SignalDiagnostic>,
     // Durable reduce-only request observed while an earlier order is unresolved.
     #[serde(default)] exit_requested:bool,
     #[serde(default)] stop_id:Option<u64>,
@@ -315,7 +345,7 @@ impl State{
         if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,last_signal_diagnostic:None,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
             entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![],
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
@@ -914,6 +944,13 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "actual_entries":s.entries,"actual_closed":s.closed,"actual_net_micro":s.posted_net_e8.map(|x|x/100),"actual_gross_e8":s.gross_e8,"reported_commission_e8":s.commission_e8,
        "owned_lots":s.owned,"pending":s.pending.is_some(),"pending_execution_trace":s.pending.as_ref().map(|p|&p.trace),
        "ioc_entry_attempts_in_signal_episode":s.ioc_entry_attempts,
+       "ioc_entry_attempt_limit":MAX_ENTRY_IOC_ATTEMPTS,
+       "last_signal_decision":s.last_signal_diagnostic.map(|d|json!({
+           "signal_id":Signal::trace_id_from_key(Asset::Btc,d.signal_key),
+           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,
+           "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
+           "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
+       })),
        "ioc_entry_retry_available":s.ioc_entry_retry_allowed,
        "ioc_entry_retry_policy":"up to two fresh-quote retries after verified zero-fill liquidity cancellation; re-arm after entry gap returns to hold",
        "last_terminal_order":s.last_terminal.as_ref().and_then(|v|v.get("order")),
