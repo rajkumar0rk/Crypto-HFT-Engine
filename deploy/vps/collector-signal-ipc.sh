@@ -21,7 +21,7 @@ import json,sys,time
 path,pid=sys.argv[1:]
 s=json.load(open(path))
 with open("/proc/"+pid+"/environ","rb") as f:
-    flags=[x.decode() for x in f.read().split(b"\\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+    flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
 age=time.time()*1000-float(s["updated_ms"])
 assert flags==["HFT_LIVE_WRITE=YES"]
 assert s.get("mode")=="live_btc_execution" and s.get("state")=="waiting_for_signal"
