@@ -1577,6 +1577,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
             else if !recovery.permits(s.owned){state="waiting_for_restart_recovery";}
+            else if !paper_publisher_ready{state="waiting_for_paper_signal_publisher";}
             else if s.signal_gap_recovery_required&&s.owned==0{state="recovering_paper_signal_sequence";}
             else if s.exit_requested&&s.owned!=0{
                 state="queued_reduce_only_exit";
