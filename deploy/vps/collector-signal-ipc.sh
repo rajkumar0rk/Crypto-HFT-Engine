@@ -23,12 +23,18 @@ s=json.load(open(path))
 with open("/proc/"+pid+"/environ","rb") as f:
     flags=[x.decode() for x in f.read().split(b"\0") if x.startswith(b"HFT_LIVE_WRITE=")]
 age=time.time()*1000-float(s["updated_ms"])
+ready=s.get("live_signal_event_ready") is True
 assert flags==["HFT_LIVE_WRITE=YES"]
-assert s.get("mode")=="live_btc_execution" and s.get("state")=="waiting_for_signal"
+assert s.get("mode")=="live_btc_execution"
 assert 0<=age<10000
 assert s.get("account_preflight_verified") is True
 assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
-assert s.get("orders_enabled") is True and s.get("signal_fresh") is True
+assert s.get("signal_fresh") is True
+assert s.get("live_signal_event_sequence_gap") is False
+if ready:
+    assert s.get("state")=="waiting_for_signal" and s.get("orders_enabled") is True
+else:
+    assert s.get("state")=="waiting_for_paper_signal_publisher" and s.get("orders_enabled") is False
 assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
 for key in ("post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight"):
     assert s.get(key) is False
@@ -94,6 +100,34 @@ PY
   return 1
 }
 verify
+# The new Live receiver deliberately remains entry-disabled until this
+# collector publishes the sequenced events from the Paper Shadow Runtime.
+live_ready=0
+for n in $(seq 1 30); do
+  if python3 - "$root/public/live-btc.json" <<'PY_LIVE_READY'
+import json,sys,time
+s=json.load(open(sys.argv[1]))
+age=time.time()*1000-float(s["updated_ms"])
+assert s.get("mode")=="live_btc_execution" and 0<=age<10000
+assert s.get("live_signal_event_ready") is True
+assert s.get("live_signal_event_head_sequence",0)>=1
+assert s.get("live_signal_event_sequence_gap") is False
+assert s.get("signal_fresh") is True
+assert s.get("account_preflight_verified") is True
+assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
+assert s.get("integrity_halted") is False
+print("PAPER_SIGNAL_QUEUE_READY",json.dumps({
+    "sequence":s.get("live_signal_event_sequence"),
+    "head":s.get("live_signal_event_head_sequence"),
+    "orders_enabled":s.get("orders_enabled"),
+    "pending":s.get("pending"),
+    "owned_lots":s.get("owned_lots")
+},separators=(",",":")))
+PY_LIVE_READY
+  then live_ready=1; break; fi
+  sleep 1
+done
+test "$live_ready" = 1
 # Public-only monitor publishes executable Demo quotes. Restart only this
 # read-only producer; the explicitly armed execution owner is not restarted.
 install -m 0700 "$stage/demo-market-monitor" "$root/bin/demo-market-monitor.ipc-new"
