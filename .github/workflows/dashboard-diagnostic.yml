@@ -100,5 +100,91 @@ jobs:
             code="$(curl -sS --max-time 4 -o /tmp/dash-response -w '%{http_code}' "http://127.0.0.1:18765$path" || true)"
             echo "ROUTE_${path//\//_}_HTTP=$code"
           done
+          echo "PAPER_TRADE_HISTORY_AUDIT_BEGIN"
+          python3 - "$root" <<'PY'
+          import json,sys
+          from datetime import datetime,timezone,timedelta
+          from urllib.parse import urlencode
+          from urllib.request import Request,urlopen
+          root=sys.argv[1]
+          ist=timezone(timedelta(hours=5,minutes=30))
+          start=datetime(2026,12,23,tzinfo=ist).timestamp()
+          end=datetime(2026,12,24,tzinfo=ist).timestamp()
+          def stamp(v):
+              if v is None:return None
+              return datetime.fromtimestamp(float(v),tz=ist).isoformat(timespec="seconds")
+          def get(path,params=None):
+              url="http://127.0.0.1:18765"+path
+              if params:url+="?"+urlencode(params)
+              req=Request(url,headers={"Accept":"application/json","Cache-Control":"no-cache"})
+              with urlopen(req,timeout=6) as response:
+                  raw=response.read(2_000_001)
+                  if len(raw)>2_000_000:raise ValueError("dashboard response too large")
+              return json.loads(raw)
+          try:
+              status=json.load(open(root+"/public/status.json"))
+              paper=(status.get("native_leadlag") or {}).get("paper_shadow") or {}
+              print("PAPER_LEDGER_STATUS",json.dumps({
+                  "updated_ms":status.get("updated_ms"),"authoritative":paper.get("authoritative"),
+                  "journal_failed":paper.get("journal_failed"),"orders_enabled":paper.get("orders_enabled"),
+                  "strategy":paper.get("strategy"),"entry_gap_pct":paper.get("entry_gap_pct"),
+                  "exit_gap_pct":paper.get("exit_gap_pct")},separators=(",",":")),flush=True)
+              for a in paper.get("assets",[]):
+                  p=a.get("position")
+                  pos=None if not p else {"side":p.get("side"),"entry":p.get("entry"),
+                      "opened_at_ist":stamp(p.get("at",0)/1e9)}
+                  print("PAPER_LIFETIME_ASSET",json.dumps({
+                      "asset":a.get("asset"),"entries":a.get("entries"),"closed":a.get("closed"),
+                      "wins":a.get("wins"),"known_net_micro":a.get("known_net_micro"),
+                      "unknown_trades":a.get("unknown_trades"),"position":pos,
+                      "halted":a.get("halted")},separators=(",",":")),flush=True)
+          except Exception as e:
+              print("PAPER_STATUS_READ_ERROR",type(e).__name__,str(e)[:160],flush=True)
+          try:
+              first=get("/leadlag.json",None)
+              print("LEADLAG_EXPORT_STATUS",json.dumps({
+                  "updated_ms":first.get("updated_ms"),"paper_history_counts":first.get("paper_history_counts"),
+                  "strategies":[{"asset":x.get("asset"),"entries":x.get("entries"),"closed":x.get("closed"),
+                      "closed_net_usd":x.get("closed_net_usd"),"position":x.get("position"),
+                      "paper_state":x.get("paper_state")} for x in first.get("strategies",[])]},
+                  separators=(",",":")),flush=True)
+              page=1;snapshot=None;daily=[];all_seen=0;total_pages=None
+              while page<=200:
+                  q={"history":"1","asset":"ALL","page":str(page),"size":"50"}
+                  if snapshot is not None:q["snapshot"]=str(snapshot)
+                  h=get("/leadlag.json",q)
+                  if not isinstance(h.get("trades"),list) or not isinstance(h.get("total_pages"),int):
+                      raise ValueError("invalid paper history response")
+                  snapshot=h.get("snapshot");total_pages=h["total_pages"]
+                  stop=False
+                  for t in h["trades"]:
+                      all_seen+=1
+                      en=float(t["entry_at"]);ex=float(t["exit_at"])
+                      if start<=en<end or start<=ex<end:
+                          daily.append({
+                              "asset":t.get("asset"),"trade_id":t.get("id"),
+                              "side":"LONG" if t.get("side")==1 else "SHORT",
+                              "lots":t.get("lots"),"entry_at_ist":stamp(en),"exit_at_ist":stamp(ex),
+                              "entry":t.get("entry"),"exit":t.get("exit"),
+                              "gross_usd":t.get("gross_usd"),"fees_usd":t.get("fees_usd"),
+                              "funding_usd":t.get("funding_usd"),"net_usd":t.get("net_usd"),
+                              "reason":t.get("reason")})
+                      if ex<start and en<start:stop=True
+                  if stop or page>=total_pages:break
+                  page+=1
+              daily.sort(key=lambda x:(x["exit_at_ist"] or "",x["asset"] or ""))
+              print("PAPER_HISTORY_SCAN",json.dumps({"pages_read":page,"total_pages":total_pages,
+                  "rows_examined":all_seen,"snapshot":snapshot},separators=(",",":")),flush=True)
+              print("PAPER_DAY_SUMMARY",json.dumps({
+                  "date_ist":"2026-12-23","start_ist":"2026-12-23T00:00:00+05:30",
+                  "end_ist":"2026-12-24T00:00:00+05:30","completed_trades_touching_day":len(daily),
+                  "entries_on_day":sum(1 for x in daily if x["entry_at_ist"] and x["entry_at_ist"][:10]=="2026-12-23"),
+                  "exits_on_day":sum(1 for x in daily if x["exit_at_ist"] and x["exit_at_ist"][:10]=="2026-12-23")},
+                  separators=(",",":")),flush=True)
+              for t in daily:print("PAPER_DAY_TRADE",json.dumps(t,separators=(",",":")),flush=True)
+          except Exception as e:
+              print("PAPER_HISTORY_READ_ERROR",type(e).__name__,str(e)[:200],flush=True)
+          PY
+          echo "PAPER_TRADE_HISTORY_AUDIT_END"
           REMOTE
 # Read-only Live BTC readiness snapshot after bounded IOC activation guard, 2026-12-23.
