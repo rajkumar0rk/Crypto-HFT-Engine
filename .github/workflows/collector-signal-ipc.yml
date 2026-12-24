@@ -28,6 +28,7 @@ jobs:
           cargo test --features testnet-execution
           cargo build --release --features testnet-execution --bin demo-execution --bin crypto-hft-engine --bin demo-market-monitor
           bash -n deploy/vps/live.sh
+          bash -n deploy/vps/collector-signal-ipc.sh
           mkdir package
           cp target/release/crypto-hft-engine target/release/demo-market-monitor target/release/demo-execution deploy/vps/live.sh package/
           (cd package && sha256sum crypto-hft-engine demo-market-monitor demo-execution live.sh > SHA256SUMS)
