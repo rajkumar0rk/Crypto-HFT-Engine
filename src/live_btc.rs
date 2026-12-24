@@ -425,13 +425,24 @@ fn submission_shape_config(p:&Prepared,_now:u64,c:LiveConfig)->bool{
 // Reuse the exact original signal thresholds and Demo bounded IOC builder.
 pub fn plan(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str)->Option<Prepared>{plan_config(p,s,now,available,owned,pending,id,LiveConfig::default())}
 pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str,c:LiveConfig)->Option<Prepared>{
-    if pending||owned.unsigned_abs()>c.lots as u32||s.asset!=Asset::Btc||p.asset!=Asset::Btc{return None}
+    plan_config_diagnostic(p,s,now,available,owned,pending,id,c).ok()
+}
+/// Same Live planner with a stable rejection reason for per-signal diagnostics.
+/// This does not change the order payload or any Paper/Demo behavior.
+pub fn plan_config_diagnostic(
+    p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bool,id:&str,c:LiveConfig
+)->Result<Prepared,&'static str>{
+    if pending||owned.unsigned_abs()>c.lots as u32||s.asset!=Asset::Btc||p.asset!=Asset::Btc{
+        return Err("invalid_position_or_pending")
+    }
     let (direction,reduce_only)=match c.action(s,owned){
         Action::OpenLong=>(Direction::Buy,false),Action::OpenShort=>(Direction::Sell,false),
-        Action::CloseLong=>(Direction::Sell,true),Action::CloseShort=>(Direction::Buy,true),Action::Hold=>return None
+        Action::CloseLong=>(Direction::Sell,true),Action::CloseShort=>(Direction::Buy,true),
+        Action::Hold=>return Err("signal_hold")
     };
     let intent=Intent{id:id.to_owned(),product_id:p.id,side:direction,size:if reduce_only{owned.abs()}else{c.lots},reduce_only,before:owned};
-    let mut prepared=p.prepare_live_btc_config(&intent,s,now,available.min(c.capital_micro),c.capital_micro,c.leverage,c.lots)?;
+    let mut prepared=p.prepare_live_btc_config(&intent,s,now,available.min(c.capital_micro),c.capital_micro,c.leverage,c.lots)
+        .ok_or("product_margin_or_initial_stop_rejected")?;
     if !reduce_only{
         // Keep the proposed $1 planned risk budget independent of the 10x
         // liquidation buffer. This is an estimate, never a guaranteed stop fill.
@@ -441,20 +452,20 @@ pub fn plan_config(p:Product,s:Signal,now:u64,available:i64,owned:i32,pending:bo
         let notional=(limit.max(s.delta.ask as i128)*intent.size as i128+999)/1000;
         let fee=(notional*fee_ppm+999999)/1000000;
         let reserve_for_slippage=100_000i128;
-        let distance=(1_000_000i128-fee-reserve_for_slippage).checked_mul(1000)?/intent.size as i128;
-        if distance<=0{return None}
-        let old=prepared.stop_micro? as i128;
+        let distance=(1_000_000i128-fee-reserve_for_slippage).checked_mul(1000).ok_or("risk_budget_overflow")?/intent.size as i128;
+        if distance<=0{return Err("risk_budget_non_positive")}
+        let old=prepared.stop_micro.ok_or("initial_protective_stop_missing")? as i128;
         let stop=if direction==Direction::Buy{old.max((limit-distance+tick-1)/tick*tick)}
             else{old.min((limit+distance)/tick*tick)};
         if stop<=0||stop>i64::MAX as i128||
             (direction==Direction::Buy&&stop>=s.delta.bid as i128)||
-            (direction==Direction::Sell&&stop<=s.delta.ask as i128){return None}
+            (direction==Direction::Sell&&stop<=s.delta.ask as i128){return Err("protective_stop_invalid")}
         prepared.stop_micro=Some(stop as i64);
         prepared.body["bracket_stop_loss_price"]=json!(format!("{}.{:06}",stop/1_000_000,stop%1_000_000));
     }
-    let prepared=with_marketable_ioc(p,s,prepared)?;
-    // Do not reserve or journal an intent whose accepted quote has already expired.
-    (now<prepared.valid_until_ns).then_some(prepared)
+    let prepared=with_marketable_ioc(p,s,prepared).ok_or("ioc_price_band_or_marketability_rejected")?;
+    if now>=prepared.valid_until_ns{return Err("signal_expired_before_post")}
+    Ok(prepared)
 }
 pub fn report(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str)->Value{report_config(now,ready,available,fresh,preview,reason,LiveConfig::default())}
 pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview:Option<&Prepared>,reason:&str,c:LiveConfig)->Value{
