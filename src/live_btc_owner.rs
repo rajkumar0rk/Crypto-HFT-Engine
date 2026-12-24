@@ -1924,7 +1924,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             "account_preflight_verified":true,"signal_fresh":true,"live_signal_event_ready":true,
             "live_signal_event_sequence_gap":false,"live_signal_event_queue_pending":false,
             "live_signal_event_sequence":10,"live_signal_event_head_sequence":10,
-            "owned_lots":0,"pending":false,"deferred_accounting":0,"daily_loss_halted":false,
+            "owned_lots":0,"pending":false,"deferred_accounting":0,"actual_net_micro":-39664,"daily_loss_halted":false,
             "post_submission_in_flight":false,"intent_persistence_in_flight":false,"post_verification_in_flight":false
         });
         std::fs::write(&path,status.to_string()).unwrap();
