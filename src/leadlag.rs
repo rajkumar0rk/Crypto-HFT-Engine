@@ -241,7 +241,7 @@ impl Observer{
             let d=self.engine.update(asset,v,Some(q),now,None,None);
             self.last[i]=d.map(|d|d.signal);
             self.valid_pairs[i]+=u64::from(d.is_some());
-            if asset==Asset::Btc{self.shadow.on_quote_with_signal(asset,v,q,now,d.map(|d|d.signal));}
+            if asset==Asset::Btc{self.shadow.on_quote(asset,v,q,now);}
         }else{
             self.shadow.observe(source,received,b"",now);
             for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}
