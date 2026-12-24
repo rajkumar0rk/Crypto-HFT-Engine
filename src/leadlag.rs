@@ -239,9 +239,12 @@ impl Observer{
             let i=if asset==Asset::Btc{0}else{1};
             self.updates[i]+=1;
             let d=self.engine.update(asset,v,Some(q),now,None,None);
-            self.last[i]=d.map(|d|d.signal);
-            self.valid_pairs[i]+=u64::from(d.is_some());
-            if asset==Asset::Btc{self.shadow.on_quote(asset,v,q,now);}
+            let signal=if asset==Asset::Btc{
+                self.shadow.on_quote(asset,v,q,now);
+                self.shadow.paper_signal(asset,now)
+            }else{d.map(|d|d.signal)};
+            self.last[i]=signal;
+            self.valid_pairs[i]+=u64::from(signal.is_some());
         }else{
             self.shadow.observe(source,received,b"",now);
             for asset in [Asset::Btc,Asset::Eth]{self.engine.update(asset,venue,None,now,None,None);}
@@ -251,11 +254,15 @@ impl Observer{
     }
     pub fn live_signals(&self,now:u64)->[Option<Signal>;2]{
         if !self.shadow.authoritative(){return [None;2]}
-        self.last.map(|s|s.and_then(|s|Signal::new(s.asset,s.binance,s.delta,now)))
+        let mut signals=self.last.map(|s|s.and_then(|s|Signal::new(s.asset,s.binance,s.delta,now)));
+        // BTC is sourced only from the actual Paper Shadow Runtime.
+        signals[0]=self.shadow.paper_signal(Asset::Btc,now);
+        signals
     }
     pub fn report(&self,now:u64)->serde_json::Value{
         let rows=[Asset::Btc,Asset::Eth].into_iter().enumerate().map(|(i,asset)|{
-            let fresh=self.last[i].and_then(|s|Signal::new(asset,s.binance,s.delta,now));
+            let fresh=if asset==Asset::Btc{self.shadow.paper_signal(asset,now)}
+                else{self.last[i].and_then(|s|Signal::new(asset,s.binance,s.delta,now))};
             let rules=fresh.map(|s|s.evaluate());
             let flat=rules.map(|r|format!("{:?}",r.flat));
             serde_json::json!({"asset":if i==0{"BTC"}else{"ETH"},"quote_updates":self.updates[i],"valid_pairs":self.valid_pairs[i],
@@ -268,6 +275,20 @@ impl Observer{
 }
 #[cfg(test)]mod observer_tests{
     use super::*;
+    #[test]fn live_btc_signal_is_the_authoritative_paper_shadow_signal(){
+        let t=1_775_000_000_000_000_000u64;
+        let paper_dir=std::env::temp_dir().join(format!("observer-paper-signal-{}-{}",std::process::id(),t));
+        let mut o=Observer::default();
+        o.shadow=crate::leadlag_native_paper::Shadow::open_percent(&paper_dir,1667).unwrap();
+        std::fs::write(paper_dir.join("active"),b"paper-only").unwrap();o.refresh_paper_activation();
+        o.observe(0,t,br#"{"type":"ob_l1","sy":"BTCUSD","bp":"50000","ap":"50000.5","bs":"5","as":"5","ts":1775000000000000}"#,t);
+        o.observe(1,t,br#"{"stream":"btcusdt@bookTicker","data":{"e":"bookTicker","s":"BTCUSDT","b":"50113","a":"50114","B":"1","A":"1","T":1775000000000,"E":1775000000000,"u":2}}"#,t);
+        let live=o.live_signals(t)[0].unwrap();
+        let paper=o.shadow.paper_signal(Asset::Btc,t).unwrap();
+        assert_eq!(live.trace_id(),paper.trace_id());
+        assert_eq!(live.evaluate().flat,Action::OpenLong);
+        drop(o);std::fs::remove_dir_all(paper_dir).unwrap();
+    }
     #[test]fn observer_is_btc_only_and_rejects_old_quote_pairs(){
         let mut o=Observer::default();let t=1_775_000_000_000_000_000u64;
         o.observe(0,t,br#"{"type":"ob_l1","sy":"BTCUSD","bp":"50000","ap":"50000.5","bs":"5","as":"5","ts":1775000000000000}"#,t);
