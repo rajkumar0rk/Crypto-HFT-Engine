@@ -103,7 +103,8 @@ jobs:
               s.get("live_signal_event_sequence",0)==s.get("live_signal_event_head_sequence",-1) and
               s.get("signal_fresh") is True and
               s.get("owned_lots")==0 and s.get("pending") is False and
-              s.get("deferred_accounting")==0 and s.get("daily_loss_halted") is False and
+              s.get("deferred_accounting")==0 and s.get("actual_net_micro") is not None and
+              s.get("daily_loss_halted") is False and
               s.get("post_submission_in_flight") is False and
               s.get("intent_persistence_in_flight") is False and
               s.get("post_verification_in_flight") is False
@@ -146,7 +147,7 @@ jobs:
               s.get("live_signal_event_queue_pending") is False and
               s.get("live_signal_event_sequence",0)==s.get("live_signal_event_head_sequence",-1) and
               s.get("owned_lots")==0 and s.get("pending") is False and
-              s.get("deferred_accounting")==0 and
+              s.get("deferred_accounting")==0 and s.get("actual_net_micro") is not None and
               s.get("post_submission_in_flight") is False and
               s.get("intent_persistence_in_flight") is False and
               s.get("post_verification_in_flight") is False
