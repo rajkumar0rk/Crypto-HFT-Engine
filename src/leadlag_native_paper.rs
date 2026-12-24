@@ -134,6 +134,20 @@ impl Shadow{
         if trade.is_some(){self.closed[i]+=1;}
         self.persist(before,i,trade);
     }
+    /// Paper accounting driven by the same synchronized signal pair published
+    /// to Live; the local quote cache remains responsible for modeled fills.
+    pub(crate) fn on_quote_with_signal(&mut self,a:Asset,v:Venue,q:crate::Quote,now:u64,signal:Option<crate::leadlag::Signal>){
+        let i=idx(a);self.updates[i]+=1;
+        if !self.can_step(){return}
+        let before=self.runtime.paper;self.advance(a,now);let ev=self.evidence(a);
+        let trade=if let Some(gap)=self.gap_ppm{
+            self.runtime.market_percent_with_signal(a,v,Some(q),now,ev,gap,signal)
+        }else{
+            self.runtime.market(a,v,Some(q),now,ev)
+        };
+        if trade.is_some(){self.closed[i]+=1;}
+        self.persist(before,i,trade);
+    }
     pub fn observe(&mut self,source:u8,received:u64,bytes:&[u8],now:u64){
         if source>1{return}
         let venue=if source==0{Venue::Delta}else{Venue::Binance};

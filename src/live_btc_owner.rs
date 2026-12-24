@@ -5,6 +5,7 @@ use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
+const LIVE_EVENT_MAX_AGE_NS:u64=100_000_000;
 
 #[derive(Clone,Copy,Default)]
 struct HotPathMetrics{
@@ -935,6 +936,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
     let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
+    let mut live_event_epoch=0u64;let mut live_event_cursor=0u64;let mut live_event_initialized=false;
     let store=std::sync::Arc::new(Store::open(&root.join("data/live-btc/orders"))?);
     let out=root.join("public/live-btc.json");
     let p=reader.identity_product(account).await?;
@@ -1010,8 +1012,43 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut hot_path=HotPathMetrics::default();
     let mut hot_path_distribution=HotPathDistribution::default();
     loop{
-        let now=journal::utc_ns()?;let sig=ipc.latest.borrow().signals(now)[0];
+        let now=journal::utc_ns()?;
+        let latest=*events.borrow_and_update();
+        let sig=latest.signals(now)[0];
+        let mut admission_signal=sig;
+        let mut admission_ipc_timestamps=latest.production_timestamps_ns();
+        let mut event_queue_pending=false;
+        let mut signal_event_gap=false;
+        if !live_event_initialized||latest.live_event_epoch()!=live_event_epoch{
+            live_event_initialized=true;
+            live_event_epoch=latest.live_event_epoch();
+            live_event_cursor=latest.live_event_head_sequence();
+        }else{
+            match latest.live_event_after(live_event_cursor){
+                Ok(Some(event))=>{
+                    live_event_cursor=event.sequence;
+                    admission_signal=event.signal.and_then(|signal|{
+                        if now.saturating_sub(signal.observed_ns)>LIVE_EVENT_MAX_AGE_NS{return None}
+                        Signal::new(signal.asset,signal.binance,signal.delta,now)
+                    });
+                    admission_ipc_timestamps=Some((event.published_ns,event.received_ns));
+                    event_queue_pending=latest.has_live_event_after(live_event_cursor);
+                }
+                Ok(None)=>{}
+                Err(())=>{
+                    live_event_cursor=latest.live_event_head_sequence();
+                    admission_signal=None;
+                    event_queue_pending=false;
+                    signal_event_gap=true;
+                }
+            }
+        }
         let mut state="waiting_for_signal";
+        if signal_event_gap&&!s.integrity_halted{
+            let mut next=s.clone();next.integrity_halted=true;
+            store.commit_worker(&mut next).await?;s=next;
+            verification_failure=Some("live_signal_event_sequence_gap".into());
+        }
         // Wallet cashflow is sampled in the background only while flat. A
         // completed snapshot is applied only to the exact state sequence it
         // observed; it never delays a signal or order POST.
@@ -1023,8 +1060,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         // unresolved entry. Persist the exit request before reconciliation can
         // clear pending state and the market signal can disappear.
         let exit_position=exit_position(&s);
-        let exit_signal_observed=exit_position!=0&&sig.is_some_and(|signal|
-            matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort));
+        let exit_signal_observed=exit_position!=0&&(
+            sig.is_some_and(|signal|matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort))||
+            admission_signal.is_some_and(|signal|matches!(s.config.action(signal,exit_position),crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort))
+        );
         if s.pending.is_some()&&exit_signal_observed&&!s.exit_requested{
             if journal_task.is_some(){exit_latch_pending=true;}
             else{let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;}
@@ -1397,11 +1436,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }
                 }
             }
-            else if let Some(signal)=sig{
+            else if let Some(signal)=admission_signal{
                 let owner_to_post_started=Instant::now();
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
-                let mut measured=HotPathMetrics::for_signal(signal,t,ipc.latest.borrow().production_timestamps_ns());
+                let mut measured=HotPathMetrics::for_signal(signal,t,admission_ipc_timestamps);
                 let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
                 if let Some(prepared)=prepared{
                     // Mark the client identity as possibly submitted in memory,
@@ -1490,6 +1529,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
             v["execution_latency"]=hot_path.report();
             v["execution_latency_percentiles"]=hot_path_distribution.report();
+            v["live_signal_event_epoch"]=json!(live_event_epoch);
+            v["live_signal_event_sequence"]=json!(live_event_cursor);
+            v["live_signal_event_head_sequence"]=json!(latest.live_event_head_sequence());
+            v["live_signal_event_queue_pending"]=json!(event_queue_pending);
+            v["live_signal_event_sequence_gap"]=json!(signal_event_gap);
             v["order_pool_warmed"]=json!(reader.order_pool_warmed());
             let private_status=*private_ws.borrow_and_update();
             v["private_ws"]=private_status.report(crate::status::unix_ms());
@@ -1511,16 +1555,20 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
             last_status=Instant::now();
         }
-        tokio::select!{
-            _=events.changed()=>{},
-            _=accounting_notify.notified()=>{},
-            _=private_wake.notified()=>{
-                // Wake the existing REST reconciler immediately. This is a
-                // hint only: it cannot clear pending state or confirm a fill.
-                last_reconcile=Instant::now()-Duration::from_millis(500);
-            },
-            _=private_ws.changed()=>{},
-            _=tokio::time::sleep(Duration::from_millis(100))=>{}
+        if event_queue_pending{
+            tokio::task::yield_now().await;
+        }else{
+            tokio::select!{
+                _=events.changed()=>{},
+                _=accounting_notify.notified()=>{},
+                _=private_wake.notified()=>{
+                    // Wake the existing REST reconciler immediately. This is a
+                    // hint only: it cannot clear pending state or confirm a fill.
+                    last_reconcile=Instant::now()-Duration::from_millis(500);
+                },
+                _=private_ws.changed()=>{},
+                _=tokio::time::sleep(Duration::from_millis(100))=>{}
+            }
         }
     }
 }
