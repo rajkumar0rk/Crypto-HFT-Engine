@@ -1208,7 +1208,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             next.signal_gap_recovery_required=true;
             next.signal_gap_recovery_checks=0;
             next.signal_gap_recovery_last_key=None;
-            if next!=s{store.commit_worker(&mut next).await?;s=next;}
+            if !s.signal_gap_recovery_required||s.signal_gap_recovery_checks!=0||s.signal_gap_recovery_last_key.is_some(){
+                store.commit_worker(&mut next).await?;s=next;
+            }
             verification_failure=Some("live_signal_event_sequence_gap".into());
         }
         if s.signal_gap_recovery_required{
@@ -1883,6 +1885,59 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert_ne!(prepared.body["limit_price"],retry.body["limit_price"]);
         restored.mark_submission_attempted(&retry).unwrap();
         assert_eq!(restored.ioc_entry_attempts,2);
+    }
+    #[test]fn signal_gap_recovery_requires_three_distinct_fresh_paper_pairs(){
+        let t=1_775_000_000_000_000_000u64;
+        let q=|at:u64,seq:u64|crate::Quote{
+            bid:50_000_000_000+(seq as i64)*1_000_000,
+            ask:50_001_000_000+(seq as i64)*1_000_000,
+            bid_size:10,ask_size:10,exchange_ns:at,received_ns:at,sequence:seq
+        };
+        let make=|at:u64,seq:u64|Signal::new(
+            Asset::Btc,
+            crate::Quote{bid:q(at,seq).bid+150_000_000,ask:q(at,seq).ask+150_000_000,..q(at,seq)},
+            q(at,seq),at
+        ).unwrap();
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        s.signal_gap_recovery_required=true;
+        assert!(s.observe_signal_gap_recovery(Some(make(t,1)),true));
+        assert_eq!(s.signal_gap_recovery_checks,1);
+        assert!(!s.observe_signal_gap_recovery(Some(make(t,1)),true));
+        assert_eq!(s.signal_gap_recovery_checks,1);
+        assert!(s.observe_signal_gap_recovery(None,false));
+        assert_eq!(s.signal_gap_recovery_checks,0);
+        assert!(s.signal_gap_recovery_required);
+        assert!(s.observe_signal_gap_recovery(Some(make(t+1_000_000,2)),true));
+        assert!(s.observe_signal_gap_recovery(Some(make(t+2_000_000,3)),true));
+        assert_eq!(s.signal_gap_recovery_checks,2);
+        assert!(s.observe_signal_gap_recovery(Some(make(t+3_000_000,4)),true));
+        assert_eq!(s.signal_gap_recovery_checks,3);
+        assert!(!s.signal_gap_recovery_required);
+    }
+    #[test]fn gap_only_halt_migration_requires_fresh_exact_status_and_flat_state(){
+        let path=std::env::temp_dir().join(format!("live-gap-only-{}-{}.json",std::process::id(),crate::journal::utc_ns().unwrap()));
+        let now=crate::journal::utc_ns().unwrap();
+        let status=json!({
+            "mode":"live_btc_execution","state":"integrity_halted","updated_ms":now/1_000_000,
+            "verification_failure":"live_signal_event_sequence_gap","integrity_halted":true,"orders_enabled":false,
+            "account_preflight_verified":true,"signal_fresh":true,"live_signal_event_ready":true,
+            "live_signal_event_sequence_gap":false,"live_signal_event_queue_pending":false,
+            "live_signal_event_sequence":10,"live_signal_event_head_sequence":10,
+            "owned_lots":0,"pending":false,"deferred_accounting":0,"daily_loss_halted":false,
+            "post_submission_in_flight":false,"intent_persistence_in_flight":false,"post_verification_in_flight":false
+        });
+        std::fs::write(&path,status.to_string()).unwrap();
+        assert!(prior_status_proves_gap_only(&path,now));
+        let mut bad=status.clone();bad["live_signal_event_sequence_gap"]=json!(true);
+        std::fs::write(&path,bad.to_string()).unwrap();
+        assert!(!prior_status_proves_gap_only(&path,now));
+        let mut bad=status.clone();bad["verification_failure"]=json!("position_journal_mismatch");
+        std::fs::write(&path,bad.to_string()).unwrap();
+        assert!(!prior_status_proves_gap_only(&path,now));
+        let mut bad=status.clone();bad["owned_lots"]=json!(1);
+        std::fs::write(&path,bad.to_string()).unwrap();
+        assert!(!prior_status_proves_gap_only(&path,now));
+        std::fs::remove_file(path).unwrap();
     }
     #[test]fn live_restart_migrates_two_attempt_legacy_no_match_to_final_retry(){
         let t=1_775_000_000_000_000_000u64;
