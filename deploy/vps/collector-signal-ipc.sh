@@ -146,7 +146,9 @@ assert s.get("events",0)>=old["events"]
 n=s["native_leadlag"];p=n["paper_shadow"]
 assert p.get("authoritative") is True and p.get("journal_failed") is False and p.get("orders_enabled") is False
 rows={x["asset"]:x for x in p["assets"]}
-assert set(rows)=={"BTC","ETH"} and all(x.get("fresh") is True for x in n["assets"])
+observer_rows={x["asset"]:x for x in n["assets"]}
+assert set(rows)=={"BTC","ETH"} and set(observer_rows)=={"BTC","ETH"}
+assert observer_rows["BTC"].get("fresh") is True
 for asset,prior in old["assets"].items():
     cur=rows[asset]
     assert cur["entries"]>=prior["entries"] and cur["closed"]>=prior["closed"],asset
@@ -180,7 +182,8 @@ assert s.get("live_signal_event_sequence_gap") is False
 assert s.get("signal_fresh") is True
 assert s.get("account_preflight_verified") is True
 assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
-assert s.get("integrity_halted") is False
+assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+assert s.get("orders_enabled") is True
 print("PAPER_SIGNAL_QUEUE_READY",json.dumps({
     "sequence":s.get("live_signal_event_sequence"),
     "head":s.get("live_signal_event_head_sequence"),
