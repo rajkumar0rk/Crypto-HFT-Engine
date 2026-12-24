@@ -51,7 +51,8 @@ jobs:
                   "live_signal_event_ready","live_signal_event_sequence","live_signal_event_head_sequence",
                   "live_signal_event_queue_pending","live_signal_event_sequence_gap","owned_lots","pending",
                   "actual_entries","actual_closed","actual_net_micro","ioc_entry_attempts_in_signal_episode",
-                  "ioc_entry_retry_available","last_cancellation_reason","daily_loss_halted","integrity_halted",
+                  "ioc_entry_attempt_limit","ioc_entry_retry_available","last_signal_decision",
+                  "last_cancellation_reason","daily_loss_halted","integrity_halted",
                   "restart_recovery_verified","verification_failure")},separators=(",",":")))
               print("LIVE_PENDING_TRACE",json.dumps(live.get("pending_execution_trace"),separators=(",",":")))
               print("LIVE_ENTRY_TRACE",json.dumps(live.get("entry_execution_trace"),separators=(",",":")))
