@@ -141,8 +141,8 @@ s=json.loads((root/"public/status.json").read_text())
 old=json.loads(before.read_text())
 age=time.time()*1000-float(s["updated_ms"])
 assert s.get("state")=="running" and 0<=age<10000
-assert str(old["anchor_ns"])==s["anchor_ns"]
-assert s.get("events",0)>=old["events"]
+# The collector's process/clock anchor is expected to change on restart.
+# Validate durable Paper ledger state instead of comparing process-local counters.
 n=s["native_leadlag"];p=n["paper_shadow"]
 assert p.get("authoritative") is True and p.get("journal_failed") is False and p.get("orders_enabled") is False
 rows={x["asset"]:x for x in p["assets"]}
