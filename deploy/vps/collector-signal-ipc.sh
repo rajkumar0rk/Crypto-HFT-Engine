@@ -7,8 +7,34 @@ test "$(hostname -s)" = delta-demo-trading
 root="$HOME/.local/share/crypto-hft-engine"
 unit=crypto-hft-engine-collector.service
 worker=crypto-hft-engine-worker.service
+live_unit=crypto-hft-engine-live-btc-execution.service
 test -f "$root/data/native-paper/active"
+test -f "$root/data/native-paper-live-1667/active"
 ! systemctl --user is-active --quiet crypto-hft-engine-leadlag-paper.service
+# The collector restart briefly interrupts the signal feed. Refuse cutover unless
+# the separately armed Live owner is fresh, reconciled, protected and flat.
+systemctl --user is-active --quiet "$live_unit"
+live_pid="$(systemctl --user show "$live_unit" -p MainPID --value)"
+test "$live_pid" -gt 0
+python3 - "$root/public/live-btc.json" "$live_pid" <<'PY_LIVE_GUARD'
+import json,sys,time
+path,pid=sys.argv[1:]
+s=json.load(open(path))
+with open("/proc/"+pid+"/environ","rb") as f:
+    flags=[x.decode() for x in f.read().split(b"\\0") if x.startswith(b"HFT_LIVE_WRITE=")]
+age=time.time()*1000-float(s["updated_ms"])
+assert flags==["HFT_LIVE_WRITE=YES"]
+assert s.get("mode")=="live_btc_execution" and s.get("state")=="waiting_for_signal"
+assert 0<=age<10000
+assert s.get("account_preflight_verified") is True
+assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
+assert s.get("orders_enabled") is True and s.get("signal_fresh") is True
+assert s.get("owned_lots")==0 and s.get("pending") is False and s.get("deferred_accounting")==0
+for key in ("post_submission_in_flight","intent_persistence_in_flight","post_verification_in_flight"):
+    assert s.get(key) is False
+assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
+print("LIVE_PRE_COLLECTOR_RESTART_FLAT_GATE=PASS")
+PY_LIVE_GUARD
 test "$(df -Pk "$root"|awk 'NR==2{print $4}')" -ge 6291456
 test "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 262144
 stage=$(mktemp -d "$HOME/.hft-no-raw-XXXXXX")
