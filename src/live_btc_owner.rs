@@ -1028,6 +1028,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let mut admission_ipc_timestamps=None;
         let mut event_queue_pending=false;
         let mut signal_event_gap=false;
+        let mut paper_publisher_ready=false;
         if latest.live_event_epoch()!=0&&(!live_event_initialized||latest.live_event_epoch()!=live_event_epoch){
             live_event_initialized=true;
             live_event_epoch=latest.live_event_epoch();
@@ -1037,7 +1038,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             live_event_cursor=latest.live_event_base_sequence();
         }
         if live_event_initialized{
-            admission_signal=fresh_paper_snapshot_signal(sig,now,true);
+            // An epoch heartbeat alone is not readiness. Require at least one
+            // real sequenced Paper signal before allowing snapshot retries.
+            paper_publisher_ready=latest.live_event_head_sequence()>0;
+            admission_signal=fresh_paper_snapshot_signal(sig,now,paper_publisher_ready);
             admission_ipc_timestamps=admission_signal.and_then(|_|latest.production_timestamps_ns());
             match latest.live_event_after(live_event_cursor){
                 Ok(Some(event))=>{
@@ -1058,8 +1062,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     admission_ipc_timestamps=None;
                     event_queue_pending=false;
                     signal_event_gap=true;
+                    paper_publisher_ready=false;
                 }
             }
+            paper_publisher_ready=paper_publisher_ready&&latest.live_event_head_sequence()>0;
         }
         let mut state="waiting_for_signal";
         if signal_event_gap&&!s.integrity_halted{
@@ -1527,7 +1533,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
         }
-        if startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!live_event_initialized&&state=="waiting_for_signal"{
+        if startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!paper_publisher_ready&&state=="waiting_for_signal"{
             state="waiting_for_paper_signal_publisher";
         }
         // Evaluate the owned-position exit rule on every owner-loop turn,
@@ -1550,7 +1556,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
             v["execution_latency"]=hot_path.report();
             v["execution_latency_percentiles"]=hot_path_distribution.report();
-            v["live_signal_event_ready"]=json!(live_event_initialized&&!signal_event_gap);
+            v["live_signal_event_ready"]=json!(paper_publisher_ready&&!signal_event_gap);
             v["live_signal_event_epoch"]=json!(live_event_epoch);
             v["live_signal_event_sequence"]=json!(live_event_cursor);
             v["live_signal_event_head_sequence"]=json!(latest.live_event_head_sequence());
@@ -1565,7 +1571,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
             v["verification_failure"]=json!(verification_failure);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&live_event_initialized&&!signal_event_gap);
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap);
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             if status_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=status_task.take().unwrap();
