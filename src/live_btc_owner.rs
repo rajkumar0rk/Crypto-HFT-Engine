@@ -453,11 +453,12 @@ impl State{
         hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
     }
-    // One-time recovery for journals written before no_match_at_price was
-    // admitted by the bounded zero-fill retry policy. Only the exact last
-    // strategy-owned, flat, terminal IOC receipt may unlock its one retry.
+    // One-time recovery for journals written before the expanded bounded
+    // zero-fill retry budget. Only the exact last strategy-owned, flat,
+    // terminal IOC receipt may unlock one remaining fresh-quote retry.
     fn migrate_legacy_no_match_retry(&mut self)->bool{
-        if self.owned!=0||self.pending.is_some()||self.ioc_entry_attempts!=1||
+        if self.owned!=0||self.pending.is_some()||self.ioc_entry_attempts==0||
+            self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||
             self.ioc_entry_retry_allowed||self.ioc_entry_side.is_none(){return false}
         let Some(last)=self.last_terminal.as_ref() else{return false};
         // last_terminal.order is a TerminalReceipt; its exchange OrderEvidence
@@ -1035,8 +1036,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let (wallet,_)=wallet_balance_config(&reader.get("/v2/wallet/balances","",false).await?,account,config)?;
         let mut s=State::new_config(account,p.id,wallet,journal::utc_ns()?,config)?;store.commit_worker(&mut s).await?;s
     };
-    // Persist a narrowly validated recovery of the current pre-fix no-match
-    // IOC state so its single fresh-quote retry is not lost until a Hold re-arm.
+    // Persist a narrowly validated recovery of an exhausted legacy no-match
+    // IOC episode so one remaining bounded fresh-quote retry is not lost.
     if s.migrate_legacy_no_match_retry(){store.commit_worker(&mut s).await?;}
     // A Some(false) pending record is a write-ahead intent for which this
     // process never started the POST. It is safe to retire after a crash.
@@ -1790,6 +1791,61 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert_ne!(prepared.body["limit_price"],retry.body["limit_price"]);
         restored.mark_submission_attempted(&retry).unwrap();
         assert_eq!(restored.ioc_entry_attempts,2);
+    }
+    #[test]fn live_restart_migrates_two_attempt_legacy_no_match_to_final_retry(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:100_000_000,ask_size:100_000_000,exchange_ns:t,received_ns:t,sequence:1};
+        let first_signal=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+
+        // First verified no-match cancellation consumes attempt one.
+        let first=s.admit_and_begin(first_signal,t,product).unwrap();
+        s.mark_submission_attempted(&first).unwrap();
+        let first_response=json!({"success":true,"result":{
+            "id":126,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":first.intent.id,
+            "side":"buy","size":1,"unfilled_size":1,"reduce_only":false,"state":"cancelled",
+            "order_type":"limit_order","time_in_force":"ioc","limit_price":first.body["limit_price"],
+            "cancellation_reason":"no_match_at_price"
+        }});
+        let first_receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&first_response,&first.intent,42,&first.body).unwrap();
+        s.confirm(&first_receipt,0,true,None,t+1).unwrap();
+        assert_eq!(s.ioc_entry_attempts,1);
+        assert!(s.ioc_entry_retry_allowed);
+
+        // A second fresh quote is also verified as a zero-fill no-match.
+        let delta2=crate::Quote{bid:q.bid+1_000_000,ask:q.ask+1_000_000,exchange_ns:t+2_000_000,received_ns:t+2_000_000,sequence:2,..q};
+        let binance2=crate::Quote{bid:delta2.bid+150_000_000,ask:delta2.ask+150_000_000,..delta2};
+        let second_signal=Signal::new(Asset::Btc,binance2,delta2,t+2_000_000).unwrap();
+        let second=s.admit_and_begin(second_signal,t+2_000_000,product).unwrap();
+        s.mark_submission_attempted(&second).unwrap();
+        let second_response=json!({"success":true,"result":{
+            "id":127,"user_id":42,"product_symbol":"BTCUSD","product_id":27,"client_order_id":second.intent.id,
+            "side":"buy","size":1,"unfilled_size":1,"reduce_only":false,"state":"cancelled",
+            "order_type":"limit_order","time_in_force":"ioc","limit_price":second.body["limit_price"],
+            "cancellation_reason":"no_match_at_price"
+        }});
+        let second_receipt=demo_reconcile::live_limit_ioc_terminal_receipt(&second_response,&second.intent,42,&second.body).unwrap();
+        s.confirm(&second_receipt,0,true,None,t+2_000_001).unwrap();
+        assert_eq!(s.ioc_entry_attempts,2);
+        assert!(s.ioc_entry_retry_allowed);
+
+        // The previous binary persisted this exhausted state with retry_allowed=false.
+        s.ioc_entry_retry_allowed=false;
+        let encoded=serde_json::to_vec(&s).unwrap();
+        let mut restored:State=serde_json::from_slice(&encoded).unwrap();
+        assert!(restored.migrate_legacy_no_match_retry());
+        assert!(restored.ioc_entry_retry_allowed);
+        assert!(!restored.migrate_legacy_no_match_retry());
+
+        // Only one final attempt remains in the expanded budget.
+        let delta3=crate::Quote{bid:q.bid+2_000_000,ask:q.ask+2_000_000,exchange_ns:t+4_000_000,received_ns:t+4_000_000,sequence:3,..q};
+        let binance3=crate::Quote{bid:delta3.bid+150_000_000,ask:delta3.ask+150_000_000,..delta3};
+        let third_signal=Signal::new(Asset::Btc,binance3,delta3,t+4_000_000).unwrap();
+        let third=restored.admit_and_begin(third_signal,t+4_000_000,product).unwrap();
+        restored.mark_submission_attempted(&third).unwrap();
+        assert_eq!(restored.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
+        assert!(!restored.ioc_entry_retry_allowed);
     }
     #[test]fn live_zero_fill_ioc_does_not_retry_exchange_risk_rejections(){
         let t=1_775_000_000_000_000_000u64;
