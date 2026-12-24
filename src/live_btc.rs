@@ -75,17 +75,13 @@ impl LiveConfig {
     }
     #[inline]
     pub fn action(self,s:Signal,owned:i32)->Action{
-        let l=s.binance.bid as i128-s.delta.ask as i128;
-        let sh=s.binance.ask as i128-s.delta.bid as i128;
-        let ask=s.delta.ask as i128;
-        let bid=s.delta.bid as i128;
-        match owned{
-            0 if l*1_000_000>=ask*LIVE_ENTRY_GAP_PPM=>Action::OpenLong,
-            0 if sh*1_000_000<=-bid*LIVE_ENTRY_GAP_PPM=>Action::OpenShort,
-            n if n>0&&sh*4_000_000<=bid*LIVE_EXIT_GAP_QUARTER_PPM=>Action::CloseLong,
-            n if n<0&&l*4_000_000>=-ask*LIVE_EXIT_GAP_QUARTER_PPM=>Action::CloseShort,
-            _=>Action::Hold,
-        }
+        let position=match owned{
+            0=>None,
+            n if n>0=>Some(crate::Side::Long),
+            _=>Some(crate::Side::Short),
+        };
+        // Use the same evaluator as the Paper Runtime; Live supplies its own position.
+        s.evaluate().for_position(position)
     }
 }
 fn number(v:&Value)->Option<f64>{v.as_f64().or_else(||v.as_str()?.parse().ok()).filter(|x|x.is_finite())}
