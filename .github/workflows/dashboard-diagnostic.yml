@@ -186,5 +186,104 @@ jobs:
               print("PAPER_HISTORY_READ_ERROR",type(e).__name__,str(e)[:200],flush=True)
           PY
           echo "PAPER_TRADE_HISTORY_AUDIT_END"
+          echo "PAPER_SOURCE_DEEP_AUDIT_BEGIN"
+          systemctl --user is-active crypto-hft-engine-leadlag-paper.service 2>/dev/null || true
+          python3 - "$root" <<'PY'
+          import json,sys,sqlite3
+          from pathlib import Path
+          from datetime import datetime,timezone,timedelta
+          root=Path(sys.argv[1]); ist=timezone(timedelta(hours=5,minutes=30))
+          start=datetime(2026,12,23,tzinfo=ist).timestamp()
+          end=datetime(2026,12,24,tzinfo=ist).timestamp()
+          def ts(v,ns=False):
+              if v is None:return None
+              x=float(v)/(1e9 if ns else 1)
+              return datetime.fromtimestamp(x,ist).isoformat(timespec="seconds")
+          data=root/"data"
+          dirs=[data/"native-paper",*(data/f"native-paper-{g}" for g in (1250,1667,2222))]
+          for d in dirs:
+              if not d.is_dir():
+                  print("NATIVE_LANE_MISSING",str(d.relative_to(root)),flush=True);continue
+              records=sorted(d.glob("*.paper.json"))
+              if not records:
+                  print("NATIVE_LANE_EMPTY",json.dumps({"path":str(d.relative_to(root)),"active":(d/"active").is_file()}),flush=True);continue
+              last_entries=[0,0]; entries=[]; exits=[]; last_positions=[None,None]; bad=0
+              for p in records:
+                  try:r=json.loads(p.read_text())
+                  except Exception:bad+=1;continue
+                  lanes=r.get("lanes") or []
+                  if len(lanes)!=2:bad+=1;continue
+                  for i,lane in enumerate(lanes):
+                      count=int(lane.get("entries",0) or 0);pos=lane.get("position")
+                      if count>last_entries[i] and pos:
+                          at=pos.get("at")
+                          row={"asset":("BTC","ETH")[i],"side":pos.get("side"),"entry":pos.get("entry"),
+                              "entry_at_ist":ts(at,True),"entry_signal_ns":pos.get("entry_signal_ns"),
+                              "entry_signal_key":pos.get("entry_signal_key"),"journal_seq":r.get("seq")}
+                          entries.append(row)
+                      last_entries[i]=max(last_entries[i],count)
+                      last_positions[i]=pos
+                  trade=r.get("trade")
+                  if trade:
+                      i=r.get("asset")
+                      if i not in (0,1):bad+=1;continue
+                      exits.append({"asset":("BTC","ETH")[i],"side":trade.get("side"),
+                          "entry":trade.get("entry"),"exit":trade.get("exit"),
+                          "entry_at_ist":ts(trade.get("entry_at"),True),"exit_at_ist":ts(trade.get("exit_at"),True),
+                          "gross_usd":(trade.get("gross_micro") or 0)/1e6,
+                          "fees_usd":(trade.get("fees_micro") or 0)/1e6,
+                          "funding_usd":None if trade.get("funding_micro") is None else trade.get("funding_micro")/1e6,
+                          "net_usd":None if trade.get("net_micro") is None else trade.get("net_micro")/1e6,
+                          "entry_signal_id":trade.get("entry_signal_id"),"exit_signal_id":trade.get("exit_signal_id"),
+                          "journal_seq":r.get("seq")})
+              day_entries=[x for x in entries if x["entry_at_ist"] and x["entry_at_ist"][:10]=="2026-12-23"]
+              day_exits=[x for x in exits if x["exit_at_ist"] and x["exit_at_ist"][:10]=="2026-12-23"]
+              print("NATIVE_LANE_DAY_SUMMARY",json.dumps({"path":str(d.relative_to(root)),"active":(d/"active").is_file(),
+                  "records":len(records),"bad_records":bad,"entries_lifetime":last_entries,
+                  "entries_opened_dec23":len(day_entries),"exits_closed_dec23":len(day_exits),
+                  "latest_positions":last_positions},separators=(",",":")),flush=True)
+              for x in day_entries:print("NATIVE_LANE_DAY_ENTRY",json.dumps({"path":str(d.relative_to(root)),**x},separators=(",",":")),flush=True)
+              for x in day_exits:print("NATIVE_LANE_DAY_EXIT",json.dumps({"path":str(d.relative_to(root)),**x},separators=(",",":")),flush=True)
+          # Original Lead-Lag B SQLite journals, both the archived cutover
+          # copy and any still-present service database. All connections read-only.
+          candidates=[]
+          for base in (root/"m8-final",root/"leadlag-state"):
+              if base.is_dir():
+                  candidates.extend(base.rglob("*.sqlite3"))
+          seen=set()
+          for p in sorted(candidates):
+              try:
+                  real=str(p.resolve())
+                  if real in seen:continue
+                  seen.add(real)
+                  con=sqlite3.connect(p.resolve().as_uri()+"?mode=ro",uri=True,timeout=2)
+                  con.execute("PRAGMA query_only=ON")
+                  tables={x[0] for x in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                  if "events" not in tables:
+                      con.close();continue
+                  cols={x[1] for x in con.execute("PRAGMA table_info(events)")}
+                  if not {"id","at","kind","payload"}.issubset(cols):
+                      con.close();continue
+                  rows=con.execute("SELECT id,at,kind,payload FROM events WHERE at>=? AND at<? ORDER BY at,id",(start,end)).fetchall()
+                  lane_rows=[]
+                  for rid,at,kind,payload in rows:
+                      if kind not in ("modeled_entry","modeled_trade_closed","entry_unfilled","modeled_exit_requested","modeled_margin_breach","pre_liquidation_requested"):continue
+                      try:v=json.loads(payload)
+                      except Exception:v={}
+                      lane_rows.append({"id":rid,"at_ist":ts(at),"kind":kind,"lane":v.get("lane"),
+                          "side":v.get("side"),"entry":v.get("entry"),"exit":v.get("exit"),
+                          "entry_at_ist":ts(v.get("entry_at")),"signal_entry_at":v.get("signal_entry_at"),
+                          "gross_usd":v.get("gross_usd"),"net_usd":v.get("net_usd"),
+                          "reason":v.get("reason"),"actual_fill":v.get("actual_fill"),
+                          "signal":v.get("signal")})
+                  count=con.execute("SELECT count(*) FROM events").fetchone()[0]
+                  con.close()
+                  print("LEGACY_SQLITE_DAY_SUMMARY",json.dumps({"path":str(p.relative_to(root)),"event_rows_lifetime":count,
+                      "events_on_dec23":len(lane_rows)},separators=(",",":")),flush=True)
+                  for x in lane_rows:print("LEGACY_SQLITE_DAY_EVENT",json.dumps({"path":str(p.relative_to(root)),**x},separators=(",",":")),flush=True)
+              except Exception as e:
+                  print("LEGACY_SQLITE_READ_ERROR",json.dumps({"path":str(p.relative_to(root)),"error":type(e).__name__,"detail":str(e)[:120]}),flush=True)
+          PY
+          echo "PAPER_SOURCE_DEEP_AUDIT_END"
           REMOTE
 # Read-only Live BTC readiness snapshot after bounded IOC activation guard, 2026-12-23.
