@@ -1806,13 +1806,37 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
                 let mut measured=HotPathMetrics::for_signal(signal,t,admission_ipc_timestamps);
-                let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,admission_event_sequence,&mut measured);
+                let mut prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,admission_event_sequence,&mut measured);
+                audit_recording_ok &= audit_recent_decisions(&audit,&next,&mut audited_decision_keys,&mut audited_decision_order);
+                if prepared.as_ref().is_some_and(|p|!p.intent.reduce_only)&&(!audit_recording_ok||!audit.is_healthy()){
+                    next.pending=None;
+                    next.exit_requested=false;
+                    let action=next.config.action(signal,next.owned);
+                    next.note_signal_decision(signal,t,action,20,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&next,&mut audited_decision_keys,&mut audited_decision_order);
+                    prepared=None;
+                    s=next.clone();
+                    state="signal_audit_degraded_blocks_entry";
+                }
                 if let Some(prepared)=prepared{
                     // Mark the client identity as possibly submitted in memory,
                     // then launch the durable commit and HTTP POST concurrently.
                     // The journal worker is queued first but its confirmation is
                     // intentionally not a precondition for network submission.
                     next.mark_submission_attempted(&prepared)?;
+                    let pending_for_audit=next.pending.as_ref();
+                    let _=audit.record(json!({
+                        "event_type":"order_submission_attempted",
+                        "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
+                        "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
+                        "client_order_id":prepared.intent.id,
+                        "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                        "reduce_only":prepared.intent.reduce_only,
+                        "size":prepared.intent.size,
+                        "limit_price":prepared.body.get("limit_price"),
+                        "time_in_force":prepared.body.get("time_in_force"),
+                        "ioc_entry_attempts":next.ioc_entry_attempts
+                    }));
                     let serialize_started=Instant::now();
                     let body=prepared.body.to_string();
                     let serialization_ns=elapsed_ns(serialize_started);
