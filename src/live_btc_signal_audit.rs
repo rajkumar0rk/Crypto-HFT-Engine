@@ -13,7 +13,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        mpsc::{self, SyncSender, TryRecvError, TrySendError},
         Arc, Mutex,
     },
     thread,
@@ -102,25 +102,39 @@ impl SignalAuditWriter {
                 let mut disconnected = false;
                 loop {
                     let mut batch = Vec::with_capacity(BATCH_SIZE);
+                    // Never write overflow-buffer records while older primary
+                    // channel records remain. Drain the primary channel fully
+                    // before merging overflow, preserving audit_sequence order
+                    // across batches (not merely within one batch).
+                    let mut primary_drained = false;
                     match rx.recv_timeout(Duration::from_millis(5)) {
                         Ok(event) => batch.push(event),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => primary_drained = true,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            disconnected = true;
+                            primary_drained = true;
+                        }
                     }
                     while batch.len() < BATCH_SIZE {
                         match rx.try_recv() {
                             Ok(event) => batch.push(event),
-                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Empty) => {
+                                primary_drained = true;
+                                break;
+                            }
                             Err(TryRecvError::Disconnected) => {
                                 disconnected = true;
+                                primary_drained = true;
                                 break;
                             }
                         }
                     }
 
-                    if let Ok(mut pending) = worker_overflow_events.try_lock() {
-                        if !pending.is_empty() {
-                            batch.extend(std::mem::take(&mut *pending));
+                    if primary_drained {
+                        if let Ok(mut pending) = worker_overflow_events.try_lock() {
+                            if !pending.is_empty() {
+                                batch.extend(std::mem::take(&mut *pending));
+                            }
                         }
                     }
 
