@@ -1272,6 +1272,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let mut event_queue_pending=false;
         let mut signal_event_gap=false;
         let mut paper_publisher_ready=false;
+        let mut audit_recording_ok=true;
         if latest.live_event_epoch()!=0&&(!live_event_initialized||latest.live_event_epoch()!=live_event_epoch){
             live_event_initialized=true;
             live_event_epoch=latest.live_event_epoch();
@@ -1315,6 +1316,16 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
             paper_publisher_ready=paper_publisher_ready&&latest.live_event_head_sequence()>0;
+        }
+        audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+        if signal_event_gap{
+            let _=audit.record(json!({
+                "event_type":"paper_signal_sequence_gap",
+                "live_event_epoch":live_event_epoch,
+                "last_consumed_sequence":live_event_cursor,
+                "publisher_head_sequence":latest.live_event_head_sequence(),
+                "action":"block_new_entries_until_sequence_recovery"
+            }));
         }
         let mut state="waiting_for_signal";
         if signal_event_gap&&!s.integrity_halted{
@@ -1368,6 +1379,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     s.note_signal_decision(signal,now,action,9,admission_event_sequence);
                 }
             }
+            audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
         }
         if s.pending.is_some(){
             if let Some(signal)=admission_signal{
@@ -1375,6 +1387,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let decision=if matches!(action,crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort){7}else{1};
                 s.note_signal_decision(signal,now,action,decision,admission_event_sequence);
             }
+            audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
             state=if post_task.is_some(){"post_submission_in_flight"}else if journal_task.is_some(){"intent_persisting"}else{"reconciling_unknown_or_terminal"};
             // A POST timeout is ambiguous, not proof of non-submission. Once
             // the POST task returns, always reconcile the durable client id.
@@ -1390,6 +1403,24 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     });
                 }
                 let post_started_ns=post_stages.post_invocation_utc_ns.unwrap_or_default();
+                let pending_for_audit=s.pending.as_ref();
+                let _=audit.record(json!({
+                    "event_type":"order_post_result",
+                    "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
+                    "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
+                    "client_order_id":pending_for_audit.map(|p|p.intent.id.as_str()),
+                    "side":pending_for_audit.map(|p|if p.intent.side==Direction::Buy{"buy"}else{"sell"}),
+                    "reduce_only":pending_for_audit.map(|p|p.intent.reduce_only),
+                    "post_invoked":post_stages.post_invoked,
+                    "post_started_ns":post_started_ns,
+                    "post_completed_ns":post_completed_ns,
+                    "post_success":post_result.is_ok(),
+                    "exchange_response_success":post_result.as_ref().ok().and_then(|v|v.get("success")).and_then(Value::as_bool),
+                    "exchange_order_id":post_result.as_ref().ok().and_then(|v|v.pointer("/result/id")).cloned(),
+                    "error":post_result.as_ref().err().map(|e|e.to_string()),
+                    "signal_to_post_invocation_ns":post_stages.signal_to_post_invocation_ns,
+                    "post_elapsed_ns":elapsed_ns
+                }));
                 hot_path.post_task_schedule_ns=Some(schedule_ns);
                 hot_path.post_validation_ns=Some(post_stages.validation_ns);
                 hot_path.post_serialization_ns=Some(post_stages.serialization_ns);
@@ -1568,7 +1599,30 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=reconcile_task.take().unwrap();
                 match h.await?{
-                    Ok(next)=>{s=next;startup_verified=true;refreshed=Instant::now();last_reconcile=Instant::now();}
+                    Ok(next)=>{
+                        if next.last_terminal!=s.last_terminal{
+                            if let Some(terminal)=next.last_terminal.as_ref(){
+                                let order=terminal.get("order").and_then(|v|v.get("order"));
+                                let diagnostics=terminal.get("order").and_then(|v|v.get("diagnostics"));
+                                let _=audit.record(json!({
+                                    "event_type":"exchange_terminal_receipt",
+                                    "signal_id":terminal.get("signal_id"),
+                                    "signal_observed_ns":terminal.get("signal_observed_ns"),
+                                    "client_order_id":terminal.get("client_order_id"),
+                                    "exchange_order_id":terminal.get("exchange_order_id"),
+                                    "reduce_only":terminal.get("reduce_only"),
+                                    "terminal_state":order.and_then(|v|v.get("terminal")),
+                                    "filled_lots":order.and_then(|v|v.get("filled")),
+                                    "requested_lots":order.and_then(|v|v.get("size")),
+                                    "side":order.and_then(|v|v.get("side")),
+                                    "cancellation_reason":diagnostics.and_then(|v|v.get("cancellation_reason")),
+                                    "position_lots_after_reconcile":terminal.get("position_lots"),
+                                    "stop_verified":terminal.get("stop_verified")
+                                }));
+                            }
+                        }
+                        s=next;startup_verified=true;refreshed=Instant::now();last_reconcile=Instant::now();
+                    }
                     Err(_)=>{last_reconcile=Instant::now();}
                 }
             }
@@ -1845,6 +1899,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["durable_exit_requested"]=json!(s.exit_requested);
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
+            v["signal_audit"]=audit.status();
+            v["signal_audit_healthy"]=json!(audit.is_healthy());
             v["pre_order_durable_ack_required"]=json!(true);
             v["hot_path_journal_gates_before_post"]=json!(true);
             v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
