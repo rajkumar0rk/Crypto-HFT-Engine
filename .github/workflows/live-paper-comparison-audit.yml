@@ -74,11 +74,12 @@ jobs:
           native_paper_trade_count=0
           for a in p["assets"]:
               history=a.get("native_history") or []
-              native_paper_trade_count+=len(history)
-              for trade in history:
-                  sid=trade.get("entry_signal_id")
-                  if sid:
-                      native_paper_by_entry[sid]={"asset":a["asset"],"side":trade.get("side"),"entry_at":trade.get("entry_at")}
+              if a["asset"]=="BTC":
+                  native_paper_trade_count+=len(history)
+                  for trade in history:
+                      sid=trade.get("entry_signal_id")
+                      if sid:
+                          native_paper_by_entry[sid]={"asset":a["asset"],"side":trade.get("side"),"entry_at":trade.get("entry_at")}
               row={k:a.get(k) for k in ("asset","entries","closed","wins","known_net_micro","unknown_trades","missing_funding","cash_micro","halted","mark_fresh","funding_fresh","terms_fresh","legacy_closed")}
               row["known_net_usd"]=None if row["known_net_micro"] is None else row["known_net_micro"]/1e6
               row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
@@ -181,17 +182,20 @@ jobs:
               if key:
                   terminal_by_order[key]={"journal_seq":n,"exchange_order_id":exchange_id,
                       "client_order_id":client_id,"terminal":order.get("terminal"),"filled":order.get("filled"),
-                      "side":order.get("side"),"size":order.get("size"),
+                      "reduce_only":order.get("reduce_only"),"side":order.get("side"),"size":order.get("size"),
                       "cancellation_reason":(receipt.get("diagnostics") or {}).get("cancellation_reason")}
           terminal_rows=sorted(terminal_by_order.values(),key=lambda row:row["journal_seq"])
           zero_fill_cancels=[row for row in terminal_rows if row.get("terminal")=="Cancelled" and row.get("filled")==0]
+          zero_fill_entry_cancels=[row for row in zero_fill_cancels if row.get("reduce_only") is False]
           cancel_reasons={}
-          for row in zero_fill_cancels:
+          for row in zero_fill_entry_cancels:
               reason=row.get("cancellation_reason") or "unknown"
               cancel_reasons[reason]=cancel_reasons.get(reason,0)+1
           print("LIVE_TERMINAL_ORDER_SUMMARY",json.dumps({"unique_terminal_orders":len(terminal_rows),
-              "zero_fill_cancelled":len(zero_fill_cancels),"cancellations_by_reason":cancel_reasons},separators=(",",":")))
-          for row in zero_fill_cancels[-20:]:
+              "zero_fill_cancelled_all":len(zero_fill_cancels),
+              "zero_fill_entry_cancelled":len(zero_fill_entry_cancels),
+              "entry_cancellations_by_reason":cancel_reasons},separators=(",",":")))
+          for row in zero_fill_entry_cancels[-20:]:
               print("LIVE_ZERO_FILL_CANCELLATION",json.dumps(row,separators=(",",":")))
           native_matches=sorted(set(native_paper_by_entry)&set(live_by_entry))
           native_unmatched=sorted((sid for sid in native_paper_by_entry if sid not in live_by_entry),
