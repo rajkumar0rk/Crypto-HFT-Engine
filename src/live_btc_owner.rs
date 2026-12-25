@@ -2132,6 +2132,18 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             exchange_ns:at,received_ns:at,sequence:sequence+1};
         Signal::new(Asset::Btc,binance,delta,at).unwrap()
     }
+    #[test]fn failed_signal_audit_does_not_mark_decision_as_persisted(){
+        let t=1_775_000_000_000_000_000u64;
+        let mut state=State::new(42,27,1_000_000_000,t).unwrap();
+        let signal=test_live_signal(t,1);
+        state.note_signal_decision(signal,t,crate::leadlag::Action::OpenLong,1,Some(7));
+        let audit=SignalAuditWriter::failed(Path::new("/tmp/failed-live-signal-audit.jsonl"),123,"disk unavailable".into());
+        let mut seen=HashSet::new();
+        let mut order=VecDeque::new();
+        assert!(!audit_recent_decisions(&audit,&state,&mut seen,&mut order));
+        assert!(seen.is_empty());
+        assert!(order.is_empty());
+    }
     #[test]fn queued_transition_precedes_newer_latest_snapshot(){
         let t=1_775_000_000_000_000_000u64;
         let queued=test_live_signal(t,1);
