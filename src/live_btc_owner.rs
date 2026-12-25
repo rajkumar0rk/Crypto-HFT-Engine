@@ -1539,6 +1539,29 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 }else{None}
                             };
                             if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
+                                let previous_signal_id=next.pending.as_ref().and_then(|p|p.trace.signal_id.clone());
+                                let _=audit.record(json!({
+                                    "event_type":"order_repriced_before_post",
+                                    "previous_signal_id":previous_signal_id,
+                                    "pricing_signal_id":latest.trace_id(),
+                                    "pricing_signal_observed_ns":latest.observed_ns,
+                                    "client_order_id":prepared.intent.id,
+                                    "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                                    "reduce_only":prepared.intent.reduce_only,
+                                    "old_limit_price":prepared.body.get("limit_price"),
+                                    "new_limit_price":fresh.body.get("limit_price")
+                                }));
+                                let _=audit.record(json!({
+                                    "event_type":"signal_decision",
+                                    "source":"latest_synchronized_quote_repricing",
+                                    "signal_id":latest.trace_id(),
+                                    "signal_observed_ns":latest.observed_ns,
+                                    "action":if prepared.intent.side==Direction::Buy{"OpenLong"}else{"OpenShort"},
+                                    "decision":"reprice_existing_order_intent",
+                                    "client_order_id":prepared.intent.id,
+                                    "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                                    "reduce_only":prepared.intent.reduce_only
+                                }));
                                 prepared=fresh;
                                 let serialize_started=Instant::now();
                                 pending_submission_body=Some(prepared.body.to_string());
