@@ -1,9 +1,9 @@
 //! Production BTC-only owner, compiled only with live-orders. No Demo
 //! credentials, journal, socket or mutable Demo state is used.
-use crate::{live_btc::{self,Reader,LiveConfig},demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::{Receiver,LiveSignalEvent},journal,status};
+use crate::{live_btc::{self,Reader,LiveConfig},live_btc_signal_audit::SignalAuditWriter,demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::{Receiver,LiveSignalEvent},journal,status};
 use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
-use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
+use std::{collections::{HashSet,VecDeque},path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const LIVE_EVENT_MAX_AGE_NS:u64=crate::leadlag::MAX_AGE_NS;
 const MAX_ENTRY_IOC_ATTEMPTS:u8=3;
@@ -317,6 +317,7 @@ fn signal_decision_label(code:u8)->&'static str{match code{
     13=>"risk_budget_non_positive",14=>"protective_stop_invalid",
     15=>"ioc_price_band_or_marketability_rejected",16=>"signal_expired_before_post",
     17=>"risk_budget_overflow",18=>"initial_protective_stop_missing",
+    20=>"signal_audit_unhealthy_blocks_entry",
     _=>"order_planning_rejected",
 }}
 fn plan_decision_code(reason:&str)->u8{match reason{
@@ -326,6 +327,54 @@ fn plan_decision_code(reason:&str)->u8{match reason{
     "signal_expired_before_post"=>16,"risk_budget_overflow"=>17,
     "initial_protective_stop_missing"=>18,_=>19,
 }}
+type AuditedDecisionKey=(u64,u64,u64,u8,u8);
+fn audit_recent_decisions(
+    audit:&SignalAuditWriter,state:&State,
+    seen:&mut HashSet<AuditedDecisionKey>,order:&mut VecDeque<AuditedDecisionKey>
+)->bool{
+    for d in &state.recent_signal_decisions{
+        let key=(d.signal_key,d.evaluated_ns,d.event_sequence.unwrap_or(0),d.action_code,d.decision_code);
+        if seen.contains(&key){continue}
+        let signal_id=Signal::trace_id_from_key(Asset::Btc,d.signal_key);
+        let pending=state.pending.as_ref().filter(|p|p.trace.signal_id.as_deref()==Some(signal_id.as_str()));
+        let event=json!({
+            "event_type":"signal_decision",
+            "signal_id":signal_id,
+            "signal_observed_ns":d.signal_observed_ns,
+            "evaluated_ns":d.evaluated_ns,
+            "event_sequence":d.event_sequence,
+            "source":if d.event_sequence.is_some(){"sequenced_paper_transition"}else{"latest_snapshot_fallback"},
+            "action":signal_action_label(d.action_code),
+            "decision":signal_decision_label(d.decision_code),
+            "decision_code":d.decision_code,
+            "outcome":if d.decision_code==6{"order_prepared"}else if d.decision_code==3{"hold_rearmed"}else{"not_submitted"},
+            "client_order_id":pending.map(|p|p.intent.id.as_str()),
+            "side":pending.map(|p|if p.intent.side==Direction::Buy{"buy"}else{"sell"}),
+            "reduce_only":pending.map(|p|p.intent.reduce_only),
+            "size":pending.map(|p|p.intent.size),
+            "limit_price":pending.and_then(|p|p.body.get("limit_price")),
+            "submission_attempted":pending.and_then(|p|p.submission_attempted),
+        });
+        if audit.record(event).is_err(){return false}
+        seen.insert(key);order.push_back(key);
+        while order.len()>512{
+            if let Some(old)=order.pop_front(){seen.remove(&old);}
+        }
+    }
+    true
+}
+fn audit_aborted_pending(audit:&SignalAuditWriter,pending:&Pending,reason:&str){
+    let _=audit.record(json!({
+        "event_type":"order_aborted_before_post",
+        "signal_id":pending.trace.signal_id,
+        "signal_observed_ns":pending.trace.signal_observed_ns,
+        "client_order_id":pending.intent.id,
+        "side":if pending.intent.side==Direction::Buy{"buy"}else{"sell"},
+        "reduce_only":pending.intent.reduce_only,
+        "reason":reason,
+        "submission_attempted":pending.submission_attempted,
+    }));
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
     #[serde(default)] config:LiveConfig,
