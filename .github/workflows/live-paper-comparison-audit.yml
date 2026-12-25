@@ -165,6 +165,7 @@ jobs:
               return datetime.datetime.fromtimestamp(value/1e9,datetime.timezone.utc).isoformat() if isinstance(value,int) and value>0 else None
           live_by_entry={}
           terminal_by_order={}
+          pending_by_client_id={}
           live_dir=root/"data/live-btc/orders"
           live_files=sorted(live_dir.glob("*.state.json"))
           assert len(live_files)<100000, "live journal too large"
@@ -172,6 +173,18 @@ jobs:
               assert p.is_file() and not p.is_symlink() and p.name==f"{n:020d}.state.json"
               state=json.loads(p.read_text())
               assert state.get("seq")==n
+              pending_state=state.get("pending") or {}
+              pending_intent=pending_state.get("intent") or {}
+              pending_trace=pending_state.get("trace") or {}
+              pending_client_id=pending_intent.get("id")
+              if pending_client_id:
+                  pending_by_client_id[str(pending_client_id)]={
+                      "signal_id":pending_trace.get("signal_id"),
+                      "signal_observed_ns":pending_trace.get("signal_observed_ns"),
+                      "admitted_ns":pending_trace.get("admitted_ns"),
+                      "post_started_ns":pending_trace.get("post_started_ns"),
+                      "side":pending_intent.get("side"),
+                      "reduce_only":pending_intent.get("reduce_only")}
               closed=state.get("last_trade") or {}
               trace=closed.get("execution_trace") or {}
               entry=trace.get("entry") or {}
@@ -185,9 +198,12 @@ jobs:
               client_id=order.get("id")
               key=str(exchange_id or client_id or "")
               if key:
+                  origin=pending_by_client_id.get(str(client_id),{})
                   terminal_by_order[key]={"journal_seq":n,"exchange_order_id":exchange_id,
                       "client_order_id":client_id,"terminal":order.get("terminal"),"filled":order.get("filled"),
                       "reduce_only":order.get("reduce_only"),"side":order.get("side"),"size":order.get("size"),
+                      "signal_id":origin.get("signal_id"),"signal_observed_ns":origin.get("signal_observed_ns"),
+                      "admitted_ns":origin.get("admitted_ns"),"post_started_ns":origin.get("post_started_ns"),
                       "cancellation_reason":(receipt.get("diagnostics") or {}).get("cancellation_reason")}
           terminal_rows=sorted(terminal_by_order.values(),key=lambda row:row["journal_seq"])
           zero_fill_cancels=[row for row in terminal_rows if row.get("terminal")=="Cancelled" and row.get("filled")==0]
@@ -206,6 +222,17 @@ jobs:
               "entry_cancellations_by_reason":cancel_reasons},separators=(",",":")))
           for row in entry_cancels[-20:]:
               print("LIVE_ZERO_FILL_CANCELLATION",json.dumps(row,separators=(",",":")))
+          ist=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
+          target_day="2026-12-24"
+          def day_ist(ns):
+              return datetime.datetime.fromtimestamp(ns/1e9,ist).date().isoformat() if isinstance(ns,int) and ns>0 else None
+          yesterday_entry_cancels=[row for row in entry_cancels if day_ist(row.get("signal_observed_ns") or row.get("admitted_ns"))==target_day]
+          print("YESTERDAY_LIVE_ENTRY_CANCELLATION_SUMMARY",json.dumps({
+              "date_ist":target_day,"zero_fill_entry_cancellations":len(yesterday_entry_cancels),
+              "matched_signal_ids":sum(bool(row.get("signal_id")) for row in yesterday_entry_cancels),
+              "unlinked_cancellations":sum(not row.get("signal_id") for row in yesterday_entry_cancels)},separators=(",",":")))
+          for row in yesterday_entry_cancels:
+              print("YESTERDAY_LIVE_ENTRY_CANCELLATION",json.dumps(row,separators=(",",":")))
           native_matches=sorted(set(native_paper_by_entry)&set(live_by_entry))
           native_unmatched=sorted((sid for sid in native_paper_by_entry if sid not in live_by_entry),
               key=lambda sid:native_paper_by_entry[sid].get("entry_at") or 0)
