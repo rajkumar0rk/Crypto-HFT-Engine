@@ -378,6 +378,36 @@ fn audit_aborted_pending(audit:&SignalAuditWriter,pending:&Pending,reason:&str){
         "submission_attempted":pending.submission_attempted,
     }));
 }
+fn audit_prepared_reduce_only_exit(audit:&SignalAuditWriter,signal:Signal,prepared:&Prepared,source:&str){
+    let action=if prepared.intent.side==Direction::Sell{"CloseLong"}else{"CloseShort"};
+    let _=audit.record(json!({
+        "event_type":"signal_decision",
+        "source":source,
+        "signal_id":signal.trace_id(),
+        "signal_observed_ns":signal.observed_ns,
+        "action":action,
+        "decision":"protective_reduce_only_exit_prepared",
+        "decision_code":"reduce_only_exit",
+        "outcome":"order_prepared",
+        "client_order_id":prepared.intent.id,
+        "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+        "reduce_only":true,
+        "size":prepared.intent.size,
+        "limit_price":prepared.body.get("limit_price")
+    }));
+    let _=audit.record(json!({
+        "event_type":"order_submission_attempted",
+        "source":source,
+        "signal_id":signal.trace_id(),
+        "signal_observed_ns":signal.observed_ns,
+        "client_order_id":prepared.intent.id,
+        "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+        "reduce_only":true,
+        "size":prepared.intent.size,
+        "limit_price":prepared.body.get("limit_price"),
+        "time_in_force":prepared.body.get("time_in_force")
+    }));
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
     #[serde(default)] config:LiveConfig,
@@ -1695,18 +1725,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 // A protective exit also dispatches POST in parallel with
                                 // the attempted-state journal commit; reconciliation remains mandatory.
                                 next.mark_submission_attempted(&prepared)?;
-                                let pending_for_audit=next.pending.as_ref();
-                                let _=audit.record(json!({
-                                    "event_type":"order_submission_attempted",
-                                    "source":"integrity_halted_emergency_exit",
-                                    "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
-                                    "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
-                                    "client_order_id":prepared.intent.id,
-                                    "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
-                                    "reduce_only":prepared.intent.reduce_only,
-                                    "size":prepared.intent.size,
-                                    "limit_price":prepared.body.get("limit_price")
-                                }));
+                                audit_prepared_reduce_only_exit(&audit,signal,&prepared,"integrity_halted_emergency_exit");
                                 let serialize_started=Instant::now();
                                 let body=prepared.body.to_string();
                                 let serialization_ns=elapsed_ns(serialize_started);
@@ -1815,18 +1834,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             state="queued_exit_signal_expired";
                         }else{
                             next.mark_submission_attempted(&prepared)?;
-                            let pending_for_audit=next.pending.as_ref();
-                            let _=audit.record(json!({
-                                "event_type":"order_submission_attempted",
-                                "source":"queued_reduce_only_exit",
-                                "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
-                                "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
-                                "client_order_id":prepared.intent.id,
-                                "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
-                                "reduce_only":prepared.intent.reduce_only,
-                                "size":prepared.intent.size,
-                                "limit_price":prepared.body.get("limit_price")
-                            }));
+                            audit_prepared_reduce_only_exit(&audit,signal,&prepared,"queued_reduce_only_exit");
                             let serialize_started=Instant::now();
                             let body=prepared.body.to_string();
                             let serialization_ns=elapsed_ns(serialize_started);
