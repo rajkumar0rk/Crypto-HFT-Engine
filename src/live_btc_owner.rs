@@ -321,6 +321,7 @@ fn signal_decision_label(code:u8)->&'static str{match code{
     21=>"waiting_for_verified_account",
     22=>"waiting_for_restart_recovery",
     23=>"waiting_for_paper_signal_publisher",
+    24=>"live_integrity_halted",
     _=>"order_planning_rejected",
 }}
 fn plan_decision_code(reason:&str)->u8{match reason{
@@ -1729,6 +1730,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
         }else if s.integrity_halted{
             state="integrity_halted";
+            if let Some(signal)=admission_signal{
+                let action=s.config.action(signal,s.owned);
+                if matches!(action,crate::leadlag::Action::OpenLong|crate::leadlag::Action::OpenShort){
+                    s.note_signal_decision(signal,now,action,24,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
             // A verified owned lot with missing protection must still be
             // closable. Never open or reverse a halted lane. On mismatch
             // retain evidence and require receipt recovery; do not guess.
@@ -1923,7 +1931,6 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         "time_in_force":prepared.body.get("time_in_force"),
                     })).is_ok();
                     if !prepared.intent.reduce_only&&(!intent_audit_ok||!audit.is_healthy()){
-                        next.rollback_unposted_entry_attempt(&prepared);
                         next.pending=None;
                         next.exit_requested=false;
                         let action=next.config.action(signal,next.owned);
