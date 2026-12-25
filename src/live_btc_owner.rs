@@ -1335,6 +1335,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }else if let Some(raw)=event.signal{
                         let action=s.config.action(raw,s.owned);
                         s.note_signal_decision(raw,now,action,8,Some(event.sequence));
+                    }else{
+                        let _=audit.record(json!({
+                            "event_type":"paper_transition_event_without_signal",
+                            "live_event_epoch":live_event_epoch,
+                            "event_sequence":event.sequence,
+                            "published_ns":event.published_ns,
+                            "received_ns":event.received_ns,
+                            "reason":"empty_or_invalid_transition_payload"
+                        }));
                     }
                     event_queue_pending=latest.has_live_event_after(live_event_cursor);
                 }
