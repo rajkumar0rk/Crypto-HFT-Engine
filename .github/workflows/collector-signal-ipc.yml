@@ -5,6 +5,11 @@ on:
     paths:
       - '.github/workflows/collector-signal-ipc.yml'
       - 'deploy/vps/collector-signal-ipc.sh'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/collector-signal-ipc.yml'
+      - 'src/**'
   workflow_run:
     workflows: ["Activate current BTC Live build with guarded preflight"]
     types: [completed]
@@ -17,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   snapshot:
-    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-22.04
     env:
       SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
@@ -46,9 +51,9 @@ jobs:
           fi
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@1.88.0
-        if: ${{ steps.publisher_changes.outputs.changed == 'true' }}
+        if: ${{ steps.publisher_changes.outputs.changed == 'true' && github.event_name != 'pull_request' }}
       - name: Test and build the collector signal publisher
-        if: ${{ steps.publisher_changes.outputs.changed == 'true' }}
+        if: ${{ steps.publisher_changes.outputs.changed == 'true' && github.event_name != 'pull_request' }}
         run: |
           set -euo pipefail
           cargo test --features testnet-execution
@@ -60,7 +65,7 @@ jobs:
           (cd package && sha256sum crypto-hft-engine COMMIT > SHA256SUMS)
           tar -czf collector.tar.gz -C package .
       - name: Cut over collector without changing Demo service or deleting history
-        if: ${{ steps.publisher_changes.outputs.changed == 'true' }}
+        if: ${{ steps.publisher_changes.outputs.changed == 'true' && github.event_name != 'pull_request' }}
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
