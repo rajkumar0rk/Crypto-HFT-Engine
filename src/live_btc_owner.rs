@@ -318,6 +318,9 @@ fn signal_decision_label(code:u8)->&'static str{match code{
     15=>"ioc_price_band_or_marketability_rejected",16=>"signal_expired_before_post",
     17=>"risk_budget_overflow",18=>"initial_protective_stop_missing",
     20=>"signal_audit_unhealthy_blocks_entry",
+    21=>"waiting_for_verified_account",
+    22=>"waiting_for_restart_recovery",
+    23=>"waiting_for_paper_signal_publisher",
     _=>"order_planning_rejected",
 }}
 fn plan_decision_code(reason:&str)->u8{match reason{
@@ -1777,9 +1780,30 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     recovery.observe(Instant::now(),s.owned==0&&s.pending.is_none()&&s.deferred.is_empty()&&!s.integrity_halted&&s.posted_net_e8.is_some()&&v.is_some());
                 }else{recovery.observe(Instant::now(),false);}
             }
-            if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
-            else if !recovery.permits(s.owned){state="waiting_for_restart_recovery";}
-            else if !paper_publisher_ready{state="waiting_for_paper_signal_publisher";}
+            if !startup_verified||s.integrity_halted{
+                state="waiting_for_verified_account";
+                if let Some(signal)=admission_signal{
+                    let action=s.config.action(signal,s.owned);
+                    s.note_signal_decision(signal,now,action,21,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
+            else if !recovery.permits(s.owned){
+                state="waiting_for_restart_recovery";
+                if let Some(signal)=admission_signal{
+                    let action=s.config.action(signal,s.owned);
+                    s.note_signal_decision(signal,now,action,22,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
+            else if !paper_publisher_ready{
+                state="waiting_for_paper_signal_publisher";
+                if let Some(signal)=admission_signal{
+                    let action=s.config.action(signal,s.owned);
+                    s.note_signal_decision(signal,now,action,23,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
             else if s.signal_gap_recovery_required&&s.owned==0{state="recovering_paper_signal_sequence";}
             else if s.exit_requested&&s.owned!=0{
                 state="queued_reduce_only_exit";
