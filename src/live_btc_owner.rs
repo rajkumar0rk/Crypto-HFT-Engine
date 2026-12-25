@@ -297,6 +297,7 @@ struct Deferred{
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 struct SignalDiagnostic{
     signal_key:u64,signal_observed_ns:u64,evaluated_ns:u64,action_code:u8,decision_code:u8,
+    #[serde(default)] event_sequence:Option<u64>,
 }
 fn signal_action_code(a:crate::leadlag::Action)->u8{match a{
     crate::leadlag::Action::Hold=>0,crate::leadlag::Action::OpenLong=>1,
@@ -309,7 +310,8 @@ fn signal_action_label(code:u8)->&'static str{match code{
 fn signal_decision_label(code:u8)->&'static str{match code{
     1=>"pending_order_blocks_signal",2=>"duplicate_or_out_of_order_signal",
     3=>"hold_rearmed_entry_episode",4=>"entry_ioc_retry_budget_exhausted",
-    7=>"pending_order_latched_reduce_only_exit",
+    7=>"pending_order_latched_reduce_only_exit",8=>"queued_signal_expired_or_invalid",
+    9=>"paper_signal_gap_recovery_blocks_entry",
     5=>"entry_direction_changed_waiting_for_hold",6=>"order_prepared_for_submission",
     10=>"invalid_position_or_pending",11=>"signal_hold",12=>"product_margin_or_initial_stop_rejected",
     13=>"risk_budget_non_positive",14=>"protective_stop_invalid",
@@ -425,38 +427,38 @@ impl State{
     // starting the exchange POST. No account read, journal wait or second
     // admission pass is performed here.
     fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
-        self.admit_and_begin_timed(s,now,p,Instant::now(),&mut HotPathMetrics::default())
+        self.admit_and_begin_timed(s,now,p,Instant::now(),None,&mut HotPathMetrics::default())
     }
-    fn note_signal_decision(&mut self,s:Signal,now:u64,action:crate::leadlag::Action,decision_code:u8){
+    fn note_signal_decision(&mut self,s:Signal,now:u64,action:crate::leadlag::Action,decision_code:u8,event_sequence:Option<u64>){
         let diagnostic=SignalDiagnostic{
             signal_key:s.trace_key(),signal_observed_ns:s.observed_ns,evaluated_ns:now,
-            action_code:signal_action_code(action),decision_code
+            action_code:signal_action_code(action),decision_code,event_sequence
         };
         self.last_signal_diagnostic=Some(diagnostic);
-        let changed=self.recent_signal_decisions.last().is_none_or(|prior|
-            prior.signal_key!=diagnostic.signal_key||prior.action_code!=diagnostic.action_code||
-            prior.decision_code!=diagnostic.decision_code);
-        if changed{
+        let repeated_snapshot=self.recent_signal_decisions.last().is_some_and(|prior|
+            event_sequence.is_none()&&prior.event_sequence.is_none()&&
+            prior.action_code==diagnostic.action_code&&prior.decision_code==diagnostic.decision_code);
+        if event_sequence.is_some()||!repeated_snapshot{
             self.recent_signal_decisions.push(diagnostic);
             if self.recent_signal_decisions.len()>MAX_RECENT_SIGNAL_DECISIONS{
                 self.recent_signal_decisions.remove(0);
             }
         }
     }
-    fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,hot_path:&mut HotPathMetrics)->Option<Prepared>{
+    fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,event_sequence:Option<u64>,hot_path:&mut HotPathMetrics)->Option<Prepared>{
         let risk_started=Instant::now();
         let action=self.config.action(s,self.owned);
         if self.pending.is_some(){
-            self.note_signal_decision(s,now,action,1);return None
+            self.note_signal_decision(s,now,action,1,event_sequence);return None
         }
         if s.observed_ns<=self.last_signal_ns{
-            self.note_signal_decision(s,now,action,2);return None
+            self.note_signal_decision(s,now,action,2,event_sequence);return None
         }
         if self.owned==0&&action==crate::leadlag::Action::Hold{
             // A completed return below the entry threshold rearms the next signal episode.
             self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
             self.last_signal_ns=s.observed_ns;
-            self.note_signal_decision(s,now,action,3);
+            self.note_signal_decision(s,now,action,3,event_sequence);
             return None
         }
         // Bounded retries are allowed only after independently verified zero-fill
@@ -468,10 +470,10 @@ impl State{
                 _=>None,
             };
             if candidate_side!=self.ioc_entry_side{
-                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,5);return None
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,5,event_sequence);return None
             }
             if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||!self.ioc_entry_retry_allowed{
-                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,4);return None
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,4,event_sequence);return None
             }
         }
         let risk_completed=Instant::now();
@@ -489,7 +491,7 @@ impl State{
             Ok(p)=>p,
             Err(reason)=>{
                 self.last_signal_ns=s.observed_ns;
-                self.note_signal_decision(s,now,action,plan_decision_code(reason));
+                self.note_signal_decision(s,now,action,plan_decision_code(reason),event_sequence);
                 return None
             }
         };
@@ -497,7 +499,7 @@ impl State{
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
-        self.note_signal_decision(s,now,action,6);
+        self.note_signal_decision(s,now,action,6,event_sequence);
         hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
     }
@@ -1049,13 +1051,13 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "ioc_entry_attempt_limit":MAX_ENTRY_IOC_ATTEMPTS,
        "last_signal_decision":s.last_signal_diagnostic.map(|d|json!({
            "signal_id":Signal::trace_id_from_key(Asset::Btc,d.signal_key),
-           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,
+           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,"event_sequence":d.event_sequence,
            "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
            "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
        })),
        "recent_signal_decisions":s.recent_signal_decisions.iter().map(|d|json!({
            "signal_id":Signal::trace_id_from_key(Asset::Btc,d.signal_key),
-           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,
+           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,"event_sequence":d.event_sequence,
            "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
            "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
        })).collect::<Vec<_>>(),
@@ -1196,9 +1198,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let latest=*events.borrow_and_update();
         let sig=latest.signals(now)[0];
         // Latest quotes are from the Paper Runtime. Permit them only after the
-        // sequenced Paper publisher is identified and the signal is <=100ms old.
+        // sequenced Paper publisher is identified and the signal is <=300ms old.
         let mut admission_signal=None;
         let mut admission_ipc_timestamps=None;
+        let mut admission_event_sequence=None;
         let mut event_queue_pending=false;
         let mut signal_event_gap=false;
         let mut paper_publisher_ready=false;
@@ -1219,9 +1222,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             match latest.live_event_after(live_event_cursor){
                 Ok(Some(event))=>{
                     live_event_cursor=event.sequence;
+                    admission_event_sequence=Some(event.sequence);
                     if let Some((signal,timestamps))=select_live_admission_signal(snapshot_admission,Some(event),now){
                         admission_signal=Some(signal);
                         admission_ipc_timestamps=timestamps;
+                    }else if let Some(raw)=event.signal{
+                        let action=s.config.action(raw,s.owned);
+                        s.note_signal_decision(raw,now,action,8,Some(event.sequence));
                     }
                     event_queue_pending=latest.has_live_event_after(live_event_cursor);
                 }
@@ -1287,11 +1294,19 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if journal_task.is_some(){exit_latch_pending=true;}
             else{let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;}
         }
+        if s.signal_gap_recovery_required&&s.owned==0{
+            if let Some(signal)=admission_signal{
+                let action=s.config.action(signal,s.owned);
+                if matches!(action,crate::leadlag::Action::OpenLong|crate::leadlag::Action::OpenShort){
+                    s.note_signal_decision(signal,now,action,9,admission_event_sequence);
+                }
+            }
+        }
         if s.pending.is_some(){
             if let Some(signal)=admission_signal{
                 let action=s.config.action(signal,exit_position);
                 let decision=if matches!(action,crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort){7}else{1};
-                s.note_signal_decision(signal,now,action,decision);
+                s.note_signal_decision(signal,now,action,decision,admission_event_sequence);
             }
             state=if post_task.is_some(){"post_submission_in_flight"}else if journal_task.is_some(){"intent_persisting"}else{"reconciling_unknown_or_terminal"};
             // A POST timeout is ambiguous, not proof of non-submission. Once
@@ -1670,7 +1685,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
                 let mut measured=HotPathMetrics::for_signal(signal,t,admission_ipc_timestamps);
-                let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
+                let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,admission_event_sequence,&mut measured);
                 if let Some(prepared)=prepared{
                     // Mark the client identity as possibly submitted in memory,
                     // then launch the durable commit and HTTP POST concurrently.
@@ -1854,6 +1869,23 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert!(select_live_admission_signal(Some((snapshot,None)),Some(stale),now).is_none());
         let empty=LiveSignalEvent{sequence:2,published_ns:now,received_ns:now,signal:None};
         assert!(select_live_admission_signal(Some((snapshot,None)),Some(empty),now).is_none());
+    }
+    #[test]fn recent_decisions_preserve_transition_events_and_coalesce_snapshot_repeats(){
+        let t=1_775_000_000_000_000_000u64;
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let one=test_live_signal(t,1);
+        let two=test_live_signal(t+1_000,3);
+        s.note_signal_decision(one,t,crate::leadlag::Action::OpenLong,4,None);
+        s.note_signal_decision(two,t+1_000,crate::leadlag::Action::OpenLong,4,None);
+        assert_eq!(s.recent_signal_decisions.len(),1);
+        s.note_signal_decision(two,t+2_000,crate::leadlag::Action::OpenLong,4,Some(7));
+        assert_eq!(s.recent_signal_decisions.len(),2);
+        assert_eq!(s.recent_signal_decisions.last().unwrap().event_sequence,Some(7));
+        for n in 0..(MAX_RECENT_SIGNAL_DECISIONS+10){
+            let signal=test_live_signal(t+10_000+n as u64*1_000,10+n as u64*2);
+            s.note_signal_decision(signal,signal.observed_ns,crate::leadlag::Action::Hold,3,Some(n as u64+8));
+        }
+        assert_eq!(s.recent_signal_decisions.len(),MAX_RECENT_SIGNAL_DECISIONS);
     }
     #[test]fn hot_path_distribution_records_only_post_invocations_with_bounded_percentiles(){
         let mut h=HotPathDistribution::default();
