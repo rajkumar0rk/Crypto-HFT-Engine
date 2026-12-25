@@ -1609,7 +1609,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             };
                             if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
                                 let repriced_at=journal::utc_ns()?;
-                                let repriced_snapshot=live_btc::ioc_price_snapshot(latest,&fresh,p,"repriced_before_post",repriced_at);
+                                let repriced_snapshot=live_btc::ioc_price_snapshot(latest,&fresh,p.tick_micro,"repriced_before_post",repriced_at);
                                 if let Some(pending)=next.pending.as_mut(){
                                     pending.ioc_quote_snapshots.push(repriced_snapshot);
                                     while pending.ioc_quote_snapshots.len()>8{
