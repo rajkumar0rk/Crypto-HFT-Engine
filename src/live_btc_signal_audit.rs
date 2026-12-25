@@ -8,7 +8,7 @@
 use serde_json::{json, Value};
 use std::{
     fs::{self, OpenOptions},
-    io::{self, Write},
+    io::{self, BufRead, BufReader, Write},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{
@@ -54,14 +54,42 @@ impl SignalAuditWriter {
         fs::create_dir_all(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
 
+        // A same-day restart must not erase a previously recorded unrecoverable
+        // queue overflow. Scan this day's append-only file before opening it.
+        let mut prior_unlogged = 0u64;
+        let mut prior_first_sequence = 0u64;
+        let mut prior_last_sequence = 0u64;
+        match OpenOptions::new().read(true).open(path) {
+            Ok(file) => {
+                for line in BufReader::new(file).lines() {
+                    let line = line?;
+                    if let Ok(event) = serde_json::from_str::<Value>(&line) {
+                        if event.get("event_type").and_then(Value::as_str) == Some("audit_overflow") {
+                            prior_unlogged = prior_unlogged.max(
+                                event.get("overflow_events_without_payload").and_then(Value::as_u64).unwrap_or(0)
+                            );
+                            let first = event.get("overflow_unlogged_first_sequence").and_then(Value::as_u64).unwrap_or(0);
+                            let last = event.get("overflow_unlogged_last_sequence").and_then(Value::as_u64).unwrap_or(0);
+                            if prior_first_sequence == 0 || (first != 0 && first < prior_first_sequence) {
+                                prior_first_sequence = first;
+                            }
+                            prior_last_sequence = prior_last_sequence.max(last);
+                        }
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+
         let (tx, rx) = mpsc::sync_channel::<Value>(PRIMARY_CAPACITY);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let state = Arc::new(AtomicU8::new(STARTING));
         let written = Arc::new(AtomicU64::new(0));
         let overflow_total = Arc::new(AtomicU64::new(0));
-        let overflow_unlogged = Arc::new(AtomicU64::new(0));
-        let overflow_unlogged_first_sequence = Arc::new(AtomicU64::new(0));
-        let overflow_unlogged_last_sequence = Arc::new(AtomicU64::new(0));
+        let overflow_unlogged = Arc::new(AtomicU64::new(prior_unlogged));
+        let overflow_unlogged_first_sequence = Arc::new(AtomicU64::new(prior_first_sequence));
+        let overflow_unlogged_last_sequence = Arc::new(AtomicU64::new(prior_last_sequence));
         let overflow_events = Arc::new(Mutex::new(Vec::with_capacity(OVERFLOW_CAPACITY)));
         let last_error = Arc::new(Mutex::new(None));
 
@@ -99,7 +127,10 @@ impl SignalAuditWriter {
                     let _ = ready_tx.send(Err(error.to_string()));
                     return;
                 }
-                worker_state.store(HEALTHY, Ordering::Release);
+                worker_state.store(
+                    if worker_overflow_unlogged.load(Ordering::Acquire) > 0 { DEGRADED } else { HEALTHY },
+                    Ordering::Release,
+                );
                 if ready_tx.send(Ok(())).is_err() {
                     return;
                 }
@@ -347,6 +378,31 @@ mod tests {
         assert_eq!(rows[1]["signal_id"], "signal-two");
         assert_eq!(rows[0]["audit_session_id"], 100);
         assert_eq!(rows[1]["audit_session_id"], 200);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn prior_unrecoverable_overflow_keeps_audit_degraded_after_restart() {
+        let dir = std::env::temp_dir().join(format!("live-signal-audit-gap-{}", unix_ns()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("decisions.jsonl");
+        fs::write(&path, serde_json::to_string(&json!({
+            "event_type":"audit_overflow",
+            "overflow_events_without_payload":2,
+            "overflow_unlogged_first_sequence":77,
+            "overflow_unlogged_last_sequence":78
+        })).unwrap()+"\n").unwrap();
+
+        let audit = SignalAuditWriter::open(&path, 321).unwrap();
+        assert!(!audit.is_healthy());
+        assert_eq!(audit.status()["state"], "degraded");
+        assert_eq!(audit.status()["overflow_events_without_payload"], 2);
+        assert_eq!(audit.status()["overflow_unlogged_first_sequence"], 77);
+        assert_eq!(audit.status()["overflow_unlogged_last_sequence"], 78);
+        audit.record(json!({"event_type":"signal_decision","signal_id":"after-restart"})).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        assert!(!audit.is_healthy());
+        drop(audit);
         let _ = fs::remove_dir_all(dir);
     }
 
