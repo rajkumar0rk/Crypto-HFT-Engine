@@ -669,7 +669,17 @@ impl State{
         self.stop_id=if actual!=0{stop.or(self.stop_id)}else{None};
         if actual==0{self.entry_started_ns=None;self.expected_stop_micro=None;self.entry_exchange_id=None;self.exit_requested=false;}
         if actual!=0&&!self.stop_verified{self.integrity_halted=true;}
-        self.last_terminal=Some(json!({"order":e,"position_lots":actual,"stop_verified":self.stop_verified,"accounting_pending":filled>0}));
+        self.last_terminal=Some(json!({
+            "signal_id":trace.signal_id,
+            "signal_observed_ns":trace.signal_observed_ns,
+            "client_order_id":intent.id,
+            "reduce_only":intent.reduce_only,
+            "exchange_order_id":e.exchange_order_id,
+            "order":e,
+            "position_lots":actual,
+            "stop_verified":self.stop_verified,
+            "accounting_pending":filled>0
+        }));
         if !self.valid(){return Err("invalid confirmed live state".into())}Ok(())
     }
     fn recover_stop(&mut self,v:&Value,now:u64)->R<()>{self.recover_stop_observed(v,0,now)}
