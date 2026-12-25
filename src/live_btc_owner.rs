@@ -730,7 +730,7 @@ impl State{
             "limit_price":body.get("limit_price"),
             "ioc_quote_snapshots":ioc_quote_snapshots,
             "post_invocation_ns":post_invocation_ns,
-            "post_completed_ns":post_completed_ns,
+            "post_result_completed_ns":post_completed_ns,
             "exchange_order_id":e.exchange_order_id,
             "order":e,
             "position_lots":actual,
@@ -1773,7 +1773,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                     "limit_price":terminal.get("limit_price"),
                                     "ioc_quote_snapshots":terminal.get("ioc_quote_snapshots"),
                                     "post_invocation_utc_ns":terminal.get("post_invocation_ns"),
-                                    "post_completed_ns":terminal.get("post_completed_ns"),
+                                    "post_completed_ns":terminal.get("post_result_completed_ns"),
                                     "position_lots_after_reconcile":terminal.get("position_lots"),
                                     "stop_verified":terminal.get("stop_verified")
                                 }));
