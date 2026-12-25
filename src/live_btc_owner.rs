@@ -1959,7 +1959,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         // intentionally not a precondition for network submission.
                         next.mark_submission_attempted(&prepared)?;
                         let pending_for_audit=next.pending.as_ref();
-                        let _=audit.record(json!({
+                        let attempt_audit_ok=audit.record(json!({
                             "event_type":"order_submission_attempted",
                             "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
                             "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
@@ -1970,26 +1970,40 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             "limit_price":prepared.body.get("limit_price"),
                             "time_in_force":prepared.body.get("time_in_force"),
                             "ioc_entry_attempts":next.ioc_entry_attempts
-                        }));
-                        let serialize_started=Instant::now();
-                        let body=prepared.body.to_string();
-                        let serialization_ns=elapsed_ns(serialize_started);
-                        measured.post_serialization_ns=Some(serialization_ns);
-                        let prepared_at=Instant::now();
-                        s=next.clone();
-                        pending_submission=Some(prepared.clone());
-                        pending_submission_body=None;
-                        attempted_marker_committed=true;
-                        pending_owner_started=None;pending_prepared_at=None;
-                        let (journal,post)=spawn_parallel_submission(
-                            reader.clone(),store.clone(),next,prepared,body,serialization_ns,
-                            owner_to_post_started,prepared_at,measured.ipc_published_ns
-                        );
-                        journal_task=Some(journal);post_task=Some(post);
-                        measured.owner_to_post_launch_ns=Some(elapsed_ns(owner_to_post_started));
-                        hot_path=measured;
-                        parallel_submission_started=true;
-                        state="post_submitted_parallel_journal_persisting";
+                        })).is_ok();
+                        if !prepared.intent.reduce_only&&(!attempt_audit_ok||!audit.is_healthy()){
+                            // The attempted marker is still only an in-memory
+                            // candidate; no POST has been launched, so it is safe
+                            // to roll the entry retry budget back and retire it.
+                            next.rollback_unposted_entry_attempt(&prepared);
+                            next.pending=None;
+                            next.exit_requested=false;
+                            let action=next.config.action(signal,next.owned);
+                            next.note_signal_decision(signal,t,action,20,admission_event_sequence);
+                            audit_recording_ok &= audit_recent_decisions(&audit,&next,&mut audited_decision_keys,&mut audited_decision_order);
+                            s=next;
+                            state="signal_audit_degraded_blocks_entry";
+                        }else{
+                            let serialize_started=Instant::now();
+                            let body=prepared.body.to_string();
+                            let serialization_ns=elapsed_ns(serialize_started);
+                            measured.post_serialization_ns=Some(serialization_ns);
+                            let prepared_at=Instant::now();
+                            s=next.clone();
+                            pending_submission=Some(prepared.clone());
+                            pending_submission_body=None;
+                            attempted_marker_committed=true;
+                            pending_owner_started=None;pending_prepared_at=None;
+                            let (journal,post)=spawn_parallel_submission(
+                                reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                                owner_to_post_started,prepared_at,measured.ipc_published_ns
+                            );
+                            journal_task=Some(journal);post_task=Some(post);
+                            measured.owner_to_post_launch_ns=Some(elapsed_ns(owner_to_post_started));
+                            hot_path=measured;
+                            parallel_submission_started=true;
+                            state="post_submitted_parallel_journal_persisting";
+                        }
                     }
                 }else{
                     // Even when the correct decision is not to submit an order,
