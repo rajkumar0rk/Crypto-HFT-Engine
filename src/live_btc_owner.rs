@@ -640,7 +640,9 @@ impl State{
         self.ioc_entry_attempts-=1;
         if self.ioc_entry_attempts==0{
             self.ioc_entry_side=None;self.ioc_entry_retry_allowed=false;
-        }else if self.ioc_entry_attempts==1{
+        }else{
+            // The only way this rollback is reached is after a retry was
+            // admitted and marked, so the pre-submit retry permission returns.
             self.ioc_entry_retry_allowed=true;
         }
     }
