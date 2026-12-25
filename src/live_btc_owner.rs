@@ -1692,6 +1692,18 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 // A protective exit also dispatches POST in parallel with
                                 // the attempted-state journal commit; reconciliation remains mandatory.
                                 next.mark_submission_attempted(&prepared)?;
+                                let pending_for_audit=next.pending.as_ref();
+                                let _=audit.record(json!({
+                                    "event_type":"order_submission_attempted",
+                                    "source":"integrity_halted_emergency_exit",
+                                    "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
+                                    "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
+                                    "client_order_id":prepared.intent.id,
+                                    "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                                    "reduce_only":prepared.intent.reduce_only,
+                                    "size":prepared.intent.size,
+                                    "limit_price":prepared.body.get("limit_price")
+                                }));
                                 let serialize_started=Instant::now();
                                 let body=prepared.body.to_string();
                                 let serialization_ns=elapsed_ns(serialize_started);
@@ -1779,6 +1791,18 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             state="queued_exit_signal_expired";
                         }else{
                             next.mark_submission_attempted(&prepared)?;
+                            let pending_for_audit=next.pending.as_ref();
+                            let _=audit.record(json!({
+                                "event_type":"order_submission_attempted",
+                                "source":"queued_reduce_only_exit",
+                                "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
+                                "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
+                                "client_order_id":prepared.intent.id,
+                                "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                                "reduce_only":prepared.intent.reduce_only,
+                                "size":prepared.intent.size,
+                                "limit_price":prepared.body.get("limit_price")
+                            }));
                             let serialize_started=Instant::now();
                             let body=prepared.body.to_string();
                             let serialization_ns=elapsed_ns(serialize_started);
@@ -1950,7 +1974,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
             v["verification_failure"]=json!(verification_failure);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!s.signal_gap_recovery_required&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap);
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!s.signal_gap_recovery_required&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap&&audit.is_healthy());
+            v["new_entry_audit_gate_open"]=json!(audit.is_healthy());
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             if status_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=status_task.take().unwrap();
