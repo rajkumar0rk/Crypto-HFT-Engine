@@ -149,8 +149,12 @@ pub(crate) fn ioc_price_snapshot(
     let buy=prepared.intent.side==Direction::Buy;
     let reference=if buy{q.ask}else{q.bid};
     let executable_size=if buy{q.ask_size}else{q.bid_size};
-    let signed_offset_ppm=if reference>0{
-        (prepared.limit_micro as i128-reference as i128)*1_000_000i128/reference as i128
+    let scaled_offset=(prepared.limit_micro as i128-reference as i128)*1_000_000i128;
+    // Round away from zero so the audit never understates the adverse price allowance.
+    let signed_offset_ppm=if reference>0&&scaled_offset>=0{
+        (scaled_offset+reference as i128-1)/reference as i128
+    }else if reference>0{
+        -((-scaled_offset+reference as i128-1)/reference as i128)
     }else{0};
     let adverse_offset_ppm=if buy{signed_offset_ppm}else{-signed_offset_ppm};
     let price=|v:i64|format!("{}.{:06}",v/1_000_000,v%1_000_000);
@@ -713,5 +717,16 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(snapshot["limit_marketable_on_captured_bbo"],true);
         assert_eq!(snapshot["phase"],"signal_admission");
         assert_eq!(snapshot["delta_quote_receive_age_ns"],25);
+
+        let lower_binance=crate::Quote{bid:delta.bid-150_000_000,ask:delta.ask-150_000_000,..binance};
+        let short_signal=Signal::new(Asset::Btc,lower_binance,delta,t).unwrap();
+        let short_prepared=plan_config(p,short_signal,t,CAPITAL_MICRO,0,false,"snapshot-sell",LiveConfig::default()).unwrap();
+        let short_snapshot=ioc_price_snapshot(short_signal,&short_prepared,p.tick_micro,"signal_admission",t+25);
+        assert_eq!(short_prepared.intent.side,Direction::Sell);
+        assert_eq!(short_snapshot["execution_reference_price_micro"],delta.bid);
+        assert_eq!(short_snapshot["limit_offset_from_reference_ppm"],-500);
+        assert_eq!(short_snapshot["adverse_offset_ppm"],500);
+        assert_eq!(short_snapshot["max_adverse_limit_ppm"],LIVE_IOC_PRICE_CAP_PPM);
+        assert_eq!(short_snapshot["limit_marketable_on_captured_bbo"],true);
     }
 }
