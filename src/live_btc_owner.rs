@@ -639,6 +639,7 @@ impl State{
         let p=self.pending.as_ref().ok_or("no pending live intent")?;
         if !e.matches(&p.intent)||p.intent.size<=0||p.intent.size>self.config.lots{return Err("foreign terminal evidence".into())}
         let intent=p.intent.clone();let started_ns=p.started_ns;let body=p.body.clone();let trace=p.trace.clone();
+        let trace_for_terminal=trace.clone();
         let filled=e.order.filled;
         let expected=self.owned+if intent.side==Direction::Buy{filled}else{-filled};
         if actual!=expected||actual.unsigned_abs()>self.config.lots as u32{return Err("live position mismatch".into())}
@@ -670,8 +671,8 @@ impl State{
         if actual==0{self.entry_started_ns=None;self.expected_stop_micro=None;self.entry_exchange_id=None;self.exit_requested=false;}
         if actual!=0&&!self.stop_verified{self.integrity_halted=true;}
         self.last_terminal=Some(json!({
-            "signal_id":trace.signal_id,
-            "signal_observed_ns":trace.signal_observed_ns,
+            "signal_id":trace_for_terminal.signal_id,
+            "signal_observed_ns":trace_for_terminal.signal_observed_ns,
             "client_order_id":intent.id,
             "reduce_only":intent.reduce_only,
             "exchange_order_id":e.exchange_order_id,
