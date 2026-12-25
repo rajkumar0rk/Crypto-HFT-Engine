@@ -1149,6 +1149,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // operator configuration; never arm using Demo variables.
     if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES"){return Err("live write gate closed".into())}
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
+    let audit_session_ns=journal::utc_ns()?;
+    let audit_path=root.join(format!("data/live-btc/signal-audit/{:010}.jsonl",day(audit_session_ns)));
+    let audit=SignalAuditWriter::open(&audit_path,audit_session_ns)?;
+    audit.record(json!({"event_type":"audit_session_started","owner":"live_btc","account_id":account}))
+        .map_err(|_|"could not enqueue Live signal audit session marker")?;
+    let mut audited_decision_keys=HashSet::new();
+    let mut audited_decision_order=VecDeque::new();
     let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
     let mut live_event_epoch=0u64;let mut live_event_cursor=0u64;let mut live_event_initialized=false;
