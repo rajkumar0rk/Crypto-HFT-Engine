@@ -41,7 +41,7 @@ jobs:
             changed=true
           else
             files="$(git diff --name-only "$SOURCE_COMMIT^" "$SOURCE_COMMIT")"
-            if printf '%s\n' "$files" | grep -Evq "^(src/live_btc_owner\.rs|src/live_btc\.rs|src/live_btc_store\.rs|src/bin/live-btc-execution\.rs|tests/.*|\.github/workflows/collector-signal-ipc\.yml|\.github/workflows/live-btc-activate-current\.yml|\.github/workflows/live-paper-comparison-audit\.yml|deploy/vps/live-btc-activate\.sh)$"; then
+            if printf '%s\n' "$files" | grep -Evq "^(src/lib\.rs|src/live_btc_owner\.rs|src/live_btc_signal_audit\.rs|src/live_btc\.rs|src/live_btc_store\.rs|src/bin/live-btc-execution\.rs|tests/.*|\.github/workflows/ci\.yml|\.github/workflows/collector-signal-ipc\.yml|\.github/workflows/live-btc-activate-current\.yml|\.github/workflows/live-paper-comparison-audit\.yml|deploy/vps/live-btc-activate\.sh)$"; then
               changed=true
             else
               changed=false
