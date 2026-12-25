@@ -318,6 +318,39 @@ mod tests {
     use std::{fs, thread, time::Duration};
 
     #[test]
+    fn appends_across_owner_restarts_without_truncating_prior_events() {
+        let dir = std::env::temp_dir().join(format!("live-signal-audit-restart-{}", unix_ns()));
+        let path = dir.join("decisions.jsonl");
+
+        let first = SignalAuditWriter::open(&path, 100).unwrap();
+        first.record(json!({"event_type":"signal_decision","signal_id":"signal-one"})).unwrap();
+        for _ in 0..100 {
+            if first.status()["events_written"].as_u64().unwrap_or(0) >= 1 { break; }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(first.is_healthy());
+        drop(first);
+
+        let second = SignalAuditWriter::open(&path, 200).unwrap();
+        second.record(json!({"event_type":"signal_decision","signal_id":"signal-two"})).unwrap();
+        for _ in 0..100 {
+            if second.status()["events_written"].as_u64().unwrap_or(0) >= 1 { break; }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(second.is_healthy());
+        drop(second);
+
+        let rows: Vec<Value> = fs::read_to_string(&path).unwrap().lines()
+            .map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["signal_id"], "signal-one");
+        assert_eq!(rows[1]["signal_id"], "signal-two");
+        assert_eq!(rows[0]["audit_session_id"], 100);
+        assert_eq!(rows[1]["audit_session_id"], 200);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn writes_jsonl_event_and_reports_durable_count() {
         let dir = std::env::temp_dir().join(format!("live-signal-audit-{}", unix_ns()));
         let path = dir.join("decisions.jsonl");
