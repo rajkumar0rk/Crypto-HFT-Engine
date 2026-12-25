@@ -186,16 +186,20 @@ jobs:
                       "cancellation_reason":(receipt.get("diagnostics") or {}).get("cancellation_reason")}
           terminal_rows=sorted(terminal_by_order.values(),key=lambda row:row["journal_seq"])
           zero_fill_cancels=[row for row in terminal_rows if row.get("terminal")=="Cancelled" and row.get("filled")==0]
-          zero_fill_entry_cancels=[row for row in zero_fill_cancels if row.get("reduce_only") is False]
+          entry_cancels=[row for row in terminal_rows if row.get("terminal")=="Cancelled" and row.get("reduce_only") is False]
+          zero_fill_entry_cancels=[row for row in entry_cancels if row.get("filled")==0]
+          partial_entry_cancels=[row for row in entry_cancels if isinstance(row.get("filled"),int) and row.get("filled")>0]
           cancel_reasons={}
-          for row in zero_fill_entry_cancels:
+          for row in entry_cancels:
               reason=row.get("cancellation_reason") or "unknown"
               cancel_reasons[reason]=cancel_reasons.get(reason,0)+1
           print("LIVE_TERMINAL_ORDER_SUMMARY",json.dumps({"unique_terminal_orders":len(terminal_rows),
               "zero_fill_cancelled_all":len(zero_fill_cancels),
+              "entry_cancelled_total":len(entry_cancels),
               "zero_fill_entry_cancelled":len(zero_fill_entry_cancels),
+              "partial_fill_entry_cancelled":len(partial_entry_cancels),
               "entry_cancellations_by_reason":cancel_reasons},separators=(",",":")))
-          for row in zero_fill_entry_cancels[-20:]:
+          for row in entry_cancels[-20:]:
               print("LIVE_ZERO_FILL_CANCELLATION",json.dumps(row,separators=(",",":")))
           native_matches=sorted(set(native_paper_by_entry)&set(live_by_entry))
           native_unmatched=sorted((sid for sid in native_paper_by_entry if sid not in live_by_entry),
