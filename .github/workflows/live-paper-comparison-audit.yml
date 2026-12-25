@@ -64,6 +64,36 @@ jobs:
               print("LIVE_RECENT_SIGNAL_DECISIONS",json.dumps((live.get("recent_signal_decisions") or [])[-32:],separators=(",",":")))
           else:
               print("LIVE_OWNER_STATUS_UNAVAILABLE")
+          ist=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
+          audit_day=datetime.datetime.now(ist).date()-datetime.timedelta(days=1)
+          audit_day_number=int(datetime.datetime.combine(audit_day,datetime.time.min,tzinfo=datetime.timezone.utc).timestamp()//86400)
+          audit_path=root/"data/live-btc/signal-audit"/f"{audit_day_number:010d}.jsonl"
+          if audit_path.is_file() and not audit_path.is_symlink():
+              audit_rows=[]
+              audit_bad=0
+              for line in audit_path.read_text().splitlines():
+                  try:
+                      event=json.loads(line)
+                      ts=event.get("signal_observed_ns") or event.get("recorded_at_ns")
+                      day_value=datetime.datetime.fromtimestamp(ts/1e9,ist).date().isoformat() if isinstance(ts,int) and ts>0 else None
+                      if day_value==audit_day.isoformat():
+                          audit_rows.append(event)
+                  except Exception:
+                      audit_bad+=1
+              print("LIVE_SIGNAL_AUDIT_SNAPSHOT",json.dumps({
+                  "date_ist":audit_day.isoformat(),"events":len(audit_rows),
+                  "malformed_lines":audit_bad,"file":audit_path.name},separators=(",",":")))
+              for event in audit_rows[-500:]:
+                  keys=("audit_sequence","audit_session_id","event_type","signal_id","signal_observed_ns",
+                      "event_sequence","source","action","decision","decision_code","outcome","reason",
+                      "client_order_id","exchange_order_id","side","reduce_only","size","limit_price",
+                      "post_invoked","post_started_ns","post_completed_ns","post_success","error",
+                      "terminal_state","filled_lots","requested_lots","cancellation_reason",
+                      "overflow_total","overflow_events_without_payload","overflow_unlogged_first_sequence",
+                      "overflow_unlogged_last_sequence")
+                  print("LIVE_SIGNAL_AUDIT_EVENT",json.dumps({k:event.get(k) for k in keys if k in event},separators=(",",":")))
+          else:
+              print("LIVE_SIGNAL_AUDIT_UNAVAILABLE",json.dumps({"date_ist":audit_day.isoformat(),"path":str(audit_path)}))
           assert status.get("state")=="running"
           age=time.time()*1000-status["updated_ms"]
           assert 0<=age<=10000, f"stale collector status: {age:.0f}ms"
@@ -223,7 +253,7 @@ jobs:
           for row in entry_cancels[-20:]:
               print("LIVE_ZERO_FILL_CANCELLATION",json.dumps(row,separators=(",",":")))
           ist=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
-          target_day="2026-12-24"
+          target_day=(datetime.datetime.now(ist).date()-datetime.timedelta(days=1)).isoformat()
           def day_ist(ns):
               return datetime.datetime.fromtimestamp(ns/1e9,ist).date().isoformat() if isinstance(ns,int) and ns>0 else None
           yesterday_entry_cancels=[row for row in entry_cancels if day_ist(row.get("signal_observed_ns") or row.get("admitted_ns"))==target_day]
