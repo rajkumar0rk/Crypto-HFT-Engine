@@ -62,6 +62,8 @@ jobs:
           kill "$pid"
           wait "$pid" || true
           echo LIVE_BTC_COMMISSIONING_SMOKE_VERIFIED
+      - name: Verify durable Live signal audit writer
+        run: cargo test --features live-orders live_btc_signal_audit::tests
       - name: Verify separately gated production owner offline
         run: |
           cargo test --features live-orders
