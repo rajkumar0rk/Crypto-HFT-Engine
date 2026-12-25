@@ -706,6 +706,10 @@ impl State{
         self.last_terminal=Some(json!({
             "signal_id":trace_for_terminal.signal_id,
             "signal_observed_ns":trace_for_terminal.signal_observed_ns,
+            "admitted_ns":trace_for_terminal.admitted_ns,
+            "post_started_ns":trace_for_terminal.post_started_ns,
+            "post_completed_ns":trace_for_terminal.post_completed_ns,
+            "exchange_ack_ns":trace_for_terminal.exchange_ack_ns,
             "client_order_id":intent.id,
             "reduce_only":intent.reduce_only,
             "exchange_order_id":e.exchange_order_id,
@@ -1185,7 +1189,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let audit_session_ns=journal::utc_ns()?;
     let audit_path=root.join(format!("data/live-btc/signal-audit/{:010}.jsonl",day(audit_session_ns)));
     let audit=SignalAuditWriter::open(&audit_path,audit_session_ns)?;
-    audit.record(json!({"event_type":"audit_session_started","owner":"live_btc","account_id":account}))
+    audit.record(json!({"event_type":"audit_session_started","owner":"live_btc"}))
         .map_err(|_|"could not enqueue Live signal audit session marker")?;
     let mut audited_decision_keys=HashSet::new();
     let mut audited_decision_order=VecDeque::new();
