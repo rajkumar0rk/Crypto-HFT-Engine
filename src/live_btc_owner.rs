@@ -1,18 +1,32 @@
 //! Production BTC-only owner, compiled only with live-orders. No Demo
 //! credentials, journal, socket or mutable Demo state is used.
-use crate::{live_btc::{self,Reader,LiveConfig},demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::Receiver,journal,status};
+use crate::{live_btc::{self,Reader,LiveConfig},demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::{Receiver,LiveSignalEvent},journal,status};
 use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
 use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const LIVE_EVENT_MAX_AGE_NS:u64=crate::leadlag::MAX_AGE_NS;
 const MAX_ENTRY_IOC_ATTEMPTS:u8=3;
+const MAX_RECENT_SIGNAL_DECISIONS:usize=128;
 
 fn fresh_paper_snapshot_signal(signal:Option<Signal>,now:u64,publisher_ready:bool)->Option<Signal>{
     if !publisher_ready{return None}
     let signal=signal?;
     if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
     Signal::new(signal.asset,signal.binance,signal.delta,now)
+}
+// A queued transition is authoritative over the latest-value snapshot. While
+// older sequenced events remain, never let a newer snapshot advance last_signal_ns
+// ahead of them; stale/empty queued events are discarded without snapshot fallback.
+fn select_live_admission_signal(
+    snapshot:Option<(Signal,Option<(u64,u64)>)>,event:Option<LiveSignalEvent>,now:u64
+)->Option<(Signal,Option<(u64,u64)>)>{
+    if let Some(event)=event{
+        let raw=event.signal?;
+        if raw.observed_ns>now||now-raw.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
+        let signal=Signal::new(raw.asset,raw.binance,raw.delta,now)?;
+        Some((signal,Some((event.published_ns,event.received_ns))))
+    }else{snapshot}
 }
 
 #[derive(Clone,Copy,Default)]
@@ -295,6 +309,7 @@ fn signal_action_label(code:u8)->&'static str{match code{
 fn signal_decision_label(code:u8)->&'static str{match code{
     1=>"pending_order_blocks_signal",2=>"duplicate_or_out_of_order_signal",
     3=>"hold_rearmed_entry_episode",4=>"entry_ioc_retry_budget_exhausted",
+    7=>"pending_order_latched_reduce_only_exit",
     5=>"entry_direction_changed_waiting_for_hold",6=>"order_prepared_for_submission",
     10=>"invalid_position_or_pending",11=>"signal_hold",12=>"product_margin_or_initial_stop_rejected",
     13=>"risk_budget_non_positive",14=>"protective_stop_invalid",
@@ -322,6 +337,7 @@ struct State{
     #[serde(default)] signal_gap_recovery_checks:u8,
     #[serde(default)] signal_gap_recovery_last_key:Option<u64>,
     #[serde(default)] last_signal_diagnostic:Option<SignalDiagnostic>,
+    #[serde(default)] recent_signal_decisions:Vec<SignalDiagnostic>,
     // Durable reduce-only request observed while an earlier order is unresolved.
     #[serde(default)] exit_requested:bool,
     #[serde(default)] stop_id:Option<u64>,
@@ -348,12 +364,12 @@ impl State{
         if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,signal_gap_recovery_required:false,signal_gap_recovery_checks:0,signal_gap_recovery_last_key:None,last_signal_diagnostic:None,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,signal_gap_recovery_required:false,signal_gap_recovery_checks:0,signal_gap_recovery_last_key:None,last_signal_diagnostic:None,recent_signal_decisions:vec![],exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
             entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![],
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
-        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
+        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.recent_signal_decisions.len()<=MAX_RECENT_SIGNAL_DECISIONS&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
         self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
@@ -412,10 +428,20 @@ impl State{
         self.admit_and_begin_timed(s,now,p,Instant::now(),&mut HotPathMetrics::default())
     }
     fn note_signal_decision(&mut self,s:Signal,now:u64,action:crate::leadlag::Action,decision_code:u8){
-        self.last_signal_diagnostic=Some(SignalDiagnostic{
+        let diagnostic=SignalDiagnostic{
             signal_key:s.trace_key(),signal_observed_ns:s.observed_ns,evaluated_ns:now,
             action_code:signal_action_code(action),decision_code
-        });
+        };
+        self.last_signal_diagnostic=Some(diagnostic);
+        let changed=self.recent_signal_decisions.last().is_none_or(|prior|
+            prior.signal_key!=diagnostic.signal_key||prior.action_code!=diagnostic.action_code||
+            prior.decision_code!=diagnostic.decision_code);
+        if changed{
+            self.recent_signal_decisions.push(diagnostic);
+            if self.recent_signal_decisions.len()>MAX_RECENT_SIGNAL_DECISIONS{
+                self.recent_signal_decisions.remove(0);
+            }
+        }
     }
     fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,hot_path:&mut HotPathMetrics)->Option<Prepared>{
         let risk_started=Instant::now();
@@ -1027,6 +1053,12 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
            "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
            "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
        })),
+       "recent_signal_decisions":s.recent_signal_decisions.iter().map(|d|json!({
+           "signal_id":Signal::trace_id_from_key(Asset::Btc,d.signal_key),
+           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,
+           "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
+           "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
+       })).collect::<Vec<_>>(),
        "ioc_entry_retry_available":s.ioc_entry_retry_allowed,
        "ioc_entry_retry_policy":"up to two fresh-quote retries after verified zero-fill liquidity cancellation; re-arm after entry gap returns to hold",
        "last_terminal_order":s.last_terminal.as_ref().and_then(|v|v.get("order")),
@@ -1182,21 +1214,23 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             // An epoch heartbeat alone is not readiness. Require at least one
             // real sequenced Paper signal before allowing snapshot retries.
             paper_publisher_ready=latest.live_event_head_sequence()>0;
-            admission_signal=fresh_paper_snapshot_signal(sig,now,paper_publisher_ready);
-            admission_ipc_timestamps=admission_signal.and_then(|_|latest.production_timestamps_ns());
+            let snapshot_admission=fresh_paper_snapshot_signal(sig,now,paper_publisher_ready)
+                .map(|signal|(signal,latest.production_timestamps_ns()));
             match latest.live_event_after(live_event_cursor){
                 Ok(Some(event))=>{
                     live_event_cursor=event.sequence;
-                    if let Some(signal)=event.signal.and_then(|signal|{
-                        if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
-                        Signal::new(signal.asset,signal.binance,signal.delta,now)
-                    }){
+                    if let Some((signal,timestamps))=select_live_admission_signal(snapshot_admission,Some(event),now){
                         admission_signal=Some(signal);
-                        admission_ipc_timestamps=Some((event.published_ns,event.received_ns));
+                        admission_ipc_timestamps=timestamps;
                     }
                     event_queue_pending=latest.has_live_event_after(live_event_cursor);
                 }
-                Ok(None)=>{}
+                Ok(None)=>{
+                    if let Some((signal,timestamps))=select_live_admission_signal(snapshot_admission,None,now){
+                        admission_signal=Some(signal);
+                        admission_ipc_timestamps=timestamps;
+                    }
+                }
                 Err(())=>{
                     live_event_cursor=latest.live_event_head_sequence();
                     admission_signal=None;
@@ -1254,6 +1288,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             else{let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;}
         }
         if s.pending.is_some(){
+            if let Some(signal)=admission_signal{
+                let action=s.config.action(signal,exit_position);
+                let decision=if matches!(action,crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort){7}else{1};
+                s.note_signal_decision(signal,now,action,decision);
+            }
             state=if post_task.is_some(){"post_submission_in_flight"}else if journal_task.is_some(){"intent_persisting"}else{"reconciling_unknown_or_terminal"};
             // A POST timeout is ambiguous, not proof of non-submission. Once
             // the POST task returns, always reconcile the durable client id.
@@ -1787,6 +1826,34 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS+1,true).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t,false).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t-1,true).is_none());
+    }
+    fn test_live_signal(at:u64,sequence:u64)->Signal{
+        let delta=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:10,ask_size:10,
+            exchange_ns:at,received_ns:at,sequence};
+        let binance=crate::Quote{bid:50_100_000_000,ask:50_101_000_000,bid_size:10,ask_size:10,
+            exchange_ns:at,received_ns:at,sequence:sequence+1};
+        Signal::new(Asset::Btc,binance,delta,at).unwrap()
+    }
+    #[test]fn queued_transition_precedes_newer_latest_snapshot(){
+        let t=1_775_000_000_000_000_000u64;
+        let queued=test_live_signal(t,1);
+        let snapshot=test_live_signal(t+10_000,3);
+        let event=LiveSignalEvent{sequence:1,published_ns:t+20_000,received_ns:t+30_000,signal:Some(queued)};
+        let chosen=select_live_admission_signal(Some((snapshot,Some((t+40_000,t+40_000)))),Some(event),t+30_000).unwrap();
+        assert_eq!(chosen.0,queued);
+        assert_eq!(chosen.1,Some((t+20_000,t+30_000)));
+        assert_eq!(select_live_admission_signal(Some((snapshot,Some((t+40_000,t+40_000)))),None,t+40_000),
+            Some((snapshot,Some((t+40_000,t+40_000)))));
+    }
+    #[test]fn stale_or_empty_queued_transition_never_falls_through_to_newer_snapshot(){
+        let t=1_775_000_000_000_000_000u64;
+        let queued=test_live_signal(t,1);
+        let now=t+LIVE_EVENT_MAX_AGE_NS+1;
+        let snapshot=test_live_signal(now,3);
+        let stale=LiveSignalEvent{sequence:1,published_ns:t,received_ns:t+1,signal:Some(queued)};
+        assert!(select_live_admission_signal(Some((snapshot,None)),Some(stale),now).is_none());
+        let empty=LiveSignalEvent{sequence:2,published_ns:now,received_ns:now,signal:None};
+        assert!(select_live_admission_signal(Some((snapshot,None)),Some(empty),now).is_none());
     }
     #[test]fn hot_path_distribution_records_only_post_invocations_with_bounded_percentiles(){
         let mut h=HotPathDistribution::default();
