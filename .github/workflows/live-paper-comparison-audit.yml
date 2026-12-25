@@ -3,6 +3,9 @@ on:
   push:
     branches: [main]
     paths: ['.github/workflows/live-paper-comparison-audit.yml']
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/live-paper-comparison-audit.yml']
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -79,7 +82,9 @@ jobs:
                   for trade in history:
                       sid=trade.get("entry_signal_id")
                       if sid:
-                          native_paper_by_entry[sid]={"asset":a["asset"],"side":trade.get("side"),"entry_at":trade.get("entry_at")}
+                          native_paper_by_entry[sid]={"asset":a["asset"],"side":trade.get("side"),"entry_at":trade.get("entry_at"),
+                              "exit_at":trade.get("exit_at"),"entry":trade.get("entry"),"exit":trade.get("exit"),
+                              "net_micro":trade.get("net_micro"),"risk_exit":trade.get("risk_exit")}
               row={k:a.get(k) for k in ("asset","entries","closed","wins","known_net_micro","unknown_trades","missing_funding","cash_micro","halted","mark_fresh","funding_fresh","terms_fresh","legacy_closed")}
               row["known_net_usd"]=None if row["known_net_micro"] is None else row["known_net_micro"]/1e6
               row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
@@ -212,6 +217,38 @@ jobs:
                   "entry_ist":datetime.datetime.fromtimestamp(native_paper_by_entry[sid]["entry_at"]/1e9,
                       datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat()
                       if native_paper_by_entry[sid].get("entry_at") else None} for sid in native_unmatched[-10:]]},separators=(",",":")))
+          ist=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
+          target_day="2026-12-24"
+          def day_ist(ns):
+              return datetime.datetime.fromtimestamp(ns/1e9,ist).date().isoformat() if isinstance(ns,int) and ns>0 else None
+          paper_yesterday=[(sid,row) for sid,row in native_paper_by_entry.items() if day_ist(row.get("entry_at"))==target_day]
+          live_yesterday=[]
+          for sid,row in live_by_entry.items():
+              entry=(row["execution_trace"].get("entry") or {})
+              if day_ist(entry.get("signal_observed_ns"))==target_day:
+                  live_yesterday.append((sid,row))
+          paper_yesterday_matches=[(sid,row) for sid,row in paper_yesterday if sid in live_by_entry]
+          paper_yesterday_misses=[(sid,row) for sid,row in paper_yesterday if sid not in live_by_entry]
+          paper_net=sum(row["net_micro"] for _,row in paper_yesterday if isinstance(row.get("net_micro"),int))
+          paper_wins=sum(row["net_micro"]>0 for _,row in paper_yesterday if isinstance(row.get("net_micro"),int))
+          paper_losses=sum(row["net_micro"]<0 for _,row in paper_yesterday if isinstance(row.get("net_micro"),int))
+          print("YESTERDAY_BTC_PAPER_LIVE_SUMMARY",json.dumps({"date_ist":target_day,
+              "paper_entries":len(paper_yesterday),"paper_net_usd":paper_net/1e6,"paper_wins":paper_wins,"paper_losses":paper_losses,
+              "live_filled_entries":len(live_yesterday),"matched_paper_entries":len(paper_yesterday_matches),
+              "unmatched_paper_entries":len(paper_yesterday_misses)},separators=(",",":")))
+          for sid,row in paper_yesterday:
+              print("YESTERDAY_BTC_PAPER_TRADE",json.dumps({"signal_id":sid,**row,
+                  "entry_ist":datetime.datetime.fromtimestamp(row["entry_at"]/1e9,ist).isoformat() if row.get("entry_at") else None,
+                  "exit_ist":datetime.datetime.fromtimestamp(row["exit_at"]/1e9,ist).isoformat() if row.get("exit_at") else None,
+                  "live_entry_match":sid in live_by_entry},separators=(",",":")))
+          for sid,row in live_yesterday:
+              trace=row["execution_trace"];entry=trace.get("entry") or {};closed=row["last_trade"]
+              print("YESTERDAY_BTC_LIVE_TRADE",json.dumps({"signal_id":sid,
+                  "entry_signal_ist":datetime.datetime.fromtimestamp(entry["signal_observed_ns"]/1e9,ist).isoformat() if entry.get("signal_observed_ns") else None,
+                  "entry_order_id":entry.get("exchange_order_id"),"entry_first_fill_utc":iso_ns(trace.get("entry_first_fill_ns")),
+                  "gross_usd":None if closed.get("gross_e8") is None else closed.get("gross_e8")/1e8,
+                  "net_before_funding_tax_usd":closed.get("net_before_funding_tax_usd"),
+                  "paper_entry_match":sid in native_paper_by_entry},separators=(",",":")))
           live_recent=sorted(live_by_entry.values(),key=lambda row:(row["execution_trace"].get("entry") or {}).get("signal_observed_ns",0))[-5:]
           for row in live_recent:
               trace=row["execution_trace"];closed=row["last_trade"];entry=trace.get("entry") or {}
