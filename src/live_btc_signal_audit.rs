@@ -35,6 +35,8 @@ pub struct SignalAuditWriter {
     written: Arc<AtomicU64>,
     overflow_total: Arc<AtomicU64>,
     overflow_unlogged: Arc<AtomicU64>,
+    overflow_unlogged_first_sequence: Arc<AtomicU64>,
+    overflow_unlogged_last_sequence: Arc<AtomicU64>,
     next_sequence: Arc<AtomicU64>,
     overflow_events: Arc<Mutex<Vec<Value>>>,
     last_error: Arc<Mutex<Option<String>>>,
@@ -58,6 +60,8 @@ impl SignalAuditWriter {
         let written = Arc::new(AtomicU64::new(0));
         let overflow_total = Arc::new(AtomicU64::new(0));
         let overflow_unlogged = Arc::new(AtomicU64::new(0));
+        let overflow_unlogged_first_sequence = Arc::new(AtomicU64::new(0));
+        let overflow_unlogged_last_sequence = Arc::new(AtomicU64::new(0));
         let overflow_events = Arc::new(Mutex::new(Vec::with_capacity(OVERFLOW_CAPACITY)));
         let last_error = Arc::new(Mutex::new(None));
 
@@ -65,6 +69,8 @@ impl SignalAuditWriter {
         let worker_written = written.clone();
         let worker_overflow_total = overflow_total.clone();
         let worker_overflow_unlogged = overflow_unlogged.clone();
+        let worker_overflow_unlogged_first_sequence = overflow_unlogged_first_sequence.clone();
+        let worker_overflow_unlogged_last_sequence = overflow_unlogged_last_sequence.clone();
         let worker_overflow_events = overflow_events.clone();
         let worker_error = last_error.clone();
         let worker_path = path.to_path_buf();
@@ -151,6 +157,8 @@ impl SignalAuditWriter {
                             "overflow_total": overflow_now,
                             "overflow_delta": overflow_now - overflow_reported,
                             "overflow_events_without_payload": worker_overflow_unlogged.load(Ordering::Acquire),
+                            "overflow_unlogged_first_sequence": worker_overflow_unlogged_first_sequence.load(Ordering::Acquire),
+                            "overflow_unlogged_last_sequence": worker_overflow_unlogged_last_sequence.load(Ordering::Acquire),
                             "recorded_at_ns": unix_ns(),
                         }));
                     }
@@ -210,6 +218,8 @@ impl SignalAuditWriter {
                 written,
                 overflow_total,
                 overflow_unlogged,
+                overflow_unlogged_first_sequence,
+                overflow_unlogged_last_sequence,
                 next_sequence: Arc::new(AtomicU64::new(1)),
                 overflow_events,
                 last_error,
@@ -248,6 +258,10 @@ impl SignalAuditWriter {
                     }
                     _ => {
                         self.overflow_unlogged.fetch_add(1, Ordering::AcqRel);
+                        let _=self.overflow_unlogged_first_sequence.compare_exchange(
+                            0,sequence,Ordering::AcqRel,Ordering::Acquire
+                        );
+                        self.overflow_unlogged_last_sequence.store(sequence,Ordering::Release);
                         Err(())
                     }
                 }
@@ -283,6 +297,8 @@ impl SignalAuditWriter {
             "events_written": self.written.load(Ordering::Acquire),
             "overflow_total": self.overflow_total.load(Ordering::Acquire),
             "overflow_events_without_payload": self.overflow_unlogged.load(Ordering::Acquire),
+            "overflow_unlogged_first_sequence": self.overflow_unlogged_first_sequence.load(Ordering::Acquire),
+            "overflow_unlogged_last_sequence": self.overflow_unlogged_last_sequence.load(Ordering::Acquire),
             "last_error": error,
             "durability": "append_only_jsonl_sync_data_per_batch",
         })
