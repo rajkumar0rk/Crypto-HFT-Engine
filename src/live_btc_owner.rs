@@ -2301,6 +2301,51 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert!(s.admit_and_begin(signal(t+4_000_000,1_500_000),t+4_000_000,product).is_some());
     }
 
+    #[test]fn rollback_of_unposted_third_ioc_attempt_restores_last_retry(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=|at:u64,shift:i64|crate::Quote{bid:50_000_000_000+shift,ask:50_001_000_000+shift,
+            bid_size:100_000_000,ask_size:100_000_000,exchange_ns:at,received_ns:at,sequence:at};
+        let entry=|at:u64,shift:i64|{
+            let delta=q(at,shift);
+            let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+            Signal::new(Asset::Btc,binance,delta,at).unwrap()
+        };
+        let zero_receipt=|prepared:&Prepared,order_id:u64|{
+            let response=json!({"success":true,"result":{
+                "id":order_id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,
+                "client_order_id":prepared.intent.id,"side":"buy","size":1,"unfilled_size":1,
+                "reduce_only":false,"state":"cancelled","order_type":"limit_order","time_in_force":"ioc",
+                "limit_price":prepared.body["limit_price"],"cancellation_reason":"no_match_at_price"
+            }});
+            demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap()
+        };
+        let mut state=State::new(42,27,1_000_000_000,t).unwrap();
+        for attempt in 0..2u64{
+            let at=t+attempt*1_000_000;
+            let prepared=state.admit_and_begin(entry(at,attempt as i64*500_000),at,product).unwrap();
+            state.mark_submission_attempted(&prepared).unwrap();
+            state.confirm(&zero_receipt(&prepared,123+attempt),0,true,None,at+1).unwrap();
+        }
+        assert_eq!(state.ioc_entry_attempts,2);
+        assert!(state.ioc_entry_retry_allowed);
+
+        let third_at=t+2_000_000;
+        let third=state.admit_and_begin(entry(third_at,1_000_000),third_at,product).unwrap();
+        state.mark_submission_attempted(&third).unwrap();
+        assert_eq!(state.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
+        assert!(!state.ioc_entry_retry_allowed);
+
+        // The logger failure is detected before POST. Roll back only the
+        // unsubmitted attempt; two verified zero-fill orders remain counted.
+        state.rollback_unposted_entry_attempt(&third);
+        state.pending=None;
+        assert_eq!(state.ioc_entry_attempts,2);
+        assert!(state.ioc_entry_retry_allowed);
+        let fourth_at=t+3_000_000;
+        assert!(state.admit_and_begin(entry(fourth_at,1_500_000),fourth_at,product).is_some());
+    }
+
     #[tokio::test]async fn live_owner_persists_hold_rearm_when_no_order_is_prepared(){
         let t=1_775_000_000_000_000_000u64;
         let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
