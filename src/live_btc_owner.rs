@@ -1,18 +1,32 @@
 //! Production BTC-only owner, compiled only with live-orders. No Demo
 //! credentials, journal, socket or mutable Demo state is used.
-use crate::{live_btc::{self,Reader,LiveConfig},demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::Receiver,journal,status};
+use crate::{live_btc::{self,Reader,LiveConfig},live_btc_signal_audit::SignalAuditWriter,demo_order::{Product,Prepared},demo_accounting::Leg,demo_reconcile,leadlag::{Asset,Signal},leadlag_execution::{Intent,Direction},signal_ipc::{Receiver,LiveSignalEvent},journal,status};
 use serde::{Serialize,Deserialize};
 use serde_json::{Value,json};
-use std::{path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
+use std::{collections::{HashSet,VecDeque},path::{Path,PathBuf},time::{Duration,Instant},io::Write,fs::{self,File,OpenOptions},os::unix::fs::PermissionsExt};
 type R<T>=Result<T,Box<dyn std::error::Error>>;
 const LIVE_EVENT_MAX_AGE_NS:u64=crate::leadlag::MAX_AGE_NS;
 const MAX_ENTRY_IOC_ATTEMPTS:u8=3;
+const MAX_RECENT_SIGNAL_DECISIONS:usize=128;
 
 fn fresh_paper_snapshot_signal(signal:Option<Signal>,now:u64,publisher_ready:bool)->Option<Signal>{
     if !publisher_ready{return None}
     let signal=signal?;
     if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
     Signal::new(signal.asset,signal.binance,signal.delta,now)
+}
+// A queued transition is authoritative over the latest-value snapshot. While
+// older sequenced events remain, never let a newer snapshot advance last_signal_ns
+// ahead of them; stale/empty queued events are discarded without snapshot fallback.
+fn select_live_admission_signal(
+    snapshot:Option<(Signal,Option<(u64,u64)>)>,event:Option<LiveSignalEvent>,now:u64
+)->Option<(Signal,Option<(u64,u64)>)>{
+    if let Some(event)=event{
+        let raw=event.signal?;
+        if raw.observed_ns>now||now-raw.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
+        let signal=Signal::new(raw.asset,raw.binance,raw.delta,now)?;
+        Some((signal,Some((event.published_ns,event.received_ns))))
+    }else{snapshot}
 }
 
 #[derive(Clone,Copy,Default)]
@@ -283,6 +297,7 @@ struct Deferred{
 #[derive(Clone,Copy,Debug,Serialize,Deserialize)]
 struct SignalDiagnostic{
     signal_key:u64,signal_observed_ns:u64,evaluated_ns:u64,action_code:u8,decision_code:u8,
+    #[serde(default)] event_sequence:Option<u64>,
 }
 fn signal_action_code(a:crate::leadlag::Action)->u8{match a{
     crate::leadlag::Action::Hold=>0,crate::leadlag::Action::OpenLong=>1,
@@ -295,11 +310,18 @@ fn signal_action_label(code:u8)->&'static str{match code{
 fn signal_decision_label(code:u8)->&'static str{match code{
     1=>"pending_order_blocks_signal",2=>"duplicate_or_out_of_order_signal",
     3=>"hold_rearmed_entry_episode",4=>"entry_ioc_retry_budget_exhausted",
+    7=>"pending_order_latched_reduce_only_exit",8=>"queued_signal_expired_or_invalid",
+    9=>"paper_signal_gap_recovery_blocks_entry",
     5=>"entry_direction_changed_waiting_for_hold",6=>"order_prepared_for_submission",
     10=>"invalid_position_or_pending",11=>"signal_hold",12=>"product_margin_or_initial_stop_rejected",
     13=>"risk_budget_non_positive",14=>"protective_stop_invalid",
     15=>"ioc_price_band_or_marketability_rejected",16=>"signal_expired_before_post",
     17=>"risk_budget_overflow",18=>"initial_protective_stop_missing",
+    20=>"signal_audit_unhealthy_blocks_entry",
+    21=>"waiting_for_verified_account",
+    22=>"waiting_for_restart_recovery",
+    23=>"waiting_for_paper_signal_publisher",
+    24=>"live_integrity_halted",
     _=>"order_planning_rejected",
 }}
 fn plan_decision_code(reason:&str)->u8{match reason{
@@ -309,6 +331,84 @@ fn plan_decision_code(reason:&str)->u8{match reason{
     "signal_expired_before_post"=>16,"risk_budget_overflow"=>17,
     "initial_protective_stop_missing"=>18,_=>19,
 }}
+type AuditedDecisionKey=(u64,u64,u64,u8,u8);
+fn audit_recent_decisions(
+    audit:&SignalAuditWriter,state:&State,
+    seen:&mut HashSet<AuditedDecisionKey>,order:&mut VecDeque<AuditedDecisionKey>
+)->bool{
+    for d in &state.recent_signal_decisions{
+        let key=(d.signal_key,d.evaluated_ns,d.event_sequence.unwrap_or(0),d.action_code,d.decision_code);
+        if seen.contains(&key){continue}
+        let signal_id=Signal::trace_id_from_key(Asset::Btc,d.signal_key);
+        let pending=state.pending.as_ref().filter(|p|p.trace.signal_id.as_deref()==Some(signal_id.as_str()));
+        let event=json!({
+            "event_type":"signal_decision",
+            "signal_id":signal_id,
+            "signal_observed_ns":d.signal_observed_ns,
+            "evaluated_ns":d.evaluated_ns,
+            "event_sequence":d.event_sequence,
+            "source":if d.event_sequence.is_some(){"sequenced_paper_transition"}else{"latest_snapshot_fallback"},
+            "action":signal_action_label(d.action_code),
+            "decision":signal_decision_label(d.decision_code),
+            "decision_code":d.decision_code,
+            "outcome":if d.decision_code==6{"order_prepared"}else if d.decision_code==3{"hold_rearmed"}else{"not_submitted"},
+            "client_order_id":pending.map(|p|p.intent.id.as_str()),
+            "side":pending.map(|p|if p.intent.side==Direction::Buy{"buy"}else{"sell"}),
+            "reduce_only":pending.map(|p|p.intent.reduce_only),
+            "size":pending.map(|p|p.intent.size),
+            "limit_price":pending.and_then(|p|p.body.get("limit_price")),
+            "submission_attempted":pending.and_then(|p|p.submission_attempted),
+        });
+        if audit.record(event).is_err(){return false}
+        seen.insert(key);order.push_back(key);
+        while order.len()>512{
+            if let Some(old)=order.pop_front(){seen.remove(&old);}
+        }
+    }
+    true
+}
+fn audit_aborted_pending(audit:&SignalAuditWriter,pending:&Pending,reason:&str){
+    let _=audit.record(json!({
+        "event_type":"order_aborted_before_post",
+        "signal_id":pending.trace.signal_id,
+        "signal_observed_ns":pending.trace.signal_observed_ns,
+        "client_order_id":pending.intent.id,
+        "side":if pending.intent.side==Direction::Buy{"buy"}else{"sell"},
+        "reduce_only":pending.intent.reduce_only,
+        "reason":reason,
+        "submission_attempted":pending.submission_attempted,
+    }));
+}
+fn audit_prepared_reduce_only_exit(audit:&SignalAuditWriter,signal:Signal,prepared:&Prepared,source:&str){
+    let action=if prepared.intent.side==Direction::Sell{"CloseLong"}else{"CloseShort"};
+    let _=audit.record(json!({
+        "event_type":"signal_decision",
+        "source":source,
+        "signal_id":signal.trace_id(),
+        "signal_observed_ns":signal.observed_ns,
+        "action":action,
+        "decision":"protective_reduce_only_exit_prepared",
+        "decision_code":"reduce_only_exit",
+        "outcome":"order_prepared",
+        "client_order_id":prepared.intent.id,
+        "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+        "reduce_only":true,
+        "size":prepared.intent.size,
+        "limit_price":prepared.body.get("limit_price")
+    }));
+    let _=audit.record(json!({
+        "event_type":"order_submission_attempted",
+        "source":source,
+        "signal_id":signal.trace_id(),
+        "signal_observed_ns":signal.observed_ns,
+        "client_order_id":prepared.intent.id,
+        "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+        "reduce_only":true,
+        "size":prepared.intent.size,
+        "limit_price":prepared.body.get("limit_price"),
+        "time_in_force":prepared.body.get("time_in_force")
+    }));
+}
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct State{
     #[serde(default)] config:LiveConfig,
@@ -322,6 +422,7 @@ struct State{
     #[serde(default)] signal_gap_recovery_checks:u8,
     #[serde(default)] signal_gap_recovery_last_key:Option<u64>,
     #[serde(default)] last_signal_diagnostic:Option<SignalDiagnostic>,
+    #[serde(default)] recent_signal_decisions:Vec<SignalDiagnostic>,
     // Durable reduce-only request observed while an earlier order is unresolved.
     #[serde(default)] exit_requested:bool,
     #[serde(default)] stop_id:Option<u64>,
@@ -348,12 +449,12 @@ impl State{
         if !config.valid()||account==0||pid==0||wallet<(config.capital_micro as i128)*100{return Err("initial wallet below configured allocation".into())}
         Ok(Self{config,seq:0,account,pid,owned:0,pending:None,entry:None,entries:0,closed:0,gross_e8:0,commission_e8:0,
             epoch_ns:now,initial_wallet_e8:wallet,flat_wallet_e8:wallet,day:day(now),day_start_e8:wallet,day_halted:false,integrity_halted:false,
-            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,signal_gap_recovery_required:false,signal_gap_recovery_checks:0,signal_gap_recovery_last_key:None,last_signal_diagnostic:None,exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
+            posted_net_e8:Some(0),last_trade:None,last_terminal:None,stop_verified:false,last_signal_ns:0,signal_gap_recovery_required:false,signal_gap_recovery_checks:0,signal_gap_recovery_last_key:None,last_signal_diagnostic:None,recent_signal_decisions:vec![],exit_requested:false,stop_id:None,expected_stop_micro:None,entry_exchange_id:None,entry_started_ns:None,deferred:vec![],exit_legs:vec![],
             entry_execution_trace:None,entry_fill_stamps:vec![],exit_execution_traces:vec![],exit_fill_stamps:vec![],
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
-        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
+        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.recent_signal_decisions.len()<=MAX_RECENT_SIGNAL_DECISIONS&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
         self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
@@ -409,28 +510,38 @@ impl State{
     // starting the exchange POST. No account read, journal wait or second
     // admission pass is performed here.
     fn admit_and_begin(&mut self,s:Signal,now:u64,p:Product)->Option<Prepared>{
-        self.admit_and_begin_timed(s,now,p,Instant::now(),&mut HotPathMetrics::default())
+        self.admit_and_begin_timed(s,now,p,Instant::now(),None,&mut HotPathMetrics::default())
     }
-    fn note_signal_decision(&mut self,s:Signal,now:u64,action:crate::leadlag::Action,decision_code:u8){
-        self.last_signal_diagnostic=Some(SignalDiagnostic{
+    fn note_signal_decision(&mut self,s:Signal,now:u64,action:crate::leadlag::Action,decision_code:u8,event_sequence:Option<u64>){
+        let diagnostic=SignalDiagnostic{
             signal_key:s.trace_key(),signal_observed_ns:s.observed_ns,evaluated_ns:now,
-            action_code:signal_action_code(action),decision_code
-        });
+            action_code:signal_action_code(action),decision_code,event_sequence
+        };
+        self.last_signal_diagnostic=Some(diagnostic);
+        let repeated_snapshot=self.recent_signal_decisions.last().is_some_and(|prior|
+            event_sequence.is_none()&&prior.event_sequence.is_none()&&
+            prior.action_code==diagnostic.action_code&&prior.decision_code==diagnostic.decision_code);
+        if event_sequence.is_some()||!repeated_snapshot{
+            self.recent_signal_decisions.push(diagnostic);
+            if self.recent_signal_decisions.len()>MAX_RECENT_SIGNAL_DECISIONS{
+                self.recent_signal_decisions.remove(0);
+            }
+        }
     }
-    fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,hot_path:&mut HotPathMetrics)->Option<Prepared>{
+    fn admit_and_begin_timed(&mut self,s:Signal,now:u64,p:Product,signal_started:Instant,event_sequence:Option<u64>,hot_path:&mut HotPathMetrics)->Option<Prepared>{
         let risk_started=Instant::now();
         let action=self.config.action(s,self.owned);
         if self.pending.is_some(){
-            self.note_signal_decision(s,now,action,1);return None
+            self.note_signal_decision(s,now,action,1,event_sequence);return None
         }
         if s.observed_ns<=self.last_signal_ns{
-            self.note_signal_decision(s,now,action,2);return None
+            self.note_signal_decision(s,now,action,2,event_sequence);return None
         }
         if self.owned==0&&action==crate::leadlag::Action::Hold{
             // A completed return below the entry threshold rearms the next signal episode.
             self.ioc_entry_side=None;self.ioc_entry_attempts=0;self.ioc_entry_retry_allowed=false;
             self.last_signal_ns=s.observed_ns;
-            self.note_signal_decision(s,now,action,3);
+            self.note_signal_decision(s,now,action,3,event_sequence);
             return None
         }
         // Bounded retries are allowed only after independently verified zero-fill
@@ -442,10 +553,10 @@ impl State{
                 _=>None,
             };
             if candidate_side!=self.ioc_entry_side{
-                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,5);return None
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,5,event_sequence);return None
             }
             if self.ioc_entry_attempts>=MAX_ENTRY_IOC_ATTEMPTS||!self.ioc_entry_retry_allowed{
-                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,4);return None
+                self.last_signal_ns=s.observed_ns;self.note_signal_decision(s,now,action,4,event_sequence);return None
             }
         }
         let risk_completed=Instant::now();
@@ -463,7 +574,7 @@ impl State{
             Ok(p)=>p,
             Err(reason)=>{
                 self.last_signal_ns=s.observed_ns;
-                self.note_signal_decision(s,now,action,plan_decision_code(reason));
+                self.note_signal_decision(s,now,action,plan_decision_code(reason),event_sequence);
                 return None
             }
         };
@@ -471,7 +582,7 @@ impl State{
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
         self.last_signal_ns=s.observed_ns;
-        self.note_signal_decision(s,now,action,6);
+        self.note_signal_decision(s,now,action,6,event_sequence);
         hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
         Some(prepared)
     }
@@ -529,7 +640,9 @@ impl State{
         self.ioc_entry_attempts-=1;
         if self.ioc_entry_attempts==0{
             self.ioc_entry_side=None;self.ioc_entry_retry_allowed=false;
-        }else if self.ioc_entry_attempts==1{
+        }else{
+            // The only way this rollback is reached is after a retry was
+            // admitted and marked, so the pre-submit retry permission returns.
             self.ioc_entry_retry_allowed=true;
         }
     }
@@ -562,6 +675,7 @@ impl State{
         let p=self.pending.as_ref().ok_or("no pending live intent")?;
         if !e.matches(&p.intent)||p.intent.size<=0||p.intent.size>self.config.lots{return Err("foreign terminal evidence".into())}
         let intent=p.intent.clone();let started_ns=p.started_ns;let body=p.body.clone();let trace=p.trace.clone();
+        let trace_for_terminal=trace.clone();
         let filled=e.order.filled;
         let expected=self.owned+if intent.side==Direction::Buy{filled}else{-filled};
         if actual!=expected||actual.unsigned_abs()>self.config.lots as u32{return Err("live position mismatch".into())}
@@ -592,7 +706,21 @@ impl State{
         self.stop_id=if actual!=0{stop.or(self.stop_id)}else{None};
         if actual==0{self.entry_started_ns=None;self.expected_stop_micro=None;self.entry_exchange_id=None;self.exit_requested=false;}
         if actual!=0&&!self.stop_verified{self.integrity_halted=true;}
-        self.last_terminal=Some(json!({"order":e,"position_lots":actual,"stop_verified":self.stop_verified,"accounting_pending":filled>0}));
+        self.last_terminal=Some(json!({
+            "signal_id":trace_for_terminal.signal_id,
+            "signal_observed_ns":trace_for_terminal.signal_observed_ns,
+            "admitted_ns":trace_for_terminal.admitted_ns,
+            "post_started_ns":trace_for_terminal.post_started_ns,
+            "post_completed_ns":trace_for_terminal.post_completed_ns,
+            "exchange_ack_ns":trace_for_terminal.exchange_ack_ns,
+            "client_order_id":intent.id,
+            "reduce_only":intent.reduce_only,
+            "exchange_order_id":e.exchange_order_id,
+            "order":e,
+            "position_lots":actual,
+            "stop_verified":self.stop_verified,
+            "accounting_pending":filled>0
+        }));
         if !self.valid(){return Err("invalid confirmed live state".into())}Ok(())
     }
     fn recover_stop(&mut self,v:&Value,now:u64)->R<()>{self.recover_stop_observed(v,0,now)}
@@ -1023,10 +1151,16 @@ fn report(s:&State,now:u64,fresh:bool,state:&str,available:Option<i64>)->Value{
        "ioc_entry_attempt_limit":MAX_ENTRY_IOC_ATTEMPTS,
        "last_signal_decision":s.last_signal_diagnostic.map(|d|json!({
            "signal_id":Signal::trace_id_from_key(Asset::Btc,d.signal_key),
-           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,
+           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,"event_sequence":d.event_sequence,
            "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
            "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
        })),
+       "recent_signal_decisions":s.recent_signal_decisions.iter().map(|d|json!({
+           "signal_id":Signal::trace_id_from_key(Asset::Btc,d.signal_key),
+           "signal_observed_ns":d.signal_observed_ns,"evaluated_ns":d.evaluated_ns,"event_sequence":d.event_sequence,
+           "age_ns":d.evaluated_ns.saturating_sub(d.signal_observed_ns),
+           "action":signal_action_label(d.action_code),"decision":signal_decision_label(d.decision_code)
+       })).collect::<Vec<_>>(),
        "ioc_entry_retry_available":s.ioc_entry_retry_allowed,
        "ioc_entry_retry_policy":"up to two fresh-quote retries after verified zero-fill liquidity cancellation; re-arm after entry gap returns to hold",
        "last_terminal_order":s.last_terminal.as_ref().and_then(|v|v.get("order")),
@@ -1055,6 +1189,18 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // operator configuration; never arm using Demo variables.
     if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES"){return Err("live write gate closed".into())}
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
+    let audit_session_ns=journal::utc_ns()?;
+    let audit_path=root.join(format!("data/live-btc/signal-audit/{:010}.jsonl",day(audit_session_ns)));
+    let audit=match SignalAuditWriter::open(&audit_path,audit_session_ns){
+        Ok(audit)=>audit,
+        Err(error)=>{
+            eprintln!("LIVE_SIGNAL_AUDIT_START_FAILED: {error}");
+            SignalAuditWriter::failed(&audit_path,audit_session_ns,error.to_string())
+        }
+    };
+    let _=audit.record(json!({"event_type":"audit_session_started","owner":"live_btc"}));
+    let mut audited_decision_keys=HashSet::new();
+    let mut audited_decision_order=VecDeque::new();
     let reader=std::rc::Rc::new(Reader::with_config(config)?);
     let ipc=Receiver::bind_live_btc(&root.join("data"))?;let mut events=ipc.latest.clone();
     let mut live_event_epoch=0u64;let mut live_event_cursor=0u64;let mut live_event_initialized=false;
@@ -1113,6 +1259,25 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Persist a narrowly validated recovery of an exhausted legacy no-match
     // IOC episode so one remaining bounded fresh-quote retry is not lost.
     if s.migrate_legacy_no_match_retry(){store.commit_worker(&mut s).await?;}
+    // Classify any intent recovered after a process restart. Some(false)
+    // proves POST was never started; None/Some(true) remains ambiguous and
+    // must be reconciled against Delta rather than called a cancellation.
+    if let Some(pending)=s.pending.as_ref(){
+        if pending.submission_attempted==Some(false){
+            audit_aborted_pending(&audit,pending,"owner_restart_before_post");
+        }else{
+            let _=audit.record(json!({
+                "event_type":"pending_intent_reconciliation_started",
+                "signal_id":pending.trace.signal_id,
+                "signal_observed_ns":pending.trace.signal_observed_ns,
+                "client_order_id":pending.intent.id,
+                "side":if pending.intent.side==Direction::Buy{"buy"}else{"sell"},
+                "reduce_only":pending.intent.reduce_only,
+                "submission_attempted":pending.submission_attempted,
+                "reason":"prior_process_may_have_invoked_post"
+            }));
+        }
+    }
     // A Some(false) pending record is a write-ahead intent for which this
     // process never started the POST. It is safe to retire after a crash.
     if s.discard_unsubmitted(){store.commit_worker(&mut s).await?;}
@@ -1164,12 +1329,14 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let latest=*events.borrow_and_update();
         let sig=latest.signals(now)[0];
         // Latest quotes are from the Paper Runtime. Permit them only after the
-        // sequenced Paper publisher is identified and the signal is <=100ms old.
+        // sequenced Paper publisher is identified and the signal is <=300ms old.
         let mut admission_signal=None;
         let mut admission_ipc_timestamps=None;
+        let mut admission_event_sequence=None;
         let mut event_queue_pending=false;
         let mut signal_event_gap=false;
         let mut paper_publisher_ready=false;
+        let mut audit_recording_ok=true;
         if latest.live_event_epoch()!=0&&(!live_event_initialized||latest.live_event_epoch()!=live_event_epoch){
             live_event_initialized=true;
             live_event_epoch=latest.live_event_epoch();
@@ -1182,21 +1349,36 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             // An epoch heartbeat alone is not readiness. Require at least one
             // real sequenced Paper signal before allowing snapshot retries.
             paper_publisher_ready=latest.live_event_head_sequence()>0;
-            admission_signal=fresh_paper_snapshot_signal(sig,now,paper_publisher_ready);
-            admission_ipc_timestamps=admission_signal.and_then(|_|latest.production_timestamps_ns());
+            let snapshot_admission=fresh_paper_snapshot_signal(sig,now,paper_publisher_ready)
+                .map(|signal|(signal,latest.production_timestamps_ns()));
             match latest.live_event_after(live_event_cursor){
                 Ok(Some(event))=>{
                     live_event_cursor=event.sequence;
-                    if let Some(signal)=event.signal.and_then(|signal|{
-                        if signal.observed_ns>now||now-signal.observed_ns>LIVE_EVENT_MAX_AGE_NS{return None}
-                        Signal::new(signal.asset,signal.binance,signal.delta,now)
-                    }){
+                    admission_event_sequence=Some(event.sequence);
+                    if let Some((signal,timestamps))=select_live_admission_signal(snapshot_admission,Some(event),now){
                         admission_signal=Some(signal);
-                        admission_ipc_timestamps=Some((event.published_ns,event.received_ns));
+                        admission_ipc_timestamps=timestamps;
+                    }else if let Some(raw)=event.signal{
+                        let action=s.config.action(raw,s.owned);
+                        s.note_signal_decision(raw,now,action,8,Some(event.sequence));
+                    }else{
+                        let _=audit.record(json!({
+                            "event_type":"paper_transition_event_without_signal",
+                            "live_event_epoch":live_event_epoch,
+                            "event_sequence":event.sequence,
+                            "published_ns":event.published_ns,
+                            "received_ns":event.received_ns,
+                            "reason":"empty_or_invalid_transition_payload"
+                        }));
                     }
                     event_queue_pending=latest.has_live_event_after(live_event_cursor);
                 }
-                Ok(None)=>{}
+                Ok(None)=>{
+                    if let Some((signal,timestamps))=select_live_admission_signal(snapshot_admission,None,now){
+                        admission_signal=Some(signal);
+                        admission_ipc_timestamps=timestamps;
+                    }
+                }
                 Err(())=>{
                     live_event_cursor=latest.live_event_head_sequence();
                     admission_signal=None;
@@ -1207,6 +1389,16 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
             }
             paper_publisher_ready=paper_publisher_ready&&latest.live_event_head_sequence()>0;
+        }
+        audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+        if signal_event_gap{
+            let _=audit.record(json!({
+                "event_type":"paper_signal_sequence_gap",
+                "live_event_epoch":live_event_epoch,
+                "last_consumed_sequence":live_event_cursor,
+                "publisher_head_sequence":latest.live_event_head_sequence(),
+                "action":"block_new_entries_until_sequence_recovery"
+            }));
         }
         let mut state="waiting_for_signal";
         if signal_event_gap&&!s.integrity_halted{
@@ -1253,7 +1445,22 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if journal_task.is_some(){exit_latch_pending=true;}
             else{let mut next=s.clone();next.exit_requested=true;store.commit_worker(&mut next).await?;s=next;}
         }
+        if s.signal_gap_recovery_required&&s.owned==0{
+            if let Some(signal)=admission_signal{
+                let action=s.config.action(signal,s.owned);
+                if matches!(action,crate::leadlag::Action::OpenLong|crate::leadlag::Action::OpenShort){
+                    s.note_signal_decision(signal,now,action,9,admission_event_sequence);
+                }
+            }
+            audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+        }
         if s.pending.is_some(){
+            if let Some(signal)=admission_signal{
+                let action=s.config.action(signal,exit_position);
+                let decision=if matches!(action,crate::leadlag::Action::CloseLong|crate::leadlag::Action::CloseShort){7}else{1};
+                s.note_signal_decision(signal,now,action,decision,admission_event_sequence);
+            }
+            audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
             state=if post_task.is_some(){"post_submission_in_flight"}else if journal_task.is_some(){"intent_persisting"}else{"reconciling_unknown_or_terminal"};
             // A POST timeout is ambiguous, not proof of non-submission. Once
             // the POST task returns, always reconcile the durable client id.
@@ -1269,6 +1476,24 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     });
                 }
                 let post_started_ns=post_stages.post_invocation_utc_ns.unwrap_or_default();
+                let pending_for_audit=s.pending.as_ref();
+                let _=audit.record(json!({
+                    "event_type":"order_post_result",
+                    "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
+                    "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
+                    "client_order_id":pending_for_audit.map(|p|p.intent.id.as_str()),
+                    "side":pending_for_audit.map(|p|if p.intent.side==Direction::Buy{"buy"}else{"sell"}),
+                    "reduce_only":pending_for_audit.map(|p|p.intent.reduce_only),
+                    "post_invoked":post_stages.post_invoked,
+                    "post_started_ns":post_started_ns,
+                    "post_completed_ns":post_completed_ns,
+                    "post_success":post_result.is_ok(),
+                    "exchange_response_success":post_result.as_ref().ok().and_then(|v|v.get("success")).and_then(Value::as_bool),
+                    "exchange_order_id":post_result.as_ref().ok().and_then(|v|v.pointer("/result/id")).cloned(),
+                    "error":post_result.as_ref().err().map(|e|e.to_string()),
+                    "signal_to_post_invocation_ns":post_stages.signal_to_post_invocation_ns,
+                    "post_elapsed_ns":elapsed_ns
+                }));
                 hot_path.post_task_schedule_ns=Some(schedule_ns);
                 hot_path.post_validation_ns=Some(post_stages.validation_ns);
                 hot_path.post_serialization_ns=Some(post_stages.serialization_ns);
@@ -1324,6 +1549,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
                         p.intent==prepared.intent&&!p.intent.reduce_only);
                     if cancel_entry{
+                        if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"exit_signal_superseded_before_post");}
                         let mut next=s.clone();next.pending=None;next.exit_requested=false;
                         store.commit_worker(&mut next).await?;s=next;
                         pending_submission=None;pending_submission_body=None;attempted_marker_committed=false;
@@ -1353,6 +1579,29 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 }else{None}
                             };
                             if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
+                                let previous_signal_id=next.pending.as_ref().and_then(|p|p.trace.signal_id.clone());
+                                let _=audit.record(json!({
+                                    "event_type":"order_repriced_before_post",
+                                    "previous_signal_id":previous_signal_id,
+                                    "pricing_signal_id":latest.trace_id(),
+                                    "pricing_signal_observed_ns":latest.observed_ns,
+                                    "client_order_id":prepared.intent.id,
+                                    "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                                    "reduce_only":prepared.intent.reduce_only,
+                                    "old_limit_price":prepared.body.get("limit_price"),
+                                    "new_limit_price":fresh.body.get("limit_price")
+                                }));
+                                let _=audit.record(json!({
+                                    "event_type":"signal_decision",
+                                    "source":"latest_synchronized_quote_repricing",
+                                    "signal_id":latest.trace_id(),
+                                    "signal_observed_ns":latest.observed_ns,
+                                    "action":if prepared.intent.side==Direction::Buy{"OpenLong"}else{"OpenShort"},
+                                    "decision":"reprice_existing_order_intent",
+                                    "client_order_id":prepared.intent.id,
+                                    "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                                    "reduce_only":prepared.intent.reduce_only
+                                }));
                                 prepared=fresh;
                                 let serialize_started=Instant::now();
                                 pending_submission_body=Some(prepared.body.to_string());
@@ -1369,6 +1618,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         if refresh_failed{
                             // A newer quote invalidated the intent; no POST has
                             // happened, so retire it without consuming retry budget.
+                            if let Some(pending)=next.pending.as_ref(){audit_aborted_pending(&audit,pending,"signal_changed_before_post");}
                             next.pending=None;
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
                             store.commit_worker(&mut next).await?;s=next;
@@ -1390,6 +1640,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         pending_submission=None;attempted_marker_committed=false;
                         if exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
                             p.intent==prepared.intent&&!p.intent.reduce_only){
+                            if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"exit_signal_superseded_before_post");}
                             let mut next=s.clone();next.pending=None;next.exit_requested=false;
                             next.rollback_unposted_entry_attempt(&prepared);
                             store.commit_worker(&mut next).await?;s=next;
@@ -1400,6 +1651,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             // A still newer synchronized quote arrived while the
                             // attempted marker was being fsynced. Do not submit the
                             // older price; retire locally and admit the fresh quote.
+                            if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"newer_quote_before_post");}
                             let mut next=s.clone();next.pending=None;
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{
                                 next.exit_requested=false;
@@ -1412,6 +1664,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             // The quote expired during the durable pre-submit
                             // sequence. Since this process has not sent the POST,
                             // retire the intent rather than submit stale pricing.
+                            if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"prepared_signal_expired_before_post");}
                             let mut next=s.clone();next.pending=None;
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{
                                 next.exit_requested=false;
@@ -1447,7 +1700,30 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             if reconcile_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=reconcile_task.take().unwrap();
                 match h.await?{
-                    Ok(next)=>{s=next;startup_verified=true;refreshed=Instant::now();last_reconcile=Instant::now();}
+                    Ok(next)=>{
+                        if next.last_terminal!=s.last_terminal{
+                            if let Some(terminal)=next.last_terminal.as_ref(){
+                                let order=terminal.get("order").and_then(|v|v.get("order"));
+                                let diagnostics=terminal.get("order").and_then(|v|v.get("diagnostics"));
+                                let _=audit.record(json!({
+                                    "event_type":"exchange_terminal_receipt",
+                                    "signal_id":terminal.get("signal_id"),
+                                    "signal_observed_ns":terminal.get("signal_observed_ns"),
+                                    "client_order_id":terminal.get("client_order_id"),
+                                    "exchange_order_id":terminal.get("exchange_order_id"),
+                                    "reduce_only":terminal.get("reduce_only"),
+                                    "terminal_state":order.and_then(|v|v.get("terminal")),
+                                    "filled_lots":order.and_then(|v|v.get("filled")),
+                                    "requested_lots":order.and_then(|v|v.get("size")),
+                                    "side":order.and_then(|v|v.get("side")),
+                                    "cancellation_reason":diagnostics.and_then(|v|v.get("cancellation_reason")),
+                                    "position_lots_after_reconcile":terminal.get("position_lots"),
+                                    "stop_verified":terminal.get("stop_verified")
+                                }));
+                            }
+                        }
+                        s=next;startup_verified=true;refreshed=Instant::now();last_reconcile=Instant::now();
+                    }
                     Err(_)=>{last_reconcile=Instant::now();}
                 }
             }
@@ -1489,6 +1765,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             }
         }else if s.integrity_halted{
             state="integrity_halted";
+            if let Some(signal)=admission_signal{
+                let action=s.config.action(signal,s.owned);
+                if matches!(action,crate::leadlag::Action::OpenLong|crate::leadlag::Action::OpenShort){
+                    s.note_signal_decision(signal,now,action,24,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
             // A verified owned lot with missing protection must still be
             // closable. Never open or reverse a halted lane. On mismatch
             // retain evidence and require receipt recovery; do not guess.
@@ -1512,6 +1795,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 // A protective exit also dispatches POST in parallel with
                                 // the attempted-state journal commit; reconciliation remains mandatory.
                                 next.mark_submission_attempted(&prepared)?;
+                                audit_prepared_reduce_only_exit(&audit,signal,&prepared,"integrity_halted_emergency_exit");
                                 let serialize_started=Instant::now();
                                 let body=prepared.body.to_string();
                                 let serialization_ns=elapsed_ns(serialize_started);
@@ -1585,9 +1869,30 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     recovery.observe(Instant::now(),s.owned==0&&s.pending.is_none()&&s.deferred.is_empty()&&!s.integrity_halted&&s.posted_net_e8.is_some()&&v.is_some());
                 }else{recovery.observe(Instant::now(),false);}
             }
-            if !startup_verified||s.integrity_halted{state="waiting_for_verified_account";}
-            else if !recovery.permits(s.owned){state="waiting_for_restart_recovery";}
-            else if !paper_publisher_ready{state="waiting_for_paper_signal_publisher";}
+            if !startup_verified||s.integrity_halted{
+                state="waiting_for_verified_account";
+                if let Some(signal)=admission_signal{
+                    let action=s.config.action(signal,s.owned);
+                    s.note_signal_decision(signal,now,action,21,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
+            else if !recovery.permits(s.owned){
+                state="waiting_for_restart_recovery";
+                if let Some(signal)=admission_signal{
+                    let action=s.config.action(signal,s.owned);
+                    s.note_signal_decision(signal,now,action,22,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
+            else if !paper_publisher_ready{
+                state="waiting_for_paper_signal_publisher";
+                if let Some(signal)=admission_signal{
+                    let action=s.config.action(signal,s.owned);
+                    s.note_signal_decision(signal,now,action,23,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&s,&mut audited_decision_keys,&mut audited_decision_order);
+                }
+            }
             else if s.signal_gap_recovery_required&&s.owned==0{state="recovering_paper_signal_sequence";}
             else if s.exit_requested&&s.owned!=0{
                 state="queued_reduce_only_exit";
@@ -1599,6 +1904,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             state="queued_exit_signal_expired";
                         }else{
                             next.mark_submission_attempted(&prepared)?;
+                            audit_prepared_reduce_only_exit(&audit,signal,&prepared,"queued_reduce_only_exit");
                             let serialize_started=Instant::now();
                             let body=prepared.body.to_string();
                             let serialization_ns=elapsed_ns(serialize_started);
@@ -1631,32 +1937,95 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 let t=journal::utc_ns()?;
                 let mut next=s.clone();
                 let mut measured=HotPathMetrics::for_signal(signal,t,admission_ipc_timestamps);
-                let prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,&mut measured);
-                if let Some(prepared)=prepared{
-                    // Mark the client identity as possibly submitted in memory,
-                    // then launch the durable commit and HTTP POST concurrently.
-                    // The journal worker is queued first but its confirmation is
-                    // intentionally not a precondition for network submission.
-                    next.mark_submission_attempted(&prepared)?;
-                    let serialize_started=Instant::now();
-                    let body=prepared.body.to_string();
-                    let serialization_ns=elapsed_ns(serialize_started);
-                    measured.post_serialization_ns=Some(serialization_ns);
-                    let prepared_at=Instant::now();
+                let mut prepared=next.admit_and_begin_timed(signal,t,p,owner_to_post_started,admission_event_sequence,&mut measured);
+                audit_recording_ok &= audit_recent_decisions(&audit,&next,&mut audited_decision_keys,&mut audited_decision_order);
+                if prepared.as_ref().is_some_and(|p|!p.intent.reduce_only)&&(!audit_recording_ok||!audit.is_healthy()){
+                    next.pending=None;
+                    next.exit_requested=false;
+                    let action=next.config.action(signal,next.owned);
+                    next.note_signal_decision(signal,t,action,20,admission_event_sequence);
+                    audit_recording_ok &= audit_recent_decisions(&audit,&next,&mut audited_decision_keys,&mut audited_decision_order);
+                    prepared=None;
                     s=next.clone();
-                    pending_submission=Some(prepared.clone());
-                    pending_submission_body=None;
-                    attempted_marker_committed=true;
-                    pending_owner_started=None;pending_prepared_at=None;
-                    let (journal,post)=spawn_parallel_submission(
-                        reader.clone(),store.clone(),next,prepared,body,serialization_ns,
-                        owner_to_post_started,prepared_at,measured.ipc_published_ns
-                    );
-                    journal_task=Some(journal);post_task=Some(post);
-                    measured.owner_to_post_launch_ns=Some(elapsed_ns(owner_to_post_started));
-                    hot_path=measured;
-                    parallel_submission_started=true;
-                    state="post_submitted_parallel_journal_persisting";
+                    state="signal_audit_degraded_blocks_entry";
+                }
+                if let Some(prepared)=prepared{
+                    // Record the exact order intent before the write-ahead
+                    // attempted marker. A flat entry is not POSTed if this
+                    // audit event cannot be queued or the writer has degraded.
+                    let pending_for_audit=next.pending.as_ref();
+                    let intent_audit_ok=audit.record(json!({
+                        "event_type":"order_submission_intent",
+                        "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
+                        "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
+                        "client_order_id":prepared.intent.id,
+                        "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                        "reduce_only":prepared.intent.reduce_only,
+                        "size":prepared.intent.size,
+                        "limit_price":prepared.body.get("limit_price"),
+                        "time_in_force":prepared.body.get("time_in_force"),
+                    })).is_ok();
+                    if !prepared.intent.reduce_only&&(!intent_audit_ok||!audit.is_healthy()){
+                        next.pending=None;
+                        next.exit_requested=false;
+                        let action=next.config.action(signal,next.owned);
+                        next.note_signal_decision(signal,t,action,20,admission_event_sequence);
+                        audit_recording_ok &= audit_recent_decisions(&audit,&next,&mut audited_decision_keys,&mut audited_decision_order);
+                        s=next;
+                        state="signal_audit_degraded_blocks_entry";
+                    }else{
+                        // Mark the client identity as possibly submitted in memory,
+                        // then launch the durable commit and HTTP POST concurrently.
+                        // The journal worker is queued first but its confirmation is
+                        // intentionally not a precondition for network submission.
+                        next.mark_submission_attempted(&prepared)?;
+                        let pending_for_audit=next.pending.as_ref();
+                        let attempt_audit_ok=audit.record(json!({
+                            "event_type":"order_submission_attempted",
+                            "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
+                            "signal_observed_ns":pending_for_audit.and_then(|p|p.trace.signal_observed_ns),
+                            "client_order_id":prepared.intent.id,
+                            "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                            "reduce_only":prepared.intent.reduce_only,
+                            "size":prepared.intent.size,
+                            "limit_price":prepared.body.get("limit_price"),
+                            "time_in_force":prepared.body.get("time_in_force"),
+                            "ioc_entry_attempts":next.ioc_entry_attempts
+                        })).is_ok();
+                        if !prepared.intent.reduce_only&&(!attempt_audit_ok||!audit.is_healthy()){
+                            // The attempted marker is still only an in-memory
+                            // candidate; no POST has been launched, so it is safe
+                            // to roll the entry retry budget back and retire it.
+                            next.rollback_unposted_entry_attempt(&prepared);
+                            next.pending=None;
+                            next.exit_requested=false;
+                            let action=next.config.action(signal,next.owned);
+                            next.note_signal_decision(signal,t,action,20,admission_event_sequence);
+                            audit_recording_ok &= audit_recent_decisions(&audit,&next,&mut audited_decision_keys,&mut audited_decision_order);
+                            s=next;
+                            state="signal_audit_degraded_blocks_entry";
+                        }else{
+                            let serialize_started=Instant::now();
+                            let body=prepared.body.to_string();
+                            let serialization_ns=elapsed_ns(serialize_started);
+                            measured.post_serialization_ns=Some(serialization_ns);
+                            let prepared_at=Instant::now();
+                            s=next.clone();
+                            pending_submission=Some(prepared.clone());
+                            pending_submission_body=None;
+                            attempted_marker_committed=true;
+                            pending_owner_started=None;pending_prepared_at=None;
+                            let (journal,post)=spawn_parallel_submission(
+                                reader.clone(),store.clone(),next,prepared,body,serialization_ns,
+                                owner_to_post_started,prepared_at,measured.ipc_published_ns
+                            );
+                            journal_task=Some(journal);post_task=Some(post);
+                            measured.owner_to_post_launch_ns=Some(elapsed_ns(owner_to_post_started));
+                            hot_path=measured;
+                            parallel_submission_started=true;
+                            state="post_submitted_parallel_journal_persisting";
+                        }
+                    }
                 }else{
                     // Even when the correct decision is not to submit an order,
                     // retain the evaluated signal and diagnostics in memory. A
@@ -1724,6 +2093,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["durable_exit_requested"]=json!(s.exit_requested);
             v["accounting_network_blocks_exit"]=json!(false);
             v["state_journal_disk_worker"]=json!(true);
+            v["signal_audit"]=audit.status();
+            v["signal_audit_healthy"]=json!(audit.is_healthy());
             v["pre_order_durable_ack_required"]=json!(true);
             v["hot_path_journal_gates_before_post"]=json!(true);
             v["order_submit_priority"]=json!("durable_write_ahead_intent_then_post");
@@ -1744,7 +2115,8 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             v["restart_recovery_verified"]=json!(recovery.complete);
             v["restart_recovery_checks"]=json!(recovery.checks);
             v["verification_failure"]=json!(verification_failure);
-            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!s.signal_gap_recovery_required&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap);
+            v["orders_enabled"]=json!(startup_verified&&recovery.permits(s.owned)&&!s.integrity_halted&&!s.signal_gap_recovery_required&&s.pending.is_none()&&paper_publisher_ready&&!signal_event_gap&&audit.is_healthy());
+            v["new_entry_audit_gate_open"]=json!(audit.is_healthy());
             if !startup_verified||!matches!(state,"waiting_for_signal"){v["orders_enabled"]=json!(false);}
             if status_task.as_ref().is_some_and(|h|h.is_finished()){
                 let h=status_task.take().unwrap();
@@ -1787,6 +2159,63 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         assert!(fresh_paper_snapshot_signal(Some(signal),t+LIVE_EVENT_MAX_AGE_NS+1,true).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t,false).is_none());
         assert!(fresh_paper_snapshot_signal(Some(signal),t-1,true).is_none());
+    }
+    fn test_live_signal(at:u64,sequence:u64)->Signal{
+        let delta=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:10,ask_size:10,
+            exchange_ns:at,received_ns:at,sequence};
+        let binance=crate::Quote{bid:50_100_000_000,ask:50_101_000_000,bid_size:10,ask_size:10,
+            exchange_ns:at,received_ns:at,sequence:sequence+1};
+        Signal::new(Asset::Btc,binance,delta,at).unwrap()
+    }
+    #[test]fn failed_signal_audit_does_not_mark_decision_as_persisted(){
+        let t=1_775_000_000_000_000_000u64;
+        let mut state=State::new(42,27,1_000_000_000,t).unwrap();
+        let signal=test_live_signal(t,1);
+        state.note_signal_decision(signal,t,crate::leadlag::Action::OpenLong,1,Some(7));
+        let audit=SignalAuditWriter::failed(Path::new("/tmp/failed-live-signal-audit.jsonl"),123,"disk unavailable".into());
+        let mut seen=HashSet::new();
+        let mut order=VecDeque::new();
+        assert!(!audit_recent_decisions(&audit,&state,&mut seen,&mut order));
+        assert!(seen.is_empty());
+        assert!(order.is_empty());
+    }
+    #[test]fn queued_transition_precedes_newer_latest_snapshot(){
+        let t=1_775_000_000_000_000_000u64;
+        let queued=test_live_signal(t,1);
+        let snapshot=test_live_signal(t+10_000,3);
+        let event=LiveSignalEvent{sequence:1,published_ns:t+20_000,received_ns:t+30_000,signal:Some(queued)};
+        let chosen=select_live_admission_signal(Some((snapshot,Some((t+40_000,t+40_000)))),Some(event),t+30_000).unwrap();
+        assert_eq!(chosen.0,queued);
+        assert_eq!(chosen.1,Some((t+20_000,t+30_000)));
+        assert_eq!(select_live_admission_signal(Some((snapshot,Some((t+40_000,t+40_000)))),None,t+40_000),
+            Some((snapshot,Some((t+40_000,t+40_000)))));
+    }
+    #[test]fn stale_or_empty_queued_transition_never_falls_through_to_newer_snapshot(){
+        let t=1_775_000_000_000_000_000u64;
+        let queued=test_live_signal(t,1);
+        let now=t+LIVE_EVENT_MAX_AGE_NS+1;
+        let snapshot=test_live_signal(now,3);
+        let stale=LiveSignalEvent{sequence:1,published_ns:t,received_ns:t+1,signal:Some(queued)};
+        assert!(select_live_admission_signal(Some((snapshot,None)),Some(stale),now).is_none());
+        let empty=LiveSignalEvent{sequence:2,published_ns:now,received_ns:now,signal:None};
+        assert!(select_live_admission_signal(Some((snapshot,None)),Some(empty),now).is_none());
+    }
+    #[test]fn recent_decisions_preserve_transition_events_and_coalesce_snapshot_repeats(){
+        let t=1_775_000_000_000_000_000u64;
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        let one=test_live_signal(t,1);
+        let two=test_live_signal(t+1_000,3);
+        s.note_signal_decision(one,t,crate::leadlag::Action::OpenLong,4,None);
+        s.note_signal_decision(two,t+1_000,crate::leadlag::Action::OpenLong,4,None);
+        assert_eq!(s.recent_signal_decisions.len(),1);
+        s.note_signal_decision(two,t+2_000,crate::leadlag::Action::OpenLong,4,Some(7));
+        assert_eq!(s.recent_signal_decisions.len(),2);
+        assert_eq!(s.recent_signal_decisions.last().unwrap().event_sequence,Some(7));
+        for n in 0..(MAX_RECENT_SIGNAL_DECISIONS+10){
+            let signal=test_live_signal(t+10_000+n as u64*1_000,10+n as u64*2);
+            s.note_signal_decision(signal,signal.observed_ns,crate::leadlag::Action::Hold,3,Some(n as u64+8));
+        }
+        assert_eq!(s.recent_signal_decisions.len(),MAX_RECENT_SIGNAL_DECISIONS);
     }
     #[test]fn hot_path_distribution_records_only_post_invocations_with_bounded_percentiles(){
         let mut h=HotPathDistribution::default();
@@ -1870,6 +2299,51 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             t+3_000_000,product).is_none());
         assert_eq!(s.ioc_entry_attempts,0);
         assert!(s.admit_and_begin(signal(t+4_000_000,1_500_000),t+4_000_000,product).is_some());
+    }
+
+    #[test]fn rollback_of_unposted_third_ioc_attempt_restores_last_retry(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=|at:u64,shift:i64|crate::Quote{bid:50_000_000_000+shift,ask:50_001_000_000+shift,
+            bid_size:100_000_000,ask_size:100_000_000,exchange_ns:at,received_ns:at,sequence:at};
+        let entry=|at:u64,shift:i64|{
+            let delta=q(at,shift);
+            let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+            Signal::new(Asset::Btc,binance,delta,at).unwrap()
+        };
+        let zero_receipt=|prepared:&Prepared,order_id:u64|{
+            let response=json!({"success":true,"result":{
+                "id":order_id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,
+                "client_order_id":prepared.intent.id,"side":"buy","size":1,"unfilled_size":1,
+                "reduce_only":false,"state":"cancelled","order_type":"limit_order","time_in_force":"ioc",
+                "limit_price":prepared.body["limit_price"],"cancellation_reason":"no_match_at_price"
+            }});
+            demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap()
+        };
+        let mut state=State::new(42,27,1_000_000_000,t).unwrap();
+        for attempt in 0..2u64{
+            let at=t+attempt*1_000_000;
+            let prepared=state.admit_and_begin(entry(at,attempt as i64*500_000),at,product).unwrap();
+            state.mark_submission_attempted(&prepared).unwrap();
+            state.confirm(&zero_receipt(&prepared,123+attempt),0,true,None,at+1).unwrap();
+        }
+        assert_eq!(state.ioc_entry_attempts,2);
+        assert!(state.ioc_entry_retry_allowed);
+
+        let third_at=t+2_000_000;
+        let third=state.admit_and_begin(entry(third_at,1_000_000),third_at,product).unwrap();
+        state.mark_submission_attempted(&third).unwrap();
+        assert_eq!(state.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
+        assert!(!state.ioc_entry_retry_allowed);
+
+        // The logger failure is detected before POST. Roll back only the
+        // unsubmitted attempt; two verified zero-fill orders remain counted.
+        state.rollback_unposted_entry_attempt(&third);
+        state.pending=None;
+        assert_eq!(state.ioc_entry_attempts,2);
+        assert!(state.ioc_entry_retry_allowed);
+        let fourth_at=t+3_000_000;
+        assert!(state.admit_and_begin(entry(fourth_at,1_500_000),fourth_at,product).is_some());
     }
 
     #[tokio::test]async fn live_owner_persists_hold_rearm_when_no_order_is_prepared(){
