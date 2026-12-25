@@ -429,6 +429,16 @@ mod tests {
     }
 
     #[test]
+    fn failed_writer_handle_is_unhealthy_and_rejects_records() {
+        let path = std::env::temp_dir().join("unavailable-live-signal-audit.jsonl");
+        let audit = SignalAuditWriter::failed(&path, 456, "disk unavailable".into());
+        assert!(!audit.is_healthy());
+        assert_eq!(audit.status()["state"], "failed");
+        assert_eq!(audit.status()["last_error"], "disk unavailable");
+        assert!(audit.record(json!({"event_type":"signal_decision"})).is_err());
+    }
+
+    #[test]
     fn writes_jsonl_event_and_reports_durable_count() {
         let dir = std::env::temp_dir().join(format!("live-signal-audit-{}", unix_ns()));
         let path = dir.join("decisions.jsonl");
