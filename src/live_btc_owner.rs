@@ -1257,6 +1257,25 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Persist a narrowly validated recovery of an exhausted legacy no-match
     // IOC episode so one remaining bounded fresh-quote retry is not lost.
     if s.migrate_legacy_no_match_retry(){store.commit_worker(&mut s).await?;}
+    // Classify any intent recovered after a process restart. Some(false)
+    // proves POST was never started; None/Some(true) remains ambiguous and
+    // must be reconciled against Delta rather than called a cancellation.
+    if let Some(pending)=s.pending.as_ref(){
+        if pending.submission_attempted==Some(false){
+            audit_aborted_pending(&audit,pending,"owner_restart_before_post");
+        }else{
+            let _=audit.record(json!({
+                "event_type":"pending_intent_reconciliation_started",
+                "signal_id":pending.trace.signal_id,
+                "signal_observed_ns":pending.trace.signal_observed_ns,
+                "client_order_id":pending.intent.id,
+                "side":if pending.intent.side==Direction::Buy{"buy"}else{"sell"},
+                "reduce_only":pending.intent.reduce_only,
+                "submission_attempted":pending.submission_attempted,
+                "reason":"prior_process_may_have_invoked_post"
+            }));
+        }
+    }
     // A Some(false) pending record is a write-ahead intent for which this
     // process never started the POST. It is safe to retire after a crash.
     if s.discard_unsubmitted(){store.commit_worker(&mut s).await?;}
