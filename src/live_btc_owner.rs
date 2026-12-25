@@ -1476,6 +1476,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     let cancel_entry=exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
                         p.intent==prepared.intent&&!p.intent.reduce_only);
                     if cancel_entry{
+                        if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"exit_signal_superseded_before_post");}
                         let mut next=s.clone();next.pending=None;next.exit_requested=false;
                         store.commit_worker(&mut next).await?;s=next;
                         pending_submission=None;pending_submission_body=None;attempted_marker_committed=false;
@@ -1521,6 +1522,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         if refresh_failed{
                             // A newer quote invalidated the intent; no POST has
                             // happened, so retire it without consuming retry budget.
+                            if let Some(pending)=next.pending.as_ref(){audit_aborted_pending(&audit,pending,"signal_changed_before_post");}
                             next.pending=None;
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{next.exit_requested=false;}
                             store.commit_worker(&mut next).await?;s=next;
@@ -1542,6 +1544,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         pending_submission=None;attempted_marker_committed=false;
                         if exit_latch_pending&&s.pending.as_ref().is_some_and(|p|
                             p.intent==prepared.intent&&!p.intent.reduce_only){
+                            if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"exit_signal_superseded_before_post");}
                             let mut next=s.clone();next.pending=None;next.exit_requested=false;
                             next.rollback_unposted_entry_attempt(&prepared);
                             store.commit_worker(&mut next).await?;s=next;
@@ -1552,6 +1555,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             // A still newer synchronized quote arrived while the
                             // attempted marker was being fsynced. Do not submit the
                             // older price; retire locally and admit the fresh quote.
+                            if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"newer_quote_before_post");}
                             let mut next=s.clone();next.pending=None;
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{
                                 next.exit_requested=false;
@@ -1564,6 +1568,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             // The quote expired during the durable pre-submit
                             // sequence. Since this process has not sent the POST,
                             // retire the intent rather than submit stale pricing.
+                            if let Some(pending)=s.pending.as_ref(){audit_aborted_pending(&audit,pending,"prepared_signal_expired_before_post");}
                             let mut next=s.clone();next.pending=None;
                             if prepared.intent.reduce_only{next.exit_requested=true;}else{
                                 next.exit_requested=false;
