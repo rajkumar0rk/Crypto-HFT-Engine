@@ -716,6 +716,16 @@ impl State{
         Ok(())
     }
 }
+// A genuine Hold ends a retry episode. This transition must be committed even
+// though it intentionally produces no order, otherwise an exhausted IOC budget
+// survives the Hold and blocks later entry episodes after restart.
+fn entry_retry_episode_rearmed(before:&State,after:&State)->bool{
+    before.owned==0&&after.owned==0&&before.pending.is_none()&&after.pending.is_none()&&
+        before.ioc_entry_attempts>0&&before.ioc_entry_side.is_some()&&
+        after.ioc_entry_attempts==0&&after.ioc_entry_side.is_none()&&
+        !after.ioc_entry_retry_allowed&&after.last_signal_ns>before.last_signal_ns
+}
+
 // Every committed state is an immutable, sequential journal record. Publish
 // through fsync+rename. Parallel submission accepts a crash window where the
 // POST may be in flight before this record is durable; startup must reconcile
@@ -1647,6 +1657,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     hot_path=measured;
                     parallel_submission_started=true;
                     state="post_submitted_parallel_journal_persisting";
+                }else{
+                    // Even when the correct decision is not to submit an order,
+                    // retain the evaluated signal and diagnostics in memory. A
+                    // Hold that clears an exhausted IOC episode is safety-relevant
+                    // state and must be durable before later entries are admitted.
+                    if entry_retry_episode_rearmed(&s,&next){store.commit_worker(&mut next).await?;}
+                    s=next;
                 }
             }
         }
@@ -1853,6 +1870,63 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
             t+3_000_000,product).is_none());
         assert_eq!(s.ioc_entry_attempts,0);
         assert!(s.admit_and_begin(signal(t+4_000_000,1_500_000),t+4_000_000,product).is_some());
+    }
+
+    #[tokio::test]async fn live_owner_persists_hold_rearm_when_no_order_is_prepared(){
+        let t=1_775_000_000_000_000_000u64;
+        let product=Product{asset:Asset::Btc,id:27,tick_micro:500_000,maintenance_ppm:2500,fee_gst_ppm:590};
+        let q=|at:u64,shift:i64|crate::Quote{bid:50_000_000_000+shift,ask:50_001_000_000+shift,
+            bid_size:100_000_000,ask_size:100_000_000,exchange_ns:at,received_ns:at,sequence:at};
+        let entry=|at:u64,shift:i64|{
+            let delta=q(at,shift);
+            let binance=crate::Quote{bid:delta.bid+150_000_000,ask:delta.ask+150_000_000,..delta};
+            Signal::new(Asset::Btc,binance,delta,at).unwrap()
+        };
+        let zero_receipt=|prepared:&Prepared,order_id:u64|{
+            let response=json!({"success":true,"result":{
+                "id":order_id,"user_id":42,"product_symbol":"BTCUSD","product_id":27,
+                "client_order_id":prepared.intent.id,"side":"buy","size":1,"unfilled_size":1,
+                "reduce_only":false,"state":"cancelled","order_type":"limit_order","time_in_force":"ioc",
+                "limit_price":prepared.body["limit_price"],"cancellation_reason":"no_match_at_price"
+            }});
+            demo_reconcile::live_limit_ioc_terminal_receipt(&response,&prepared.intent,42,&prepared.body).unwrap()
+        };
+        let mut s=State::new(42,27,1_000_000_000,t).unwrap();
+        for attempt in 0..MAX_ENTRY_IOC_ATTEMPTS{
+            let at=t+(attempt as u64)*1_000_000;
+            let prepared=s.admit_and_begin(entry(at,(attempt as i64)*500_000),at,product).unwrap();
+            s.mark_submission_attempted(&prepared).unwrap();
+            let receipt=zero_receipt(&prepared,123+attempt as u64);
+            s.confirm(&receipt,0,true,None,at+1).unwrap();
+        }
+        assert_eq!(s.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
+        assert!(!s.ioc_entry_retry_allowed);
+
+        // The owner evaluates a Hold on a candidate copy. No order is prepared,
+        // but this is the event that must re-arm the next entry episode.
+        let hold_at=t+3_000_000;
+        let hold_quote=q(hold_at,1_000_000);
+        let hold=Signal::new(Asset::Btc,hold_quote,hold_quote,hold_at).unwrap();
+        let mut next=s.clone();
+        assert!(next.admit_and_begin(hold,hold_at,product).is_none());
+        assert!(entry_retry_episode_rearmed(&s,&next));
+        assert_eq!(s.ioc_entry_attempts,MAX_ENTRY_IOC_ATTEMPTS);
+        assert_eq!(next.ioc_entry_attempts,0);
+
+        // Persist the no-order Hold transition and prove it survives reload.
+        let d=std::env::temp_dir().join(format!("live-hold-rearm-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        let store=std::sync::Arc::new(Store::open(&d).unwrap());
+        store.commit_worker(&mut next).await.unwrap();
+        let mut restored=store.load().unwrap().unwrap();
+        assert_eq!(restored.ioc_entry_attempts,0);
+        assert_eq!(restored.ioc_entry_side,None);
+        assert!(!restored.ioc_entry_retry_allowed);
+
+        // The next fresh entry signal is now eligible for order preparation.
+        let resumed_at=t+4_000_000;
+        assert!(restored.admit_and_begin(entry(resumed_at,1_500_000),resumed_at,product).is_some());
+        drop(store);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]fn live_restart_migrates_only_legacy_no_match_entry_retry(){
