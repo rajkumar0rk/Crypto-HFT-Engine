@@ -51,13 +51,14 @@ jobs:
                   "live_signal_event_ready","live_signal_event_sequence","live_signal_event_head_sequence",
                   "live_signal_event_queue_pending","live_signal_event_sequence_gap","owned_lots","pending",
                   "actual_entries","actual_closed","actual_net_micro","ioc_entry_attempts_in_signal_episode",
-                  "ioc_entry_attempt_limit","ioc_entry_retry_available","last_signal_decision",
+                  "ioc_entry_attempt_limit","ioc_entry_retry_available","last_signal_decision","recent_signal_decisions",
                   "last_cancellation_reason","daily_loss_halted","integrity_halted",
                   "restart_recovery_verified","restart_recovery_checks","verification_failure")},separators=(",",":")))
               print("LIVE_PENDING_TRACE",json.dumps(live.get("pending_execution_trace"),separators=(",",":")))
               print("LIVE_ENTRY_TRACE",json.dumps(live.get("entry_execution_trace"),separators=(",",":")))
               print("LIVE_EXIT_TRACES",json.dumps(live.get("exit_execution_traces"),separators=(",",":")))
               print("LIVE_LAST_TERMINAL",json.dumps(live.get("last_terminal_order"),separators=(",",":")))
+              print("LIVE_RECENT_SIGNAL_DECISIONS",json.dumps((live.get("recent_signal_decisions") or [])[-32:],separators=(",",":")))
           else:
               print("LIVE_OWNER_STATUS_UNAVAILABLE")
           assert status.get("state")=="running"
@@ -69,13 +70,21 @@ jobs:
           assert p.get("authoritative") is True and p.get("journal_failed") is False
           assert p.get("orders_enabled") is False and n.get("orders_enabled") is False
           print("NATIVE_PAPER_CONFIG",json.dumps({k:p.get(k) for k in ("strategy","entry_gap_pct","exit_gap_pct","lots_per_asset","initial_capital_usd_per_asset","leverage","mode","authoritative","journal_failed","orders_enabled")},separators=(",",":")))
+          native_paper_by_entry={}
+          native_paper_trade_count=0
           for a in p["assets"]:
+              history=a.get("native_history") or []
+              native_paper_trade_count+=len(history)
+              for trade in history:
+                  sid=trade.get("entry_signal_id")
+                  if sid:
+                      native_paper_by_entry[sid]={"asset":a["asset"],"side":trade.get("side"),"entry_at":trade.get("entry_at")}
               row={k:a.get(k) for k in ("asset","entries","closed","wins","known_net_micro","unknown_trades","missing_funding","cash_micro","halted","mark_fresh","funding_fresh","terms_fresh","legacy_closed")}
               row["known_net_usd"]=None if row["known_net_micro"] is None else row["known_net_micro"]/1e6
               row["cash_usd"]=None if row["cash_micro"] is None else row["cash_micro"]/1e6
-              row["native_history_count"]=len(a.get("native_history") or [])
+              row["native_history_count"]=len(history)
               print("NATIVE_PAPER_ASSET",json.dumps(row,separators=(",",":")))
-              for t in (a.get("native_history") or [])[-20:]:
+              for t in history[-20:]:
                   event={"asset":a["asset"],"side":t.get("side"),"entry":t.get("entry"),"exit":t.get("exit"),
                       "gross_usd":t.get("gross_micro",0)/1e6,"fees_usd":t.get("fees_micro",0)/1e6,
                       "funding_usd":None if t.get("funding_micro") is None else t["funding_micro"]/1e6,
@@ -144,25 +153,12 @@ jobs:
                               "entry_signal_id":trade.get("entry_signal_id"),"exit_signal_id":trade.get("exit_signal_id"),
                               "entry_signal_ns":trade.get("entry_signal_ns"),"exit_signal_ns":trade.get("exit_signal_ns")}
                           print("PERCENT_VARIANT_TRADE",json.dumps(detail,separators=(",",":")))
-          live_by_entry={}
-          live_dir=root/"data/live-btc/orders"
-          live_files=sorted(live_dir.glob("*.state.json"))
-          assert len(live_files)<100000, "live journal too large"
-          for n,p in enumerate(live_files,1):
-              assert p.is_file() and not p.is_symlink() and p.name==f"{n:020d}.state.json"
-              state=json.loads(p.read_text())
-              assert state.get("seq")==n
-              closed=state.get("last_trade") or {}
-              trace=closed.get("execution_trace") or {}
-              entry=trace.get("entry") or {}
-              sid=entry.get("signal_id")
-              if sid:
-                  live_by_entry[sid]={"execution_trace":trace,"last_trade":closed}
           def latency_ms(end,start):
               return round((end-start)/1_000_000,3) if isinstance(end,int) and isinstance(start,int) and end>=start>0 else None
           def iso_ns(value):
               return datetime.datetime.fromtimestamp(value/1e9,datetime.timezone.utc).isoformat() if isinstance(value,int) and value>0 else None
           live_by_entry={}
+          terminal_by_order={}
           live_dir=root/"data/live-btc/orders"
           live_files=sorted(live_dir.glob("*.state.json"))
           assert len(live_files)<100000, "live journal too large"
@@ -176,6 +172,38 @@ jobs:
               sid=entry.get("signal_id")
               if sid:
                   live_by_entry[sid]={"execution_trace":trace,"last_trade":closed}
+              last_terminal=state.get("last_terminal") or {}
+              receipt=last_terminal.get("order") or {}
+              order=receipt.get("order") or {}
+              exchange_id=receipt.get("exchange_order_id")
+              client_id=order.get("id")
+              key=str(exchange_id or client_id or "")
+              if key:
+                  terminal_by_order[key]={"journal_seq":n,"exchange_order_id":exchange_id,
+                      "client_order_id":client_id,"terminal":order.get("terminal"),"filled":order.get("filled"),
+                      "side":order.get("side"),"size":order.get("size"),
+                      "cancellation_reason":(receipt.get("diagnostics") or {}).get("cancellation_reason")}
+          terminal_rows=sorted(terminal_by_order.values(),key=lambda row:row["journal_seq"])
+          zero_fill_cancels=[row for row in terminal_rows if row.get("terminal")=="Cancelled" and row.get("filled")==0]
+          cancel_reasons={}
+          for row in zero_fill_cancels:
+              reason=row.get("cancellation_reason") or "unknown"
+              cancel_reasons[reason]=cancel_reasons.get(reason,0)+1
+          print("LIVE_TERMINAL_ORDER_SUMMARY",json.dumps({"unique_terminal_orders":len(terminal_rows),
+              "zero_fill_cancelled":len(zero_fill_cancels),"cancellations_by_reason":cancel_reasons},separators=(",",":")))
+          for row in zero_fill_cancels[-20:]:
+              print("LIVE_ZERO_FILL_CANCELLATION",json.dumps(row,separators=(",",":")))
+          native_matches=sorted(set(native_paper_by_entry)&set(live_by_entry))
+          native_unmatched=sorted((sid for sid in native_paper_by_entry if sid not in live_by_entry),
+              key=lambda sid:native_paper_by_entry[sid].get("entry_at") or 0)
+          print("NATIVE_PAPER_LIVE_CORRELATION",json.dumps({"native_paper_closed_trades":native_paper_trade_count,
+              "native_paper_with_signal_id":len(native_paper_by_entry),"live_closed_with_signal_id":len(live_by_entry),
+              "entry_matches":len(native_matches),"unmatched_paper_entries":len(native_unmatched),
+              "matched_signal_ids":native_matches[-20:],
+              "latest_unmatched_paper_entries":[{"signal_id":sid,**native_paper_by_entry[sid],
+                  "entry_ist":datetime.datetime.fromtimestamp(native_paper_by_entry[sid]["entry_at"]/1e9,
+                      datetime.timezone(datetime.timedelta(hours=5,minutes=30))).isoformat()
+                      if native_paper_by_entry[sid].get("entry_at") else None} for sid in native_unmatched[-10:]]},separators=(",",":")))
           live_recent=sorted(live_by_entry.values(),key=lambda row:(row["execution_trace"].get("entry") or {}).get("signal_observed_ns",0))[-5:]
           for row in live_recent:
               trace=row["execution_trace"];closed=row["last_trade"];entry=trace.get("entry") or {}
