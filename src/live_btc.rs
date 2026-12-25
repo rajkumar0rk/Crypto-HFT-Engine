@@ -143,7 +143,7 @@ pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Pre
     Some(prepared)
 }
 pub(crate) fn ioc_price_snapshot(
-    signal:Signal,prepared:&Prepared,product:Product,phase:&str,captured_at_ns:u64
+    signal:Signal,prepared:&Prepared,tick_micro:i64,phase:&str,captured_at_ns:u64
 )->Value{
     let q=signal.delta;
     let buy=prepared.intent.side==Direction::Buy;
@@ -192,7 +192,7 @@ pub(crate) fn ioc_price_snapshot(
         "adverse_offset_ppm":adverse_offset_ppm,
         "max_adverse_limit_ppm":LIVE_IOC_PRICE_CAP_PPM,
         "limit_marketable_on_captured_bbo":if buy{prepared.limit_micro>=q.ask}else{prepared.limit_micro<=q.bid},
-        "tick_micro":product.tick_micro,
+        "tick_micro":tick_micro,
         "order_type":prepared.body.get("order_type"),
         "time_in_force":prepared.body.get("time_in_force"),
         "post_only":prepared.body.get("post_only")
@@ -701,7 +701,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let binance=crate::Quote{bid:50_150_000_000,ask:50_151_000_000,bid_size:500_000_000,ask_size:600_000_000,exchange_ns:t,received_ns:t,sequence:9};
         let signal=Signal::new(Asset::Btc,binance,delta,t).unwrap();
         let prepared=plan_config(p,signal,t,CAPITAL_MICRO,0,false,"snapshot-buy",LiveConfig::default()).unwrap();
-        let snapshot=ioc_price_snapshot(signal,&prepared,p,"signal_admission",t+25);
+        let snapshot=ioc_price_snapshot(signal,&prepared,p.tick_micro,"signal_admission",t+25);
         assert_eq!(snapshot["delta_quote"]["bid_micro"],delta.bid);
         assert_eq!(snapshot["delta_quote"]["ask_micro"],delta.ask);
         assert_eq!(snapshot["delta_quote"]["ask_size_raw"],delta.ask_size);

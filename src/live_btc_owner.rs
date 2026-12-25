@@ -584,7 +584,7 @@ impl State{
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal"),
-            ioc_quote_snapshots:vec![live_btc::ioc_price_snapshot(s,&prepared,p,"signal_admission",now)],
+            ioc_quote_snapshots:vec![live_btc::ioc_price_snapshot(s,&prepared,p.tick_micro,"signal_admission",now)],
             post_invocation_ns:None,post_completed_ns:None});
         self.last_signal_ns=s.observed_ns;
         self.note_signal_decision(s,now,action,6,event_sequence);
@@ -667,13 +667,15 @@ impl State{
         (now<prepared.valid_until_ns).then_some(prepared)
     }
     fn begin(&mut self,p:&Prepared,s:Signal,now:u64)->R<()>{
+        self.begin_with_tick(p,s,now,0)
+    }
+    fn begin_with_tick(&mut self,p:&Prepared,s:Signal,now:u64,tick_micro:i64)->R<()>{
         if self.pending.is_some()||p.intent.product_id!=self.pid||p.intent.size<=0||p.intent.size>self.config.lots||
            s.observed_ns<=self.last_signal_ns{return Err("duplicate or malformed live intent".into())}
         if p.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone(),
             submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal"),
-            ioc_quote_snapshots:vec![live_btc::ioc_price_snapshot(s,p,Product{asset:Asset::Btc,id:self.pid,
-                tick_micro:0,maintenance_ppm:1,fee_gst_ppm:0},"signal_admission",now)],
+            ioc_quote_snapshots:vec![live_btc::ioc_price_snapshot(s,p,tick_micro,"signal_admission",now)],
             post_invocation_ns:None,post_completed_ns:None});self.last_signal_ns=s.observed_ns;Ok(())
     }
     // Execution ownership depends on terminal IOC and independent position,
@@ -1843,7 +1845,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     let current=ipc.latest.borrow().signals(t)[0];
                     if let Some(signal)=current{
                         if let Some(prepared)=s.emergency_exit(signal,t,p){
-                            let mut next=s.clone();next.begin(&prepared,signal,t)?;
+                            let mut next=s.clone();next.begin_with_tick(&prepared,signal,t,p.tick_micro)?;
                             if journal::utc_ns()?>=prepared.valid_until_ns{
                                 state="emergency_exit_signal_expired";
                             }else{
@@ -1954,7 +1956,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 if let Some(signal)=sig{
                     let t=journal::utc_ns()?;
                     if let Some(prepared)=s.emergency_exit(signal,t,p){
-                        let mut next=s.clone();next.begin(&prepared,signal,t)?;
+                        let mut next=s.clone();next.begin_with_tick(&prepared,signal,t,p.tick_micro)?;
                         if journal::utc_ns()?>=prepared.valid_until_ns{
                             state="queued_exit_signal_expired";
                         }else{
