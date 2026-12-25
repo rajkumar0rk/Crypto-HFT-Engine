@@ -1,7 +1,7 @@
 name: Native paper comparison audit (read-only) # refresh latest live signal match 2026-12-18 11:09 IST
 on:
   push:
-    branches: [main]
+    branches: [main, fix/live-event-ordering-and-signal-audit-1225]
     paths: ['.github/workflows/live-paper-comparison-audit.yml']
   pull_request:
     branches: [main]
