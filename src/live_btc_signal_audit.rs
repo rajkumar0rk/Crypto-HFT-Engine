@@ -45,6 +45,28 @@ pub struct SignalAuditWriter {
 }
 
 impl SignalAuditWriter {
+    /// Construct a fail-closed handle when the audit file cannot be opened.
+    /// The Live owner may still start and manage reduce-only exits, while new
+    /// entries remain disabled because is_healthy() is false.
+    pub fn failed(path: &Path, session_id: u64, error: String) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Value>(0);
+        drop(rx);
+        Self {
+            tx,
+            state: Arc::new(AtomicU8::new(FAILED)),
+            written: Arc::new(AtomicU64::new(0)),
+            overflow_total: Arc::new(AtomicU64::new(0)),
+            overflow_unlogged: Arc::new(AtomicU64::new(0)),
+            overflow_unlogged_first_sequence: Arc::new(AtomicU64::new(0)),
+            overflow_unlogged_last_sequence: Arc::new(AtomicU64::new(0)),
+            next_sequence: Arc::new(AtomicU64::new(1)),
+            overflow_events: Arc::new(Mutex::new(Vec::new())),
+            last_error: Arc::new(Mutex::new(Some(error))),
+            session_id,
+            path: path.to_path_buf(),
+        }
+    }
+
     /// Start the dedicated writer and wait for its append-only file to open.
     /// This occurs during startup, before the Live order owner can run.
     pub fn open(path: &Path, session_id: u64) -> io::Result<Self> {
