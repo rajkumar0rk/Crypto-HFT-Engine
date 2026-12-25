@@ -288,6 +288,9 @@ struct Pending{
     // Some(false) is durably staged but never submitted; Some(true) may have been sent.
     #[serde(default)] submission_attempted:Option<bool>,
     #[serde(default)] trace:ExecutionTrace,
+    #[serde(default)] ioc_quote_snapshots:Vec<Value>,
+    #[serde(default)] post_invocation_ns:Option<u64>,
+    #[serde(default)] post_completed_ns:Option<u64>,
 }
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Deferred{
@@ -580,7 +583,9 @@ impl State{
         };
         if prepared.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:prepared.intent.clone(),started_ns:now,body:prepared.body.clone(),
-            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});
+            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal"),
+            ioc_quote_snapshots:vec![live_btc::ioc_price_snapshot(s,&prepared,p,"signal_admission",now)],
+            post_invocation_ns:None,post_completed_ns:None});
         self.last_signal_ns=s.observed_ns;
         self.note_signal_decision(s,now,action,6,event_sequence);
         hot_path.local_admission_ns=Some(elapsed_ns(signal_started));
@@ -666,7 +671,10 @@ impl State{
            s.observed_ns<=self.last_signal_ns{return Err("duplicate or malformed live intent".into())}
         if p.intent.reduce_only{self.exit_requested=true;}
         self.pending=Some(Pending{intent:p.intent.clone(),started_ns:now,body:p.body.clone(),
-            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal")});self.last_signal_ns=s.observed_ns;Ok(())
+            submission_attempted:Some(false),trace:ExecutionTrace::strategy(s,now,"strategy_signal"),
+            ioc_quote_snapshots:vec![live_btc::ioc_price_snapshot(s,p,Product{asset:Asset::Btc,id:self.pid,
+                tick_micro:0,maintenance_ppm:1,fee_gst_ppm:0},"signal_admission",now)],
+            post_invocation_ns:None,post_completed_ns:None});self.last_signal_ns=s.observed_ns;Ok(())
     }
     // Execution ownership depends on terminal IOC and independent position,
     // not availability of fee history. Zero fills still require a complete
@@ -675,6 +683,8 @@ impl State{
         let p=self.pending.as_ref().ok_or("no pending live intent")?;
         if !e.matches(&p.intent)||p.intent.size<=0||p.intent.size>self.config.lots{return Err("foreign terminal evidence".into())}
         let intent=p.intent.clone();let started_ns=p.started_ns;let body=p.body.clone();let trace=p.trace.clone();
+        let ioc_quote_snapshots=p.ioc_quote_snapshots.clone();
+        let post_invocation_ns=p.post_invocation_ns;let post_completed_ns=p.post_completed_ns;
         let trace_for_terminal=trace.clone();
         let filled=e.order.filled;
         let expected=self.owned+if intent.side==Direction::Buy{filled}else{-filled};
@@ -715,6 +725,10 @@ impl State{
             "exchange_ack_ns":trace_for_terminal.exchange_ack_ns,
             "client_order_id":intent.id,
             "reduce_only":intent.reduce_only,
+            "limit_price":body.get("limit_price"),
+            "ioc_quote_snapshots":ioc_quote_snapshots,
+            "post_invocation_ns":post_invocation_ns,
+            "post_completed_ns":post_completed_ns,
             "exchange_order_id":e.exchange_order_id,
             "order":e,
             "position_lots":actual,
@@ -746,7 +760,8 @@ impl State{
         let receipt=demo_reconcile::terminal_receipt(&evidence,&intent,self.account,Asset::Btc)?;
         if receipt.order.filled!=self.owned.abs()-actual.abs(){return Err("stop fill quantity not verified".into())}
         self.pending=Some(Pending{intent,started_ns:start,body:json!({"source":"verified_exchange_stop","exchange_order_id":id}),
-            submission_attempted:Some(true),trace:ExecutionTrace::protective_stop(id,now)});
+            submission_attempted:Some(true),trace:ExecutionTrace::protective_stop(id,now),
+            ioc_quote_snapshots:Vec::new(),post_invocation_ns:None,post_completed_ns:None});
         self.confirm(&receipt,actual,false,None,now)?;
         if actual!=0{self.stop_id=None;self.stop_verified=false;self.integrity_halted=true;}
         Ok(())
@@ -1477,6 +1492,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 }
                 let post_started_ns=post_stages.post_invocation_utc_ns.unwrap_or_default();
                 let pending_for_audit=s.pending.as_ref();
+                let ioc_quote_snapshots=pending_for_audit.map(|p|p.ioc_quote_snapshots.clone()).unwrap_or_default();
+                let latest_snapshot=ioc_quote_snapshots.last();
+                let delta_received_ns=latest_snapshot.and_then(|v|v.get("delta_quote")).and_then(|v|v.get("received_ns")).and_then(Value::as_u64);
+                let post_invocation_quote_age_ns=delta_received_ns.map(|received|post_started_ns.saturating_sub(received));
                 let _=audit.record(json!({
                     "event_type":"order_post_result",
                     "signal_id":pending_for_audit.and_then(|p|p.trace.signal_id.clone()),
@@ -1486,7 +1505,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     "reduce_only":pending_for_audit.map(|p|p.intent.reduce_only),
                     "post_invoked":post_stages.post_invoked,
                     "post_started_ns":post_started_ns,
+                    "post_invocation_utc_ns":post_started_ns,
                     "post_completed_ns":post_completed_ns,
+                    "post_invocation_quote_age_ns":post_invocation_quote_age_ns,
+                    "limit_price":pending_for_audit.and_then(|p|p.body.get("limit_price")),
+                    "ioc_quote_snapshots":ioc_quote_snapshots,
                     "post_success":post_result.is_ok(),
                     "exchange_response_success":post_result.as_ref().ok().and_then(|v|v.get("success")).and_then(Value::as_bool),
                     "exchange_order_id":post_result.as_ref().ok().and_then(|v|v.pointer("/result/id")).cloned(),
@@ -1494,6 +1517,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     "signal_to_post_invocation_ns":post_stages.signal_to_post_invocation_ns,
                     "post_elapsed_ns":elapsed_ns
                 }));
+                if let Some(pending)=s.pending.as_mut(){
+                    pending.post_invocation_ns=Some(post_started_ns);
+                    pending.post_completed_ns=Some(post_completed_ns);
+                }
                 hot_path.post_task_schedule_ns=Some(schedule_ns);
                 hot_path.post_validation_ns=Some(post_stages.validation_ns);
                 hot_path.post_serialization_ns=Some(post_stages.serialization_ns);
@@ -1579,6 +1606,14 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                 }else{None}
                             };
                             if let Some(fresh)=refreshed.filter(|fresh|fresh.intent==prepared.intent){
+                                let repriced_at=journal::utc_ns()?;
+                                let repriced_snapshot=live_btc::ioc_price_snapshot(latest,&fresh,p,"repriced_before_post",repriced_at);
+                                if let Some(pending)=next.pending.as_mut(){
+                                    pending.ioc_quote_snapshots.push(repriced_snapshot);
+                                    while pending.ioc_quote_snapshots.len()>8{
+                                        pending.ioc_quote_snapshots.remove(1);
+                                    }
+                                }
                                 let previous_signal_id=next.pending.as_ref().and_then(|p|p.trace.signal_id.clone());
                                 let _=audit.record(json!({
                                     "event_type":"order_repriced_before_post",
@@ -1678,6 +1713,22 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if pending.intent!=prepared.intent||pending.submission_attempted!=Some(true){
                                 return Err("durable Live submission marker mismatch".into())
                             }
+                            let pre_post_gate_ns=journal::utc_ns()?;
+                            let snapshots=pending.ioc_quote_snapshots.clone();
+                            let latest_snapshot=snapshots.last();
+                            let delta_received_ns=latest_snapshot.and_then(|v|v.get("delta_quote")).and_then(|v|v.get("received_ns")).and_then(Value::as_u64);
+                            let _=audit.record(json!({
+                                "event_type":"order_pre_post_price_snapshot",
+                                "signal_id":pending.trace.signal_id,
+                                "signal_observed_ns":pending.trace.signal_observed_ns,
+                                "client_order_id":prepared.intent.id,
+                                "side":if prepared.intent.side==Direction::Buy{"buy"}else{"sell"},
+                                "reduce_only":prepared.intent.reduce_only,
+                                "limit_price":prepared.body.get("limit_price"),
+                                "pre_post_gate_ns":pre_post_gate_ns,
+                                "delta_quote_age_at_pre_post_ns":delta_received_ns.map(|received|pre_post_gate_ns.saturating_sub(received)),
+                                "ioc_quote_snapshots":snapshots
+                            }));
                             let signal_started=pending_owner_started.take().unwrap_or_else(Instant::now);
                             let prepared_at=pending_prepared_at.take().unwrap_or_else(Instant::now);
                             let serialized_body=pending_submission_body.take().ok_or("missing pre-serialized Live IOC body")?;
@@ -1717,6 +1768,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                     "requested_lots":order.and_then(|v|v.get("size")),
                                     "side":order.and_then(|v|v.get("side")),
                                     "cancellation_reason":diagnostics.and_then(|v|v.get("cancellation_reason")),
+                                    "limit_price":terminal.get("limit_price"),
+                                    "ioc_quote_snapshots":terminal.get("ioc_quote_snapshots"),
+                                    "post_invocation_utc_ns":terminal.get("post_invocation_ns"),
+                                    "post_completed_ns":terminal.get("post_completed_ns"),
                                     "position_lots_after_reconcile":terminal.get("position_lots"),
                                     "stop_verified":terminal.get("stop_verified")
                                 }));
@@ -1963,6 +2018,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         "reduce_only":prepared.intent.reduce_only,
                         "size":prepared.intent.size,
                         "limit_price":prepared.body.get("limit_price"),
+                        "ioc_quote_snapshots":pending_for_audit.map(|p|p.ioc_quote_snapshots.clone()),
                         "time_in_force":prepared.body.get("time_in_force"),
                     })).is_ok();
                     if !prepared.intent.reduce_only&&(!intent_audit_ok||!audit.is_healthy()){
@@ -1989,6 +2045,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             "reduce_only":prepared.intent.reduce_only,
                             "size":prepared.intent.size,
                             "limit_price":prepared.body.get("limit_price"),
+                            "ioc_quote_snapshots":pending_for_audit.map(|p|p.ioc_quote_snapshots.clone()),
                             "time_in_force":prepared.body.get("time_in_force"),
                             "ioc_entry_attempts":next.ioc_entry_attempts
                         })).is_ok();

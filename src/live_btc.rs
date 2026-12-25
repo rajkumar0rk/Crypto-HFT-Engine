@@ -142,6 +142,63 @@ pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Pre
     prepared.body["post_only"]=json!(false);
     Some(prepared)
 }
+pub(crate) fn ioc_price_snapshot(
+    signal:Signal,prepared:&Prepared,product:Product,phase:&str,captured_at_ns:u64
+)->Value{
+    let q=signal.delta;
+    let buy=prepared.intent.side==Direction::Buy;
+    let reference=if buy{q.ask}else{q.bid};
+    let executable_size=if buy{q.ask_size}else{q.bid_size};
+    let signed_offset_ppm=if reference>0{
+        (prepared.limit_micro as i128-reference as i128)*1_000_000i128/reference as i128
+    }else{0};
+    let adverse_offset_ppm=if buy{signed_offset_ppm}else{-signed_offset_ppm};
+    let price=|v:i64|format!("{}.{:06}",v/1_000_000,v%1_000_000);
+    let size=|v:i64|format!("{}.{:08}",v/100_000_000,v%100_000_000);
+    json!({
+        "phase":phase,
+        "captured_at_ns":captured_at_ns,
+        "signal_id":signal.trace_id(),
+        "signal_observed_ns":signal.observed_ns,
+        "binance_quote":{
+            "bid_micro":signal.binance.bid,"ask_micro":signal.binance.ask,
+            "bid_price":price(signal.binance.bid),"ask_price":price(signal.binance.ask),
+            "bid_size_raw":signal.binance.bid_size,"ask_size_raw":signal.binance.ask_size,
+            "bid_size":size(signal.binance.bid_size),"ask_size":size(signal.binance.ask_size),
+            "exchange_ns":signal.binance.exchange_ns,"received_ns":signal.binance.received_ns,
+            "sequence":signal.binance.sequence
+        },
+        "delta_quote":{
+            "bid_micro":q.bid,"ask_micro":q.ask,
+            "bid_price":price(q.bid),"ask_price":price(q.ask),
+            "bid_size_raw":q.bid_size,"ask_size_raw":q.ask_size,
+            "bid_size":size(q.bid_size),"ask_size":size(q.ask_size),
+            "spread_micro":q.ask.saturating_sub(q.bid),
+            "exchange_ns":q.exchange_ns,"received_ns":q.received_ns,
+            "sequence":q.sequence
+        },
+        "delta_quote_receive_age_ns":captured_at_ns.saturating_sub(q.received_ns),
+        "delta_quote_exchange_age_ns":captured_at_ns.saturating_sub(q.exchange_ns),
+        "binance_delta_exchange_skew_ns":signal.binance.exchange_ns.abs_diff(q.exchange_ns),
+        "side":if buy{"buy"}else{"sell"},
+        "execution_reference_price_micro":reference,
+        "execution_reference_price":price(reference),
+        "executable_top_of_book_size_raw":executable_size,
+        "executable_top_of_book_size":size(executable_size),
+        "requested_lots":prepared.intent.size,
+        "limit_price_micro":prepared.limit_micro,
+        "limit_price":prepared.body.get("limit_price"),
+        "limit_offset_from_reference_ppm":signed_offset_ppm,
+        "adverse_offset_ppm":adverse_offset_ppm,
+        "max_adverse_limit_ppm":LIVE_IOC_PRICE_CAP_PPM,
+        "limit_marketable_on_captured_bbo":if buy{prepared.limit_micro>=q.ask}else{prepared.limit_micro<=q.bid},
+        "tick_micro":product.tick_micro,
+        "order_type":prepared.body.get("order_type"),
+        "time_in_force":prepared.body.get("time_in_force"),
+        "post_only":prepared.body.get("post_only")
+    })
+}
+
 fn percent_ppm(v:&Value)->Option<u32>{let n=number(v)?;if !(0.0..100.0).contains(&n){return None}Some((n*10_000.0).ceil()as u32)}
 pub fn product(v:&Value)->R<Product>{
     let p=result(v)?;
@@ -636,5 +693,25 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(plan(p,x,t,0,1,false,"live-exit").unwrap().body["reduce_only"],true);
         assert!(plan(p,Signal{asset:Asset::Eth,..s},t,CAPITAL_MICRO,0,false,"live-test").is_none());
         assert_eq!(report(t,true,Some(CAPITAL_MICRO),true,Some(&a),"preview")["orders_enabled"],false);
+    }
+    #[test]fn ioc_price_snapshot_records_signal_book_and_limit_distance(){
+        let p=Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
+        let t=1_000_000_000u64;
+        let delta=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:250_000_000,ask_size:400_000_000,exchange_ns:t,received_ns:t,sequence:7};
+        let binance=crate::Quote{bid:50_150_000_000,ask:50_151_000_000,bid_size:500_000_000,ask_size:600_000_000,exchange_ns:t,received_ns:t,sequence:9};
+        let signal=Signal::new(Asset::Btc,binance,delta,t).unwrap();
+        let prepared=plan_config(p,signal,t,CAPITAL_MICRO,0,false,"snapshot-buy",LiveConfig::default()).unwrap();
+        let snapshot=ioc_price_snapshot(signal,&prepared,p,"signal_admission",t+25);
+        assert_eq!(snapshot["delta_quote"]["bid_micro"],delta.bid);
+        assert_eq!(snapshot["delta_quote"]["ask_micro"],delta.ask);
+        assert_eq!(snapshot["delta_quote"]["ask_size_raw"],delta.ask_size);
+        assert_eq!(snapshot["execution_reference_price_micro"],delta.ask);
+        assert_eq!(snapshot["executable_top_of_book_size_raw"],delta.ask_size);
+        assert_eq!(snapshot["limit_offset_from_reference_ppm"],500);
+        assert_eq!(snapshot["adverse_offset_ppm"],500);
+        assert_eq!(snapshot["max_adverse_limit_ppm"],LIVE_IOC_PRICE_CAP_PPM);
+        assert_eq!(snapshot["limit_marketable_on_captured_bbo"],true);
+        assert_eq!(snapshot["phase"],"signal_admission");
+        assert_eq!(snapshot["delta_quote_receive_age_ns"],25);
     }
 }
