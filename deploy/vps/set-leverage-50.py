@@ -108,7 +108,7 @@ class Delta:
                 if not isinstance(position, dict) or number(position.get("size", "NaN")) != 0:
                     raise RuntimeError("Live production position is not flat")
                 orders = self.rows(self.request("GET", "/v2/orders",
-                    {"product_ids": pid, "state": "open,pending", "page_size": 100}), "Live active orders")
+                    {"state": "open,pending", "page_size": 100}), "Live active orders")
                 if orders:
                     raise RuntimeError("Live production has active or pending orders")
         else:
