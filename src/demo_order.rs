@@ -85,7 +85,7 @@ impl Product{
         let freshness_invalid=validate_freshness&&(
             q.received_ns>now||now.saturating_sub(q.exchange_ns)>MAX_AGE_NS||
             reference_at>now||now.saturating_sub(reference_at)>MAX_AGE_NS);
-        if !(1..=10).contains(&leverage)||self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>lots||
+        if !(1..=50).contains(&leverage)||self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>lots||
            q.bid<=0||q.ask<q.bid||q.exchange_ns>q.received_ns||freshness_invalid||
            reference_micro<=0||
            self.maintenance_ppm==0||self.maintenance_ppm>=100_000||self.fee_gst_ppm>100_000{return None}
