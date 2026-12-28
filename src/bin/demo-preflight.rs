@@ -3,7 +3,7 @@ use crypto_hft_engine::execution::Testnet;
 async fn main(){
     let a=std::env::args().collect::<Vec<_>>();
     if !((a.len()==2&&matches!(a[1].as_str(),"--check"|"--set-leverage"|"--readiness"))||(a.len()==3&&a[1]=="--recover-existing")){
-        println!("Demo account preflight: --check (read-only), --readiness (account snapshot), --set-leverage (configure both products to 50x). --recover-existing DIR (read-only exchange reconciliation of an existing local journal). No order submission commands.");
+        println!("Demo account preflight: --check (read-only), --readiness (account snapshot), --set-leverage (configure both products to 10x). --recover-existing DIR (read-only exchange reconciliation of an existing local journal). No order submission commands.");
         return
     }
     if rustls::crypto::CryptoProvider::get_default().is_none()&&rustls::crypto::ring::default_provider().install_default().is_err(){
