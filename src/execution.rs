@@ -202,19 +202,19 @@ impl Testnet{
         let usd=wallet.get("result").and_then(Value::as_array).ok_or("wallet response invalid")?.iter().filter(|v|v.get("asset_symbol").and_then(Value::as_str)==Some("USD")).collect::<Vec<_>>();
         if usd.len()!=1{return Err("USD wallet identity unavailable".into())}
         let available=usd[0].get("available_balance").and_then(number).filter(|x|x.is_finite()&&*x>=0.0).ok_or("USD balance unavailable")?;
-        let mut products=Vec::new();let mut all_ten=true;let mut ids=Vec::new();
+        let mut products=Vec::new();let mut all_fifty=true;let mut ids=Vec::new();
         for (symbol,contract) in [("BTCUSD",1000),("ETHUSD",10000)]{
             let p=t.product_details(symbol).await?;
             let pid=verify_product(p.get("result").ok_or("missing product result")?,symbol,contract)?;
             ids.push(pid);
             let l=t.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await?;
-            let leverage=read_leverage(&l,pid)?;all_ten&=leverage==10.0;
+            let leverage=read_leverage(&l,pid)?;all_fifty&=leverage==50.0;
             products.push(json!({"symbol":symbol,"product_id":pid,"leverage":leverage}));
         }
         if ids[0]==ids[1]{return Err("product identity collision".into())}
         Ok(json!({"mode":"demo_read_only","account_identity_verified":true,"isolated_verified":isolated,
             "flat_verified":flat,"no_active_orders_verified":no_orders,"available_usd":available,"products":products,
-            "flat_start_checks_passed":isolated&&flat&&no_orders&&all_ten&&available>=100.0,
+            "flat_start_checks_passed":isolated&&flat&&no_orders&&all_fifty&&available>=100.0,
             "orders_enabled":false,"orders_submitted":0}))
     }
     pub async fn demo_preflight()->R<Value>{Self::demo_check(false).await}
@@ -251,20 +251,20 @@ impl Testnet{
         if verified[0].1==verified[1].1{return Err("Demo product identity collision".into());}
         let mut products=Vec::new();
         for (symbol,pid,path,old) in verified{
-            if old!=10.0{
-                if !set_leverage{return Err(format!("{symbol} current leverage {old}x; use the local --set-leverage command to configure 10x").into());}
+            if old!=50.0{
+                if !set_leverage{return Err(format!("{symbol} current leverage {old}x; use the local --set-leverage command to configure 50x").into());}
                 // Recheck identity and flat state immediately before each setting change.
                 if !t.isolated_profile(expected).await?{return Err("Demo profile is not isolated".into())}
                 verify_flat(&t.request(Method::GET,"/v2/positions/margined","","").await?)?;
                 verify_no_orders(&t.request(Method::GET,"/v2/orders","?state=open,pending&page_size=50","").await?)?;
-                let body=json!({"leverage":10}).to_string();
+                let body=json!({"leverage":50}).to_string();
                 t.request(Method::POST,&path,"",&body).await.map_err(|_|format!("{symbol} leverage change failed or uncertain; run --check to inspect current settings before retrying"))?;
             }
             let l=t.request(Method::GET,&path,"","").await?;
-            if read_leverage(&l,pid)?!=10.0{return Err(format!("{symbol} 10x leverage not verified").into());}
-            products.push(json!({"symbol":symbol,"contract_verified":true,"leverage":10,"changed":old!=10.0}));
+            if read_leverage(&l,pid)?!=50.0{return Err(format!("{symbol} 50x leverage not verified").into());}
+            products.push(json!({"symbol":symbol,"contract_verified":true,"leverage":50,"changed":old!=50.0}));
         }
-        Ok(json!({"result":if set_leverage{"DEMO_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":true,"operator_must_confirm_isolated":false,"orders_submitted":0}))
+        Ok(json!({"result":if set_leverage{"DEMO_50X_LEVERAGE_SETUP_PASSED"}else{"DEMO_READ_ONLY_CHECK_PASSED"},"account_identity_verified":true,"flat":true,"no_open_orders":true,"auto_topup_disabled":true,"products":products,"available_usd":available,"shared_capital_usd":100,"margin_mode_verified":true,"operator_must_confirm_isolated":false,"orders_submitted":0}))
     }
     pub(crate) async fn request(&self,method:Method,path:&str,query:&str,body:&str)->R<Value>{
         let started=std::time::Instant::now();
