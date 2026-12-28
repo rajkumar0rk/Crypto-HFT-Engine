@@ -337,11 +337,11 @@ impl Reader{
                 Ok::<_,Box<dyn std::error::Error>>((actual,protection))
             })?;
         let ten=read_leverage(&l,p.id).map_err(|_|"leverage_evidence_invalid")?==10.0;
-        Ok((actual,protection,fifty))
+        Ok((actual,protection,ten))
     }
     pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
         let begin=crate::journal::utc_ns()?;
-        let (isolated,(actual,protected,fifty))=tokio::try_join!(
+        let (isolated,(actual,protected,ten))=tokio::try_join!(
             async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
             self.position_snapshot(a))?;
         let end=crate::journal::utc_ns()?;
