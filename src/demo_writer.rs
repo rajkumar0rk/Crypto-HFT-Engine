@@ -170,7 +170,7 @@ impl DemoWriter{
             let v=p.get("result").ok_or("missing product")?;
             let pid=if recovery{verify_live_product_identity(v,s,contract)?}else{verify_product(v,s,contract)?};
             let l=transport.request(Method::GET,&format!("/v2/products/{pid}/orders/leverage"),"","").await.map_err(|_|"startup_writer_leverage_request_failed")?;
-            if read_leverage(&l,pid)?!=crate::demo_order::DEMO_LEVERAGE as f64{return Err("50x Demo leverage not verified".into())}
+            if read_leverage(&l,pid)?!=10.0{return Err("10x Demo leverage not verified".into())}
             products[index]=pid;
         }
         if products[0]==products[1]{return Err("product identity collision".into())}

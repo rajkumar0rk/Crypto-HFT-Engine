@@ -56,11 +56,11 @@ async fn main(){
     use super::*;
     #[test]fn absent_margin_and_account_never_enable_orders(){
         let a=json!({"account_identity_verified":true,"available_usd":100,"flat_verified":true,"no_active_orders_verified":true,
-            "isolated_verified":false,"products":[{"symbol":"BTCUSD","leverage":50},{"symbol":"ETHUSD","leverage":50}]});
+            "isolated_verified":false,"products":[{"symbol":"BTCUSD","leverage":10},{"symbol":"ETHUSD","leverage":10}]});
         let v=report(Some(&a),None,None,1);
         assert_eq!(v["authenticated"],true);assert_eq!(v["isolated_api_verified"],false);
         assert_eq!(v["orders_enabled"],false);assert_eq!(v["execution_active"],false);
-        assert_eq!(v["assets"][0]["leverage"],50.0);assert_eq!(v["assets"][0]["demo_market_fresh"],false);
+        assert_eq!(v["assets"][0]["leverage"],10.0);assert_eq!(v["assets"][0]["demo_market_fresh"],false);
         assert_eq!(report(None,None,None,2)["authenticated"],false);
     }
 }
