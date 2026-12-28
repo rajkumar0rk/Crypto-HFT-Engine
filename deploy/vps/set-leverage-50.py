@@ -77,6 +77,11 @@ class Delta:
             raise RuntimeError("exchange request failed: " + type(exc).__name__) from exc
         if value.get("success") is not True or "result" not in value:
             raise RuntimeError("exchange response was unsuccessful")
+        if path in ("/v2/orders", "/v2/positions/margined"):
+            meta = value.get("meta") or {}
+            after = meta.get("after")
+            if after not in (None, ""):
+                raise RuntimeError("exchange account response was paginated and could not be fully verified")
         return value["result"]
 
     def profile_check(self):
