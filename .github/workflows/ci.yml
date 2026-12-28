@@ -18,6 +18,8 @@ jobs:
       - run: bash -n deploy/vps/install-live-ioc-shadow.sh
       - run: bash -n deploy/vps/collector-signal-ipc.sh
       - run: python3 -m py_compile deploy/vps/live-ioc-shadow.py
+      - run: python3 -m py_compile deploy/vps/set-leverage-50.py
+      - run: bash -n deploy/vps/activate-leverage-50-all.sh
       - run: cargo build --release
       - run: /usr/bin/time -v ./target/release/crypto-hft-engine bench 1000000
       - run: ./target/release/leadlag-bench 1000000
