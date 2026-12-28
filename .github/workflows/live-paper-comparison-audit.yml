@@ -65,7 +65,7 @@ jobs:
           else:
               print("LIVE_OWNER_STATUS_UNAVAILABLE")
           ist=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
-          audit_day=datetime.datetime.now(ist).date()-datetime.timedelta(days=1)
+          audit_day=datetime.datetime.now(ist).date()
           audit_day_number=int(datetime.datetime.combine(audit_day,datetime.time.min,tzinfo=datetime.timezone.utc).timestamp()//86400)
           audit_path=root/"data/live-btc/signal-audit"/f"{audit_day_number:010d}.jsonl"
           if audit_path.is_file() and not audit_path.is_symlink():
@@ -83,7 +83,11 @@ jobs:
               print("LIVE_SIGNAL_AUDIT_SNAPSHOT",json.dumps({
                   "date_ist":audit_day.isoformat(),"events":len(audit_rows),
                   "malformed_lines":audit_bad,"file":audit_path.name},separators=(",",":")))
-              for event in audit_rows[-500:]:
+              target_signals={"llb1-btc-03f1741f8030ed24","llb1-btc-68cb7b52599f0c18"}
+              target_orders={"lb-0000000000000428","lb-000000000000042d"}
+              relevant=[event for event in audit_rows if event.get("signal_id") in target_signals or event.get("client_order_id") in target_orders]
+              print("LIVE_SIGNAL_AUDIT_TARGET_MATCHES",len(relevant),flush=True)
+              for event in relevant:
                   keys=("audit_sequence","audit_session_id","event_type","signal_id","signal_observed_ns",
                       "event_sequence","source","action","decision","decision_code","outcome","reason",
                       "client_order_id","exchange_order_id","side","reduce_only","size","limit_price",
@@ -364,7 +368,8 @@ jobs:
                   "samples":correlations[-50:]},separators=(",",":")))
           PY
           REMOTE
-      - name: Read Demo exchange receipts and POST/fill timings (read-only)
+      - name: Skip Demo receipt audit; this pass is production Live only
+        if: false
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -558,3 +563,6 @@ jobs:
 # Read-only post-Live-IOC paper-signal comparison refresh 2026-12-18 21:16 IST.
 
 # Read-only audit refresh 2026-12-19 06:18 IST.
+
+
+# Read-only targeted Live audit for the two 28 Dec zero-fill IOC cancellations; Demo step skipped.
