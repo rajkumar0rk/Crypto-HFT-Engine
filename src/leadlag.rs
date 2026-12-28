@@ -270,7 +270,7 @@ impl Observer{
                 "fresh":fresh.is_some(),"flat_candidate":flat,"long_candidate":rules.map(|r|format!("{:?}",r.long)),"short_candidate":rules.map(|r|format!("{:?}",r.short)),"signal_age_ms":fresh.map(|s|(now-s.observed_ns)/1_000_000),"shared_quote_pair":fresh.map(|s|serde_json::json!({"binance":s.binance,"delta":s.delta,"observed_ns":s.observed_ns}))})
         }).collect::<Vec<_>>();
         serde_json::json!({"mode":"read_only_native_observer","orders_enabled":false,"paper_positions_migrated":self.shadow.authoritative(),
-            "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":10,"lots_per_asset":1,"leverage":10,"activation":"disabled"},
+            "execution_readiness":{"native_writer":"built_in_testnet_feature_only","live_execution_wired":false,"authenticated_demo_verified":false,"native_paper_authoritative":self.shadow.authoritative(),"recovery":"offline_tested_not_started","wallet_usd":10,"lots_per_asset":1,"leverage":50,"activation":"disabled"},
             "includes_parse_p95_ns_upper":self.hist.quantile(95),"includes_parse_p99_ns_upper":self.hist.quantile(99),"assets":rows,"paper_shadow":self.shadow.report(now),"paper_gap_variants":[]})
     }
 }
