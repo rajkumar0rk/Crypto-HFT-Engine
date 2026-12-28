@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
-      - name: Test Live, Paper and unchanged Demo code paths
+      - name: Test Live and Paper; verify Demo remains 10x without account access
         run: |
           set -euo pipefail
           cargo test
