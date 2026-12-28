@@ -519,7 +519,7 @@ impl DurableRuntime{
     // No recovered position is silently treated as flat.
     pub fn verify_recovered_mock(&mut self,a:Asset,e:DemoEvidence,now:u64)->io::Result<bool>{
         self.healthy()?;let i=idx(a);let l=&self.runtime.demo[i];
-        self.recovery[i]=e.account_verified&&e.isolated_10x&&e.product.asset==a&&e.product.id==l.product_id&&
+        self.recovery[i]=e.account_verified&&e.leverage_50x_verified&&e.product.asset==a&&e.product.id==l.product_id&&
             e.snapshot_ns<=now&&now-e.snapshot_ns<=MAX_AGE_NS&&l.pending.is_none()&&!l.halted&&
             e.position_lots==l.owned&&(l.owned==0||e.protection_verified);
         Ok(self.recovery[i])
@@ -745,7 +745,7 @@ impl DurableRuntime{
     fn dir()->PathBuf{let p=std::env::temp_dir().join(format!("hft-store-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));fs::create_dir(&p).unwrap();#[cfg(unix)]fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();p}
     fn q(b:i64,a:i64,t:u64)->Quote{Quote{bid:b,ask:a,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:t}}
     fn paper(t:u64)->PaperEvidence{PaperEvidence{terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),funding:Some(Funding{at:t,due:3600*T,interval:3600*T,rate_ppm:100}),mark:Some(Mark{at:t,price:50_000_000_000})}}
-    fn ev(a:Asset,t:u64,owned:i32)->DemoEvidence{let (pid,p)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};DemoEvidence{product:Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:DemoQuote{quote:q(p,p+100_000,t),mark_micro:p,mark_at:t},account_verified:true,isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
+    fn ev(a:Asset,t:u64,owned:i32)->DemoEvidence{let (pid,p)=if a==Asset::Btc{(12,50_000_000_000)}else{(13,2_000_000_000)};DemoEvidence{product:Product{asset:a,id:pid,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:DemoQuote{quote:q(p,p+100_000,t),mark_micro:p,mark_at:t},account_verified:true,leverage_50x_verified:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
     #[cfg(feature="testnet-execution")]
     #[test]fn confirmed_entry_can_exit_during_accounting_outage_and_restart(){
         use crate::demo_reconcile::{ExecutionProof,TerminalReceipt,OrderDiagnostics,FillReceipt};
