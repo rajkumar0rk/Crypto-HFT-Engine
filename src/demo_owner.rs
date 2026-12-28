@@ -165,7 +165,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
             fresh=true;
             state.shared_signal(a,Some(m.signal.binance),Some(m.signal.delta),now)?;
             let (owned,protected,isolated,at)=snapshots[i];
-            let e=DemoEvidence{product:backend.product(a),quote:m.demo,account_verified:true,isolated_10x:isolated,
+            let e=DemoEvidence{product:backend.product(a),quote:m.demo,account_verified:true,leverage_50x_verified:isolated,
                 position_lots:owned,available_micro:available,snapshot_ns:at,protection_verified:protected};
             // At most one admission per cycle. Persist before transmission.
             let Some(p)=state.prepare_mock(a,e,now,id)?else{continue};
@@ -280,7 +280,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         s.shared_signal(Asset::Btc,Some(m.signal.binance),Some(m.signal.delta),t).unwrap();
         assert!(s.observe_recovery(Asset::Btc,0,false,t,t).unwrap());
         assert!(s.observe_recovery(Asset::Eth,0,false,t,t).unwrap());
-        let e=DemoEvidence{product:Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:m.demo,account_verified:true,isolated_10x:true,position_lots:0,available_micro:100_000_000,snapshot_ns:t,protection_verified:false};
+        let e=DemoEvidence{product:Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:m.demo,account_verified:true,leverage_50x_verified:true,position_lots:0,available_micro:100_000_000,snapshot_ns:t,protection_verified:false};
         assert!(s.prepare_mock(Asset::Btc,e,t,"idle-block").unwrap().is_some());
         assert!(!idle_eligible(&s,[None,None],t));
         drop(s);std::fs::remove_dir_all(d).unwrap();
@@ -297,7 +297,7 @@ async fn run_cycle<B:Backend>(state:&mut DurableRuntime,backend:&mut B,markets:i
         let mut s=DurableRuntime::open(&d,42,[12,13]).unwrap();
         s.shared_signal(a,Some(m.signal.binance),Some(m.signal.delta),t).unwrap();
         let e=DemoEvidence{product:Product{asset:a,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},quote:m.demo,
-            account_verified:true,isolated_10x:true,position_lots:0,available_micro:100_000_000,snapshot_ns:t,protection_verified:false};
+            account_verified:true,leverage_50x_verified:true,position_lots:0,available_micro:100_000_000,snapshot_ns:t,protection_verified:false};
         assert!(s.observe_recovery(a,0,false,t,t).unwrap());
         assert!(s.prepare_mock(a,e,t,"m9-entry").unwrap().is_none());
         assert!(s.observe_recovery(Asset::Eth,0,false,t,t).unwrap());
