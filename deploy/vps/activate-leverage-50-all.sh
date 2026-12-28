@@ -108,7 +108,7 @@ for key in ("post_submission_in_flight","intent_persistence_in_flight","post_ver
 assert live.get("integrity_halted") is False and live.get("daily_loss_halted") is False
 assert live.get("signal_gap_recovery_required") is False
 env={}
-for item in pathlib.Path("/proc/"+live_pid+"/environ").read_bytes().split(b"\\0"):
+for item in pathlib.Path("/proc/"+live_pid+"/environ").read_bytes().split(b"\0"):
     if b"=" in item:
         key,value=item.split(b"=",1);env[key.decode()]=value.decode(errors="replace")
 assert env.get("HFT_LIVE_WRITE")=="YES"
@@ -165,7 +165,7 @@ if not seen: out.append("HFT_LIVE_LEVERAGE=50")
 fd,tmp=tempfile.mkstemp(prefix=".live-btc-env-",dir=str(p.parent))
 try:
     with os.fdopen(fd,"w") as f:
-        f.write("\\n".join(out)+"\\n");f.flush();os.fsync(f.fileno())
+        f.write("\n".join(out)+"\n");f.flush();os.fsync(f.fileno())
     os.chmod(tmp,0o600);os.replace(tmp,p)
 finally:
     if os.path.exists(tmp): os.unlink(tmp)
@@ -241,7 +241,7 @@ test "$dashboard_pid" = "$(unit_pid "$dashboard_unit")"
 test "$collector_pid" != "$(unit_pid "$collector_unit")"
 test "$live_pid" != "$(unit_pid "$live_unit")"
 
-printf '%s\\n' "$commit" > "$root/LEVERAGE_50_COMMIT.tmp"
+printf '%s\n' "$commit" > "$root/LEVERAGE_50_COMMIT.tmp"
 mv -f "$root/LEVERAGE_50_COMMIT.tmp" "$root/LEVERAGE_50_COMMIT"
 echo "LEVERAGE_50_LIVE_AND_PAPER_ACTIVATED=YES"
 echo "LIVE_PRODUCTION_BTCUSD=50X"
