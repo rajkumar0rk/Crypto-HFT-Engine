@@ -341,7 +341,7 @@ impl Reader{
     }
     pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
         let begin=crate::journal::utc_ns()?;
-        let (isolated,(actual,protected,ten))=tokio::try_join!(
+        let (isolated,(actual,protected,fifty))=tokio::try_join!(
             async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
             self.position_snapshot(a))?;
         let end=crate::journal::utc_ns()?;
