@@ -548,9 +548,9 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let c=LiveConfig{capital_micro:50_000_000,lots:5,..LiveConfig::default()};
         let s=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let a=plan_config(p,s,t,50_000_000,0,false,"multi",c).unwrap();assert_eq!(a.intent.size,5);
-        assert!(a.reserve_micro>25_000_000);
+        assert!(a.reserve_micro>5_000_000&&a.reserve_micro<10_000_000); // 50x margin plus modeled entry fees
         let low_available=plan_config(p,s,t,10_000_000,0,false,"multi",c).unwrap();
-        assert!(low_available.reserve_micro>10_000_000); // availability no longer gates Live admission
+        assert_eq!(low_available.reserve_micro,a.reserve_micro); // availability no longer gates Live admission
         let s=Signal::new(Asset::Btc,q,q,t).unwrap();
         for owned in [-3,2]{let a=plan_config(p,s,t,0,owned,false,"exit",c).unwrap();assert_eq!(a.intent.size,owned.abs());assert!(a.intent.reduce_only);assert_eq!(a.body["time_in_force"],"ioc");
             #[cfg(feature="live-orders")]assert!(submission_shape_config(&a,t,c));
