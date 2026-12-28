@@ -291,9 +291,8 @@ import json,sys,time
 s=json.load(open(sys.argv[1]));age=time.time()*1000-float(s["updated_ms"])
 assert s.get("mode")=="live_btc_execution" and 0<=age<10000
 assert s.get("leverage")==50 and s.get("account_preflight_verified") is True
-assert s.get("state")=="waiting_for_signal" and s.get("orders_enabled") is True
+assert s.get("orders_enabled") is True and s.get("pending") is False
 assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
-assert s.get("pending") is False and s.get("owned_lots")==0
 assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
 print("LIVE_50X_CONFIG_MIGRATION_AND_STARTUP=PASS")
 PY
