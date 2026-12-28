@@ -114,7 +114,7 @@ jobs:
               assert s.get(k) is False
           assert s.get("daily_loss_halted") is False
           assert s.get("integrity_halted") is False or gap_only
-          assert s.get("capital_micro")==10000000 and s.get("lots")==1 and s.get("leverage")==10
+          assert s.get("capital_micro")==10000000 and s.get("lots")==1 and s.get("leverage")==50
           assert s.get("entry_gap_ppm")==1667 and s.get("exit_gap_quarter_ppm")==1667
           print(s["updated_ms"])
           PY
