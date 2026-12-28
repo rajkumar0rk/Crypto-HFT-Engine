@@ -154,10 +154,11 @@ class Delta:
         if number(usd[0].get("available_balance", "NaN")) < minimum:
             raise RuntimeError("available USD below configured allocation")
 
-    def require_safe_account(self, product_ids):
+    def require_safe_account(self, product_ids, check_wallet=True):
         self.profile_check()
         self.flat_no_orders(product_ids)
-        self.wallet_check()
+        if check_wallet:
+            self.wallet_check()
 
     def set_one(self, item, leverage):
         pid = item["product_id"]
@@ -183,7 +184,7 @@ class Delta:
         products = self.discover()
         ids = [x["product_id"] for x in products]
         if action != "verify":
-            self.require_safe_account(ids)
+            self.require_safe_account(ids, check_wallet=(action != "restore"))
         if action == "check":
             self.print_result(products, "CHECK_ONLY")
             return
