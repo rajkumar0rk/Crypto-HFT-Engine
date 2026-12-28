@@ -1,5 +1,8 @@
 name: Read-only Demo execution diagnostics
 on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/demo-execution-diagnostics.yml']
   workflow_dispatch:
 permissions:
   contents: read
