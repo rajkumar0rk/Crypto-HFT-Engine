@@ -39,17 +39,26 @@ cleanup() {
   if [[ "$rc" != 0 && "$stopped" = 1 && "$activation_started" = 0 ]]; then
     set +e
     echo "LEVERAGE50_PRE_ACTIVATION_FAILURE_ROLLBACK=START"
+    rollback_ok=1
     if [[ -f "$live_state" ]]; then
-      systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-restore-live-$run" \
+      if systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-restore-live-$run" \
         --property="EnvironmentFile=$live_env" --property=NoNewPrivileges=yes \
-        /usr/bin/python3 "$tmp/set-leverage-50.py" --mode live --action restore --state-file "$live_state"
-      echo "LEVERAGE50_LIVE_RESTORE_RC=$?"
+        /usr/bin/python3 "$tmp/set-leverage-50.py" --mode live --action restore --state-file "$live_state"; then
+        echo "LEVERAGE50_LIVE_RESTORE=PASS"
+      else
+        echo "LEVERAGE50_LIVE_RESTORE=FAIL"
+        rollback_ok=0
+      fi
     fi
     if [[ -f "$demo_state" ]]; then
-      systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-restore-demo-$run" \
+      if systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-restore-demo-$run" \
         --property="EnvironmentFile=$demo_env" --property=NoNewPrivileges=yes \
-        /usr/bin/python3 "$tmp/set-leverage-50.py" --mode demo --action restore --state-file "$demo_state"
-      echo "LEVERAGE50_DEMO_RESTORE_RC=$?"
+        /usr/bin/python3 "$tmp/set-leverage-50.py" --mode demo --action restore --state-file "$demo_state"; then
+        echo "LEVERAGE50_DEMO_RESTORE=PASS"
+      else
+        echo "LEVERAGE50_DEMO_RESTORE=FAIL"
+        rollback_ok=0
+      fi
     fi
     if [[ -d "$backup" ]]; then
       [[ -f "$backup/live-btc-execution" ]] && install -m 0755 "$backup/live-btc-execution" "$live_bin"
@@ -58,10 +67,14 @@ cleanup() {
       [[ -f "$backup/crypto-hft-engine" ]] && install -m 0755 "$backup/crypto-hft-engine" "$collector_bin"
       [[ -f "$backup/live-btc.env" ]] && install -m 0600 "$backup/live-btc.env" "$live_env"
     fi
-    if [[ "$collector_was_active" = 1 ]]; then systemctl --user start "$collector_unit"; fi
-    if [[ "$demo_was_active" = 1 ]]; then systemctl --user start "$demo_unit"; fi
-    if [[ "$live_was_active" = 1 ]]; then systemctl --user start "$live_unit"; fi
-    echo "LEVERAGE50_PRE_ACTIVATION_ROLLBACK_FINISHED"
+    if [[ "$rollback_ok" = 1 ]]; then
+      if [[ "$collector_was_active" = 1 ]]; then systemctl --user start "$collector_unit"; fi
+      if [[ "$demo_was_active" = 1 ]]; then systemctl --user start "$demo_unit"; fi
+      if [[ "$live_was_active" = 1 ]]; then systemctl --user start "$live_unit"; fi
+      echo "LEVERAGE50_PRE_ACTIVATION_ROLLBACK_FINISHED"
+    else
+      echo "LEVERAGE50_ROLLBACK_NOT_VERIFIED; OWNERS_LEFT_STOPPED" >&2
+    fi
     set -e
   fi
   rm -f "$archive"
@@ -76,6 +89,7 @@ test -f "$live_env" && test -f "$demo_env"
 test -x "$HOME/.local/share/crypto-hft-engine/bin/demo-market-monitor"
 
 mkdir -m 0700 -p "$backup"
+chmod 0700 "$backup"
 tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
 test "$(cat "$tmp/COMMIT")" = "$commit"
 (cd "$tmp" && sha256sum -c SHA256SUMS)
