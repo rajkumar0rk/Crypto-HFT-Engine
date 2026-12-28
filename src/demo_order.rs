@@ -4,7 +4,6 @@ use crate::{Quote,leadlag::{Asset,Signal,MAX_AGE_NS},leadlag_execution::{Intent,
 use serde_json::{Value,json};
 const SCALE:i128=1_000_000;
 pub const SHARED_CAPITAL_MICRO:i64=100_000_000;
-pub const DEMO_LEVERAGE:u32=50;
 // Single-owner admission budget. Reserve before issuing either asset's intent.
 // An unresolved intent retains its reservation until confirmed terminal and
 // reconciled. Never infer a release from a timeout or a failed HTTP response.
@@ -50,7 +49,7 @@ impl SignalPriceSource{
 }
 impl Product{
     pub fn prepare(self,i:&Intent,d:DemoQuote,now:u64,available_micro:i64)->Option<Prepared>{
-        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true,true,true,LOTS,SHARED_CAPITAL_MICRO,DEMO_LEVERAGE)
+        self.prepare_reference(i,d.quote,d.mark_micro,d.mark_at,now,available_micro,true,true,true,LOTS,SHARED_CAPITAL_MICRO,10)
     }
     /// Build a bounded IOC directly from the accepted production signal.
     /// A fresh Demo BBO/mark is optional, not a separate permission. In its
@@ -65,7 +64,7 @@ impl Product{
                 (d.quote,d.mark_micro,d.mark_at,SignalPriceSource::DemoBbo),
             _=>{let q=s.delta;let midpoint=q.bid+(q.ask-q.bid)/2;(q,midpoint,q.exchange_ns,SignalPriceSource::ProductionSignalBbo)}
         };
-        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false,true,true,LOTS,SHARED_CAPITAL_MICRO,DEMO_LEVERAGE)?;
+        let mut p=self.prepare_reference(i,q,reference,at,now,available_micro,false,true,true,LOTS,SHARED_CAPITAL_MICRO,10)?;
         p.valid_until_ns=p.valid_until_ns.min(s.binance.exchange_ns.min(s.delta.exchange_ns).saturating_add(MAX_AGE_NS));
         if p.valid_until_ns<=now{return None}
         Some((p,source))
@@ -86,7 +85,7 @@ impl Product{
         let freshness_invalid=validate_freshness&&(
             q.received_ns>now||now.saturating_sub(q.exchange_ns)>MAX_AGE_NS||
             reference_at>now||now.saturating_sub(reference_at)>MAX_AGE_NS);
-        if !(1..=50).contains(&leverage)||self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>lots||
+        if !(1..=10).contains(&leverage)||self.id==0||i.product_id!=self.id||tick<=0||!id_ok(&i.id)||i.size<=0||i.size>lots||
            q.bid<=0||q.ask<q.bid||q.exchange_ns>q.received_ns||freshness_invalid||
            reference_micro<=0||
            self.maintenance_ppm==0||self.maintenance_ppm>=100_000||self.fee_gst_ppm>100_000{return None}
