@@ -97,22 +97,25 @@ for f in live-btc-execution demo-execution demo-preflight crypto-hft-engine set-
   test -s "$tmp/$f"
 done
 
-unit_active() { systemctl --user is-active --quiet "$1"; }
 unit_pid() { systemctl --user show "$1" -p MainPID --value; }
-[[ "$(unit_pid "$live_unit")" =~ ^[1-9][0-9]*$ ]] && live_was_active=1
-[[ "$(unit_pid "$demo_unit")" =~ ^[1-9][0-9]*$ ]] && demo_was_active=1
-[[ "$(unit_pid "$collector_unit")" =~ ^[1-9][0-9]*$ ]] && collector_was_active=1
-test "$live_was_active" = 1 && test "$demo_was_active" = 1 && test "$collector_was_active" = 1
-unit_active "$worker_unit"
-unit_active "$dashboard_unit"
-unit_active "$monitor_unit"
-
 live_pid="$(unit_pid "$live_unit")"
 demo_pid="$(unit_pid "$demo_unit")"
 collector_pid="$(unit_pid "$collector_unit")"
 worker_pid="$(unit_pid "$worker_unit")"
 dashboard_pid="$(unit_pid "$dashboard_unit")"
 monitor_pid="$(unit_pid "$monitor_unit")"
+
+[[ "$live_pid" =~ ^[1-9][0-9]*$ ]] || { echo "REQUIRED_UNIT_NOT_RUNNING=$live_unit"; exit 1; }
+[[ "$demo_pid" =~ ^[1-9][0-9]*$ ]] || { echo "REQUIRED_UNIT_NOT_RUNNING=$demo_unit"; exit 1; }
+[[ "$collector_pid" =~ ^[1-9][0-9]*$ ]] || { echo "REQUIRED_UNIT_NOT_RUNNING=$collector_unit"; exit 1; }
+live_was_active=1
+demo_was_active=1
+collector_was_active=1
+
+# Worker, dashboard and read-only Demo market monitor are not part of this
+# migration. Record their state and require that their PIDs remain unchanged;
+# do not fail merely because an optional/background service is stopped.
+echo "PRESERVED_BACKGROUND_UNITS worker_pid=$worker_pid dashboard_pid=$dashboard_pid market_monitor_pid=$monitor_pid"
 
 python3 - "$root/public/live-btc.json" "$root/data/demo-execution-status.json" \
   "$root/data/demo-public-market.json" "$root/public/status.json" "$live_pid" "$demo_pid" <<'PY'
