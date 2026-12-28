@@ -9,7 +9,7 @@ use std::path::Path;
 pub struct PaperEvidence{pub terms:Option<Terms>,pub funding:Option<Funding>,pub mark:Option<Mark>}
 #[derive(Clone,Copy)]
 pub struct DemoEvidence{
-    pub product:Product,pub quote:DemoQuote,pub account_verified:bool,pub leverage_50x_verified:bool,
+    pub product:Product,pub quote:DemoQuote,pub account_verified:bool,pub isolated_10x:bool,
     pub position_lots:i32,pub available_micro:i64,pub snapshot_ns:u64,pub protection_verified:bool,
 }
 pub struct Runtime{
@@ -73,7 +73,7 @@ impl Runtime{
     }
     pub(crate) fn prepare_bounded(&mut self,a:Asset,e:DemoEvidence,now:u64,id:&str,dir:&Path,deadline:u64,min_budget:u64)->std::io::Result<Option<Prepared>>{
         let i=idx(a);
-        if !e.account_verified||!e.leverage_50x_verified||e.product.asset!=a||e.product.id!=self.demo[i].product_id||
+        if !e.account_verified||!e.isolated_10x||e.product.asset!=a||e.product.id!=self.demo[i].product_id||
             e.snapshot_ns>now||now-e.snapshot_ns>MAX_AGE_NS||e.position_lots!=self.demo[i].owned||
             (e.position_lots!=0&&!e.protection_verified){return Ok(None)}
         let Some((_,action))=self.candidate(a,now)else{return Ok(None)};
@@ -108,7 +108,7 @@ impl Runtime{
     }
     pub fn reconcile_mock(&mut self,a:Asset,e:DemoEvidence,now:u64,o:Option<&OrderEvidence>)->Outcome{
         let i=idx(a);
-        if !e.account_verified||!e.leverage_50x_verified||e.product.asset!=a||e.product.id!=self.demo[i].product_id||
+        if !e.account_verified||!e.isolated_10x||e.product.asset!=a||e.product.id!=self.demo[i].product_id||
             e.snapshot_ns>now||now-e.snapshot_ns>MAX_AGE_NS{return Outcome::Wait}
         let result=self.demo[i].reconcile(o,e.position_lots,e.protection_verified);
         if result==Outcome::Reconciled&&self.demo[i].owned==0&&self.demo[i].pending.is_none(){
@@ -125,7 +125,7 @@ impl Runtime{
     fn evidence(t:u64)->PaperEvidence{PaperEvidence{terms:Some(Terms{at:t,taker_gst_ppm:590,maintenance_ppm:5000,initial_ppm:100000,max_notional_micro:1_000_000_000}),
         funding:Some(Funding{at:t,due:3600*T,interval:3600*T,rate_ppm:100}),mark:Some(Mark{at:t,price:50_000_000_000})}}
     fn demo(t:u64,position_lots:i32)->DemoEvidence{DemoEvidence{product:Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590},
-        quote:DemoQuote{quote:q(50_000_000_000,50_001_000_000,t),mark_micro:50_000_000_000,mark_at:t},account_verified:true,leverage_50x_verified:true,
+        quote:DemoQuote{quote:q(50_000_000_000,50_001_000_000,t),mark_micro:50_000_000_000,mark_at:t},account_verified:true,isolated_10x:true,
         position_lots,available_micro:100_000_000,snapshot_ns:t,protection_verified:position_lots!=0}}
     #[test]fn raw_ingestion_routes_both_assets_and_invalidates_gaps(){
         let mut r=Runtime::new(12,13).unwrap();
