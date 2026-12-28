@@ -48,6 +48,10 @@ class Delta:
             self.key = os.environ["DELTA_DEMO_API_KEY"]
             self.secret = os.environ["DELTA_DEMO_API_SECRET"].encode()
             self.account = int(os.environ["EXPECTED_DELTA_ACCOUNT_ID"])
+            main_account = int(os.environ["EXPECTED_DELTA_MAIN_ACCOUNT_ID"])
+            other_account = int(os.environ["EXPECTED_DELTA_OTHER_ACCOUNT_ID"])
+            if min(self.account, main_account, other_account) <= 0 or len({self.account, main_account, other_account}) != 3:
+                raise RuntimeError("Demo account isolation identity collision")
             self.symbols = (("BTCUSD", Decimal("0.001")), ("ETHUSD", Decimal("0.01")))
         if not self.key or not self.secret or self.account <= 0:
             raise RuntimeError("account credentials or identity unavailable")
