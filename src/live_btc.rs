@@ -505,7 +505,7 @@ pub fn plan_config_diagnostic(
     let mut prepared=p.prepare_live_btc_config(&intent,s,now,available.min(c.capital_micro),c.capital_micro,c.leverage,c.lots)
         .ok_or("product_margin_or_initial_stop_rejected")?;
     if !reduce_only{
-        // Keep the proposed $1 planned risk budget independent of the 10x
+        // Keep the proposed $1 planned risk budget independent of the configured leverage
         // liquidation buffer. This is an estimate, never a guaranteed stop fill.
         let tick=p.tick_micro as i128;
         let limit=prepared.limit_micro as i128;
