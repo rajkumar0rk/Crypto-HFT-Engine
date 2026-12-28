@@ -4,6 +4,7 @@ use crate::{Quote,Side,leadlag::{Action,Asset,Signal,MAX_AGE_NS}};
 use serde::{Deserialize,Serialize};
 const SEC:u64=1_000_000_000;
 const CAPITAL:i128=10_000_000;
+pub const PAPER_LEVERAGE:u32=50;
 const LOT_DEPTH:i64=100_000_000;
 #[derive(Clone,Copy,Debug)]
 pub struct Terms{pub at:u64,pub taker_gst_ppm:u32,pub maintenance_ppm:u32,pub initial_ppm:u32,pub max_notional_micro:i64}
@@ -122,7 +123,7 @@ impl Lane{
         let t=t?;let _=m?;let f=funding.filter(|f|valid_funding(*f,now))?;
         let side=match action{Action::OpenLong=>Side::Long,Action::OpenShort=>Side::Short,_=>return None};
         let entry=fill(delta?,side,now)?;
-        let n=notional(asset,entry);let margin=(n+9)/10;let entry_fee=fee(asset,entry,t.taker_gst_ppm);
+        let n=notional(asset,entry);let lev=PAPER_LEVERAGE as i128;let margin=(n+lev-1)/lev;let entry_fee=fee(asset,entry,t.taker_gst_ppm);
         if n>t.max_notional_micro as i128||margin+entry_fee>CAPITAL||self.cash_micro?<margin+entry_fee{return None}
         self.position=Some(Position{side,entry,at:now,margin,fee:entry_fee,funding:0,funding_complete:true,due:f.due,interval:f.interval,pending_exit:false,
             entry_signal_key:signal_key,entry_signal_ns:signal_ns});

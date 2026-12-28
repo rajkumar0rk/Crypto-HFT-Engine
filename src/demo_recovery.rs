@@ -244,12 +244,12 @@ impl Reader{
         if changed{ready[i]=false;self.startup_ready.set(ready);return Err("Demo product terms changed".into())}
         if !ready[i]{
             let l=transport.request(Method::GET,&format!("/v2/products/{}/orders/leverage",p.id),"","").await.map_err(|_|"startup_writer_leverage_request_failed")?;
-            if read_leverage(&l,p.id)?!=10.0{return Err("Demo leverage changed".into())}
+            if read_leverage(&l,p.id)?!=50.0{return Err("Demo leverage changed".into())}
             // The two async lane tasks may have updated the other cell
             // while this lane awaited leverage; merge only our own slot.
             products=self.products.get();ready=self.startup_ready.get();
             products[i]=Some(p);ready[i]=true;self.products.set(products);self.startup_ready.set(ready);
-            crate::demo_diagnostics::emit("product_lane_initialized",json!({"asset":symbol,"product_id":p.id,"leverage":10}));
+            crate::demo_diagnostics::emit("product_lane_initialized",json!({"asset":symbol,"product_id":p.id,"leverage":50}));
         }
         Ok((demo_trading_status(v),begin))
     }
@@ -336,17 +336,17 @@ impl Reader{
                 if self.position(a).await.map_err(|_|"position_final_failed")?!=actual{return Err("position_changed_during_snapshot".into())}
                 Ok::<_,Box<dyn std::error::Error>>((actual,protection))
             })?;
-        let ten=read_leverage(&l,p.id).map_err(|_|"leverage_evidence_invalid")?==10.0;
-        Ok((actual,protection,ten))
+        let fifty=read_leverage(&l,p.id).map_err(|_|"leverage_evidence_invalid")?==50.0;
+        Ok((actual,protection,fifty))
     }
     pub(crate) async fn snapshot(&self,a:Asset)->R<(i32,bool,bool,u64)>{
         let begin=crate::journal::utc_ns()?;
-        let (isolated,(actual,protected,ten))=tokio::try_join!(
+        let (isolated,(actual,protected,fifty))=tokio::try_join!(
             async{self.preferences().await.map_err(|_|"isolated_profile_failed".into())},
             self.position_snapshot(a))?;
         let end=crate::journal::utc_ns()?;
         check_snapshot_age(begin,end)?;
-        Ok((actual,protected,isolated&&ten,end))
+        Ok((actual,protected,isolated&&fifty,end))
     }
     async fn risk_pair(&self,ids:[u64;2],mq:&str,oq:&str)->R<([Value;2],[Value;2])>{
         let (m,o)=tokio::try_join!(
@@ -390,7 +390,7 @@ impl Reader{
             async{self.preferences().await.map_err(|_|"isolated_profile_failed")},
             async{self.transport.request(Method::GET,&lp[0],"","").await.map_err(|_|"leverage_request_failed")},
             async{self.transport.request(Method::GET,&lp[1],"","").await.map_err(|_|"leverage_request_failed")})?;
-        let verified=[isolated&&read_leverage(&l0,self.ids[0])?==10.0,isolated&&read_leverage(&l1,self.ids[1])?==10.0];
+        let verified=[isolated&&read_leverage(&l0,self.ids[0])?==50.0,isolated&&read_leverage(&l1,self.ids[1])?==50.0];
         if !verified.iter().all(|v|*v){return Err("account_configuration_not_verified".into())}
         check_snapshot_age(begin,crate::journal::utc_ns()?)?;
         Ok((verified,begin))
@@ -460,7 +460,7 @@ impl Reader{
             let ready=isolated&&d.observe_recovery(a,actual,protected,observed,crate::journal::utc_ns()?)?;
             rows.push(json!({"asset":if i==0{"BTC"}else{"ETH"},"owned_lots":d.runtime().demo[i].owned,
                 "actual_lots":actual,"pending":d.runtime().demo[i].pending.is_some(),"halted":d.runtime().demo[i].halted,
-                "protection_verified":if actual==0{None}else{Some(protected)},"isolated_10x_verified":isolated,
+                "protection_verified":if actual==0{None}else{Some(protected)},"isolated_50x_verified":isolated,
                 "reconciliation":outcome,"recovery_verified":ready}));
         }
         let w=self.transport.request(Method::GET,"/v2/wallet/balances","","").await?;

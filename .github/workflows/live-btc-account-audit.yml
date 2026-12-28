@@ -110,7 +110,7 @@ jobs:
               assert int(p["id"])==int(t["user_id"])==account
               assert p["margin_mode"]=="isolated" and t["default_auto_topup"] is False
               l=read("/v2/products/"+str(pid)+"/orders/leverage")["result"]
-              assert int(l["product_id"])==pid and dec(l["leverage"])==10
+              assert int(l["product_id"])==pid and dec(l["leverage"])==50
           check("ACCOUNT_ISOLATION_AND_LEVERAGE",identity)
           def flat():
               p=read("/v2/positions",{"product_id":pid})["result"]

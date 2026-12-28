@@ -483,7 +483,7 @@ pub(crate) async fn reconcile_cached(t:&Testnet,account:u64,product:Product,i:&I
     let (e,oid,diagnostics,receipts)=receipt_result?;
     let isolated=isolated_result?;let l=leverage_result?;let (actual,margined,orders)=risk_result?;let w=wallet_result?;
     if !isolated{return Err("account profile margin mode not verified".into())}
-    if read_leverage(&l,product.id)?!=10.0{return Err("Demo leverage changed".into())}
+    if read_leverage(&l,product.id)?!=50.0{return Err("Demo leverage changed".into())}
     let expected=i.before+if i.side==Direction::Buy{e.filled}else{-e.filled};
     if actual!=expected{return Err("real-time position does not match terminal order and fills".into())}
     let protected=protection(&margined,&orders,product,account,actual)?;
@@ -567,7 +567,7 @@ mod end_to_end {
         funding:Some(Funding{at:t,due:T+3600_000_000_000,interval:3600_000_000_000,rate_ppm:100}),
         mark:Some(Mark{at:t,price:base(a)})}}
     fn demo(a:Asset,t:u64,owned:i32)->DemoEvidence{DemoEvidence{product:product(a),quote:DemoQuote{quote:q(base(a),t),mark_micro:base(a),mark_at:t},account_verified:true,
-        isolated_10x:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
+        leverage_50x_verified:true,position_lots:owned,available_micro:100_000_000,snapshot_ns:t,protection_verified:owned!=0}}
     struct Temp(PathBuf);
     impl Temp{fn new()->Self{static NEXT:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);let seq=NEXT.fetch_add(1,std::sync::atomic::Ordering::Relaxed);let p=std::env::temp_dir().join(format!("hft-e2e-{}-{}-{seq}",std::process::id(),crate::journal::utc_ns().unwrap()));fs::create_dir(&p).unwrap();#[cfg(unix)]fs::set_permissions(&p,fs::Permissions::from_mode(0o700)).unwrap();Self(p)}}
     impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}

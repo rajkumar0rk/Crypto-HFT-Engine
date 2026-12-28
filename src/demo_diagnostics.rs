@@ -103,7 +103,7 @@ pub fn reason(message:&str)->&'static str{
         "missing Demo tick"=>"missing_demo_tick",
         "invalid maintenance margin"=>"invalid_maintenance_margin",
         "invalid commission rate"=>"invalid_commission_rate",
-        "10x Demo leverage not verified"=>"10x_demo_leverage_not_verified",
+        "50x Demo leverage not verified"=>"50x_demo_leverage_not_verified",
         "leverage product identity mismatch"=>"leverage_product_identity_mismatch",
         "invalid leverage response"=>"invalid_leverage_response",
         "Demo reader/writer identity mismatch"=>"demo_reader_writer_identity_mismatch",

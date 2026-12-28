@@ -59,7 +59,7 @@ impl Shadow{
     }
     pub fn report(&self)->Value{
         json!({"mode":"counterfactual_demo_bbo_paper","execution_model":"direct_signal_payload_v3","started_ns":self.state.started_ns,"verification_delay_ms":VERIFY_NS/1_000_000,
-            "fill_delay_ms":self.delays.map(|d|fill_delay(d)/1_000_000),"fill_delay_source":self.delays.map(|d|if d.is_some(){"measured_submit_p50_proxy"}else{"500ms_initial_assumption"}),"fees_include_modeled_gst":true,"funding_verified":false,"capital_usd":100,"lots":5,"leverage":10,
+            "fill_delay_ms":self.delays.map(|d|fill_delay(d)/1_000_000),"fill_delay_source":self.delays.map(|d|if d.is_some(){"measured_submit_p50_proxy"}else{"500ms_initial_assumption"}),"fees_include_modeled_gst":true,"funding_verified":false,"capital_usd":100,"lots":5,"leverage":50,
             "assets":ASSETS.map(|a|{let l=self.state.lanes[if a==Asset::Btc{0}else{1}];json!({"asset":if a==Asset::Btc{"BTC"}else{"ETH"},"signals":l.signals,"rejected":l.rejected,"entries":l.entries,"closed":l.closed,"wins_before_funding":l.wins,
                 "gross_micro":l.gross_micro,"fees_micro":l.fees_micro,"pnl_before_funding_micro":l.before_funding_micro,"position":l.position,"attempt_pending":l.attempt.is_some(),"simulated_stop_exits":l.stop_exits})})})
     }

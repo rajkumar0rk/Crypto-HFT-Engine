@@ -24,7 +24,7 @@ pub const CAPITAL_MICRO:i64=10_000_000;
 pub const LOTS:i32=1;
 // Shared receipt and risk validators currently support at most five lots.
 pub const MAX_LIVE_LOTS:i32=crate::leadlag_execution::LOTS;
-pub const LEVERAGE:u32=10;
+pub const LEVERAGE:u32=50;
 // Live BTC-only thresholds: 0.1667% entry and 0.041675% exit.
 // Exit uses the quarter-ppm denominator in the evaluator below.
 pub const LIVE_ENTRY_GAP_PPM:i128=1667;
@@ -52,7 +52,7 @@ impl Default for LiveConfig {
 impl LiveConfig {
     pub fn valid(self)->bool{
         (1_000_000..=1_000_000_000).contains(&self.capital_micro)&&
-        (1..=10).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
+        (1..=50).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
         self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
     }
     pub fn from_env()->R<Self>{
@@ -505,7 +505,7 @@ pub fn plan_config_diagnostic(
     let mut prepared=p.prepare_live_btc_config(&intent,s,now,available.min(c.capital_micro),c.capital_micro,c.leverage,c.lots)
         .ok_or("product_margin_or_initial_stop_rejected")?;
     if !reduce_only{
-        // Keep the proposed $1 planned risk budget independent of the 10x
+        // Keep the proposed $1 planned risk budget independent of the configured leverage
         // liquidation buffer. This is an estimate, never a guaranteed stop fill.
         let tick=p.tick_micro as i128;
         let limit=prepared.limit_micro as i128;
@@ -540,7 +540,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(read(&[]).unwrap(),LiveConfig::default());
         let c=read(&[("HFT_LIVE_CAPITAL_USD","20.50"),("HFT_LIVE_LEVERAGE","5"),("HFT_LIVE_ENTRY_GAP","150"),("HFT_LIVE_EXIT_GAP","30"),("HFT_LIVE_DAILY_LOSS_USD","2")]).unwrap();
         assert_eq!((c.capital_micro,c.leverage,c.lots,c.daily_loss_micro),(20_500_000,5,LOTS,2_000_000));
-        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
+        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","51"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
     }
     #[test]fn configurable_lots_budget_and_reduce_only_size(){
         let t=1_000_000_000;let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1};
@@ -548,9 +548,9 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let c=LiveConfig{capital_micro:50_000_000,lots:5,..LiveConfig::default()};
         let s=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let a=plan_config(p,s,t,50_000_000,0,false,"multi",c).unwrap();assert_eq!(a.intent.size,5);
-        assert!(a.reserve_micro>25_000_000);
+        assert!(a.reserve_micro>5_000_000&&a.reserve_micro<10_000_000); // 50x margin plus modeled entry fees
         let low_available=plan_config(p,s,t,10_000_000,0,false,"multi",c).unwrap();
-        assert!(low_available.reserve_micro>10_000_000); // availability no longer gates Live admission
+        assert_eq!(low_available.reserve_micro,a.reserve_micro); // availability no longer gates Live admission
         let s=Signal::new(Asset::Btc,q,q,t).unwrap();
         for owned in [-3,2]{let a=plan_config(p,s,t,0,owned,false,"exit",c).unwrap();assert_eq!(a.intent.size,owned.abs());assert!(a.intent.reduce_only);assert_eq!(a.body["time_in_force"],"ioc");
             #[cfg(feature="live-orders")]assert!(submission_shape_config(&a,t,c));
@@ -606,7 +606,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert!(verify_flat(&ok(json!([])),&ok(json!([])),42).is_ok());
         assert!(verify_flat(&ok(json!([{"user_id":42,"size":1}])),&ok(json!([])),42).is_err());
         assert!(verify_flat(&ok(json!([])),&ok(json!([{"id":1}])),42).is_err());
-        assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"10"})),12).is_ok());
+        assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"50"})),12).is_ok());
         assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"100"})),12).is_err());
     }
     #[test]fn asymmetric_ioc_limit_bands_are_inclusive_and_fail_closed(){
