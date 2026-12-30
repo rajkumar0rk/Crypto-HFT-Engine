@@ -17,9 +17,9 @@ dashboard_unit=crypto-hft-engine-dashboard.service
 live_env="$HOME/.config/crypto-hft-engine/live-btc.env"
 live_bin="$root/bin/live-btc-execution"
 collector_bin="$root/bin/crypto-hft-engine"
-archive="$HOME/.hft-leverage-50-$run.tar.gz"
-tmp="$(mktemp -d "$HOME/.hft-leverage-50-XXXXXX")"
-backup="$root/backups/leverage-50-live-paper-$run"
+archive="$HOME/.hft-leverage-10-$run.tar.gz"
+tmp="$(mktemp -d "$HOME/.hft-leverage-10-XXXXXX")"
+backup="$root/backups/leverage-10-live-paper-$run"
 live_state="$backup/live-leverage-before.json"
 paper_before="$tmp/paper-before-owner-snapshot.json"
 stopped=0
@@ -35,9 +35,9 @@ cleanup() {
     echo "LIVE_PAPER_PRE_ACTIVATION_ROLLBACK=START"
     rollback_ok=1
     if [[ -f "$live_state" ]]; then
-      if systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-restore-live-$run" \
+      if systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev10-restore-live-$run" \
         --property="EnvironmentFile=$live_env" --property=NoNewPrivileges=yes \
-        /usr/bin/python3 "$tmp/set-leverage-50.py" --mode live --action restore --state-file "$live_state"; then
+        /usr/bin/python3 "$tmp/set-leverage-10.py" --mode live --action restore --state-file "$live_state"; then
         echo "LIVE_LEVERAGE_RESTORE=PASS"
       else
         echo "LIVE_LEVERAGE_RESTORE=FAIL"
@@ -73,7 +73,7 @@ chmod 0700 "$backup"
 tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$tmp"
 test "$(cat "$tmp/COMMIT")" = "$commit"
 (cd "$tmp" && sha256sum -c SHA256SUMS)
-for f in live-btc-execution crypto-hft-engine set-leverage-50.py; do
+for f in live-btc-execution crypto-hft-engine set-leverage-10.py; do
   test -s "$tmp/$f"
 done
 
@@ -130,9 +130,9 @@ print("PAPER_STATE=authoritative_fresh_ready")
 PY
 
 # Authenticated GET-only check of the production account before stopping owners.
-systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-check-live-$run" \
+systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev10-check-live-$run" \
   --property="EnvironmentFile=$live_env" --property=NoNewPrivileges=yes \
-  /usr/bin/python3 "$tmp/set-leverage-50.py" --mode live --action check
+  /usr/bin/python3 "$tmp/set-leverage-10.py" --mode live --action check
 
 # Retain the exact pre-migration production and collector binaries plus Live env.
 cp -a "$live_bin" "$backup/live-btc-execution"
@@ -147,9 +147,9 @@ test "$(systemctl --user is-active "$live_unit" 2>/dev/null || true)" != active
 test "$(systemctl --user is-active "$collector_unit" 2>/dev/null || true)" != active
 
 # Recheck flatness after the owners stop, then set Live BTCUSD leverage only.
-systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-apply-live-$run" \
+systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev10-apply-live-$run" \
   --property="EnvironmentFile=$live_env" --property=NoNewPrivileges=yes \
-  /usr/bin/python3 "$tmp/set-leverage-50.py" --mode live --action apply --state-file "$live_state"
+  /usr/bin/python3 "$tmp/set-leverage-10.py" --mode live --action apply --state-file "$live_state"
 
 # Persist only the Live leverage setting; preserve every other environment value.
 python3 - "$live_env" <<'PY'
@@ -159,9 +159,9 @@ lines=p.read_text().splitlines()
 out=[];seen=False
 for line in lines:
     if line.startswith("HFT_LIVE_LEVERAGE="):
-        if not seen: out.append("HFT_LIVE_LEVERAGE=50");seen=True
+        if not seen: out.append("HFT_LIVE_LEVERAGE=10");seen=True
     else: out.append(line)
-if not seen: out.append("HFT_LIVE_LEVERAGE=50")
+if not seen: out.append("HFT_LIVE_LEVERAGE=10")
 fd,tmp=tempfile.mkstemp(prefix=".live-btc-env-",dir=str(p.parent))
 try:
     with os.fdopen(fd,"w") as f:
@@ -193,7 +193,7 @@ age=time.time()*1000-float(s["updated_ms"])
 assert s.get("state")=="running" and 0<=age<10000
 p=s["native_leadlag"]["paper_shadow"]
 assert p.get("authoritative") is True and p.get("journal_failed") is False
-assert p.get("orders_enabled") is False and p.get("leverage")==50,p.get("leverage")
+assert p.get("orders_enabled") is False and p.get("leverage")==10,p.get("leverage")
 rows={x["asset"]:x for x in p["assets"]}
 assert set(rows)=={"BTC","ETH"}
 for asset,prior in old["assets"].items():
@@ -202,27 +202,28 @@ for asset,prior in old["assets"].items():
     before_pos=prior.get("position");after_pos=cur.get("position")
     if before_pos is not None and after_pos is not None and cur["entries"]==prior["entries"]:
         assert before_pos["side"]==after_pos["side"] and before_pos["entry"]==after_pos["entry"],asset
+        assert before_pos["margin"]==after_pos["margin"],asset
     elif before_pos is not None and after_pos is None:
         assert cur["closed"]>prior["closed"],asset
-print("PAPER_50X_AND_LEDGER_CONTINUITY=PASS")
+print("PAPER_10X_AND_LEDGER_CONTINUITY=PASS")
 PY
   then paper_ok=1;break;fi
   sleep 1
 done
 test "$paper_ok" = 1
 
-# Verify the restarted Live owner reports 50x and has completed recovery checks.
+# Verify the restarted Live owner reports 10x and has completed recovery checks.
 live_ok=0
 for n in $(seq 1 90); do
   if python3 - "$root/public/live-btc.json" <<'PY'
 import json,sys,time
 s=json.load(open(sys.argv[1]));age=time.time()*1000-float(s["updated_ms"])
 assert s.get("mode")=="live_btc_execution" and 0<=age<10000
-assert s.get("leverage")==50 and s.get("account_preflight_verified") is True
+assert s.get("leverage")==10 and s.get("account_preflight_verified") is True
 assert s.get("orders_enabled") is True and s.get("pending") is False
 assert s.get("integrity_halted") is False and s.get("daily_loss_halted") is False
 assert s.get("restart_recovery_verified") is True and s.get("restart_recovery_checks",0)>=3
-print("LIVE_50X_CONFIG_MIGRATION_AND_STARTUP=PASS")
+print("LIVE_10X_CONFIG_MIGRATION_AND_STARTUP=PASS")
 PY
   then live_ok=1;break;fi
   sleep 1
@@ -230,9 +231,9 @@ done
 test "$live_ok" = 1
 
 # Final GET-only verification. No Demo credentials or account endpoints are used.
-systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-final-live-$run" \
+systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev10-final-live-$run" \
   --property="EnvironmentFile=$live_env" --property=NoNewPrivileges=yes \
-  /usr/bin/python3 "$tmp/set-leverage-50.py" --mode live --action verify
+  /usr/bin/python3 "$tmp/set-leverage-10.py" --mode live --action verify
 
 systemctl --user is-active --quiet "$collector_unit"
 systemctl --user is-active --quiet "$live_unit"
@@ -241,13 +242,15 @@ test "$dashboard_pid" = "$(unit_pid "$dashboard_unit")"
 test "$collector_pid" != "$(unit_pid "$collector_unit")"
 test "$live_pid" != "$(unit_pid "$live_unit")"
 
-printf '%s\n' "$commit" > "$root/LEVERAGE_50_COMMIT.tmp"
-mv -f "$root/LEVERAGE_50_COMMIT.tmp" "$root/LEVERAGE_50_COMMIT"
-echo "LEVERAGE_50_LIVE_AND_PAPER_ACTIVATED=YES"
-echo "LIVE_PRODUCTION_BTCUSD=50X"
-echo "NATIVE_PAPER_BTC_ETH_NEW_ENTRIES=50X"
+printf '%s\n' "$commit" > "$root/LEVERAGE_10_COMMIT.tmp"
+mv -f "$root/LEVERAGE_10_COMMIT.tmp" "$root/LEVERAGE_10_COMMIT"
+echo "LEVERAGE_10_LIVE_AND_PAPER_ACTIVATED=YES"
+echo "LIVE_PRODUCTION_BTCUSD=10X"
+echo "LIVE_IOC_BUY_AND_SELL_BOUNDS=MINUS_0.10_TO_PLUS_0.10_PERCENT"
+echo "NATIVE_PAPER_BTC_ETH_NEW_ENTRIES=10X"
 echo "PAPER_EXISTING_POSITION_MARGIN_PRESERVED=YES"
 echo "DEMO_ACCOUNT_AND_SERVICE=UNCHANGED"
-echo "SIGNAL_GAPS_AND_LIVE_IOC_LIMITS_CHANGED=NO"
+echo "SIGNAL_GAPS_UNCHANGED=YES"
+echo "LIVE_IOC_LIMITS=SYMMETRIC_PLUS_MINUS_0.10_PERCENT=YES"
 echo "NO_ORDER_SUBMISSION_OR_CANCELLATION_BY_MIGRATION=YES"
 echo "BACKUP=$backup"

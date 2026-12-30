@@ -1,16 +1,14 @@
-name: Activate 50x on Live BTC and native Paper BTC ETH (Demo excluded)
+name: Activate 10x on Live BTC and native Paper BTC ETH (Demo excluded)
 on:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/activate-leverage-50-all.yml'
+      - '.github/workflows/activate-leverage-10-live-paper.yml'
       - 'src/live_btc.rs'
-      - 'src/live_btc_owner.rs'
-      - 'src/leadlag.rs'
       - 'src/leadlag_paper.rs'
-      - 'src/leadlag_native_paper.rs'
-      - 'deploy/vps/activate-leverage-50-all.sh'
-      - 'deploy/vps/set-leverage-50.py'
+      - 'deploy/vps/activate-leverage-10-all.sh'
+      - 'deploy/vps/set-leverage-10.py'
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -23,29 +21,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88.0
-      - name: Test Live and Paper; keep Demo defaults at 10x with shared Live validation
+      - name: Test Live and Paper; keep Demo account and execution paths separate
         run: |
           set -euo pipefail
           cargo test
           cargo test --features testnet-execution
           cargo test --features live-orders
-          python3 -m py_compile deploy/vps/set-leverage-50.py
-          bash -n deploy/vps/activate-leverage-50-all.sh
+          python3 -m py_compile deploy/vps/set-leverage-10.py
+          bash -n deploy/vps/activate-leverage-10-all.sh
       - name: Build only production Live and native Paper owners
         run: |
           set -euo pipefail
           cargo build --release --features live-orders --bin live-btc-execution
           cargo build --release --bin crypto-hft-engine
-      - name: Package only Live, Paper collector and account-only verifier
+      - name: Package only Live, Paper collector and Live-only leverage verifier
         run: |
           set -euo pipefail
           mkdir -m 0700 package
           install -m 0755 target/release/live-btc-execution package/live-btc-execution
           install -m 0755 target/release/crypto-hft-engine package/crypto-hft-engine
-          install -m 0600 deploy/vps/set-leverage-50.py package/set-leverage-50.py
+          install -m 0600 deploy/vps/set-leverage-10.py package/set-leverage-10.py
           printf '%s\n' "$GITHUB_SHA" > package/COMMIT
-          (cd package && sha256sum live-btc-execution crypto-hft-engine set-leverage-50.py COMMIT > SHA256SUMS)
-          tar -czf leverage-50-live-paper.tar.gz -C package .
+          (cd package && sha256sum live-btc-execution crypto-hft-engine set-leverage-10.py COMMIT > SHA256SUMS)
+          tar -czf leverage-10-live-paper.tar.gz -C package .
       - name: Guarded Live and Paper migration on delta-demo-trading
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
@@ -66,5 +64,5 @@ jobs:
           ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
-          scp "${opts[@]}" leverage-50-live-paper.tar.gz "$VPS_USER@$VPS_HOST:.hft-leverage-50-$GITHUB_RUN_ID.tar.gz"
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/activate-leverage-50-all.sh
+          scp "${opts[@]}" leverage-10-live-paper.tar.gz "$VPS_USER@$VPS_HOST:.hft-leverage-10-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/activate-leverage-10-all.sh

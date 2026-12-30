@@ -24,22 +24,20 @@ pub const CAPITAL_MICRO:i64=10_000_000;
 pub const LOTS:i32=1;
 // Shared receipt and risk validators currently support at most five lots.
 pub const MAX_LIVE_LOTS:i32=crate::leadlag_execution::LOTS;
-pub const LEVERAGE:u32=50;
+pub const LEVERAGE:u32=10;
 // Live BTC-only thresholds: 0.1667% entry and 0.041675% exit.
 // Exit uses the quarter-ppm denominator in the evaluator below.
 pub const LIVE_ENTRY_GAP_PPM:i128=1667;
 pub const LIVE_EXIT_GAP_QUARTER_PPM:i128=1667;
-/// BTC IOC asymmetric price allowances, measured from the accepted Delta execution-side BBO.
-/// BUY accepts the signal ask and better prices down to 0.10% lower; its exchange limit caps
-/// the adverse side at 0.05% higher. Better-than-band prices remain valid price improvement.
+/// BTC IOC price allowances are symmetric around the accepted Delta execution-side BBO.
+/// BUY is bounded from ask -0.10% through ask +0.10%; SELL from bid -0.10% through bid +0.10%.
+/// Better-than-band actual fills remain possible as price improvement under the limit order.
 pub const LIVE_IOC_BUY_FAVOURABLE_PPM:u32=1_000;
-pub const LIVE_IOC_BUY_ADVERSE_PPM:u32=500;
-/// SELL accepts the signal bid and better prices up to 0.10% higher; its exchange limit caps
-/// the adverse side at 0.05% lower. Better-than-band prices remain valid price improvement.
-pub const LIVE_IOC_SELL_ADVERSE_PPM:u32=500;
+pub const LIVE_IOC_BUY_ADVERSE_PPM:u32=1_000;
+pub const LIVE_IOC_SELL_ADVERSE_PPM:u32=1_000;
 pub const LIVE_IOC_SELL_FAVOURABLE_PPM:u32=1_000;
-/// `Prepared.price_cap_ppm` stores the adverse-side limit protection (0.05%).
-pub const LIVE_IOC_PRICE_CAP_PPM:u32=500;
+/// `Prepared.price_cap_ppm` stores the maximum adverse-side limit protection (0.10%).
+pub const LIVE_IOC_PRICE_CAP_PPM:u32=1_000;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
@@ -52,7 +50,7 @@ impl Default for LiveConfig {
 impl LiveConfig {
     pub fn valid(self)->bool{
         (1_000_000..=1_000_000_000).contains(&self.capital_micro)&&
-        (1..=50).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
+        (1..=10).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
         self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
     }
     pub fn from_env()->R<Self>{
@@ -90,8 +88,8 @@ fn result(v:&Value)->R<&Value>{if v["success"]!=true{return Err("unsuccessful re
 fn complete(v:&Value)->bool{match v.get("meta").and_then(|v|v.get("after")){None|Some(Value::Null)=>true,Some(Value::String(s))=>s.is_empty(),_=>false}}
 fn rows(v:&Value)->R<&Vec<Value>>{if !complete(v){return Err("incomplete account response".into())}result(v)?.as_array().ok_or_else(||"invalid account response".into())}
 fn positive_fixed(v:&Value,d:u32)->Option<i64>{crate::fixed(v.as_str()?,d).filter(|p|*p>0)}
-/// Check the complete asymmetric IOC limit-price band against the accepted Delta BBO.
-/// BUY: ask -0.10% through ask +0.05%. SELL: bid -0.05% through bid +0.10%.
+/// Check the complete symmetric ±0.10% IOC limit-price band against the accepted Delta BBO.
+/// BUY is measured from the Delta ask; SELL is measured from the Delta bid.
 fn within_ioc_limit_band(side:Direction,limit:i128,bid:i128,ask:i128)->bool{
     if limit<=0||bid<=0||ask<bid{return false}
     let scale=1_000_000i128;
@@ -107,7 +105,7 @@ fn within_ioc_limit_band(side:Direction,limit:i128,bid:i128,ask:i128)->bool{
         }
     }
 }
-/// Convert a Live BTC intent into a marketable limit IOC with asymmetric allowances.
+/// Convert a Live BTC intent into a marketable limit IOC with symmetric ±0.10% allowances.
 /// The submitted limit must sit inside the requested side-specific band and remain marketable.
 /// As with any exchange limit order, BUY fills may be better (lower) than the lower band edge,
 /// and SELL fills may be better (higher) than the upper band edge; the limit protects the
@@ -540,7 +538,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(read(&[]).unwrap(),LiveConfig::default());
         let c=read(&[("HFT_LIVE_CAPITAL_USD","20.50"),("HFT_LIVE_LEVERAGE","5"),("HFT_LIVE_ENTRY_GAP","150"),("HFT_LIVE_EXIT_GAP","30"),("HFT_LIVE_DAILY_LOSS_USD","2")]).unwrap();
         assert_eq!((c.capital_micro,c.leverage,c.lots,c.daily_loss_micro),(20_500_000,5,LOTS,2_000_000));
-        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","51"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
+        for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
     }
     #[test]fn configurable_lots_budget_and_reduce_only_size(){
         let t=1_000_000_000;let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1};
@@ -548,7 +546,7 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let c=LiveConfig{capital_micro:50_000_000,lots:5,..LiveConfig::default()};
         let s=Signal::new(Asset::Btc,crate::Quote{bid:q.bid+150_000_000,ask:q.ask+150_000_000,..q},q,t).unwrap();
         let a=plan_config(p,s,t,50_000_000,0,false,"multi",c).unwrap();assert_eq!(a.intent.size,5);
-        assert!(a.reserve_micro>5_000_000&&a.reserve_micro<10_000_000); // 50x margin plus modeled entry fees
+        assert!(a.reserve_micro>25_000_000&&a.reserve_micro<30_000_000); // 10x margin plus modeled entry fees
         let low_available=plan_config(p,s,t,10_000_000,0,false,"multi",c).unwrap();
         assert_eq!(low_available.reserve_micro,a.reserve_micro); // availability no longer gates Live admission
         let s=Signal::new(Asset::Btc,q,q,t).unwrap();
@@ -606,10 +604,10 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert!(verify_flat(&ok(json!([])),&ok(json!([])),42).is_ok());
         assert!(verify_flat(&ok(json!([{"user_id":42,"size":1}])),&ok(json!([])),42).is_err());
         assert!(verify_flat(&ok(json!([])),&ok(json!([{"id":1}])),42).is_err());
-        assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"50"})),12).is_ok());
-        assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"100"})),12).is_err());
+        assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"10"})),12).is_ok());
+        assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"50"})),12).is_err());
     }
-    #[test]fn asymmetric_ioc_limit_bands_are_inclusive_and_fail_closed(){
+    #[test]fn symmetric_ioc_limit_bands_are_inclusive_and_fail_closed(){
         let scale=1_000_000i128;
         let bid=50_000_000_000i128;
         let ask=50_001_000_000i128;
@@ -647,18 +645,18 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
             assert!(order.limit_micro>0);
             #[cfg(feature="live-orders")]assert!(submission_shape_config(order,t,config));
         }
-        // A buy must cross the current ask, but cannot pay more than the 5 bp adverse cap.
+        // A buy must cross the current ask, but cannot pay more than the 10 bp adverse cap.
         assert_eq!(buy.intent.side,Direction::Buy);
         assert!(!buy.intent.reduce_only);
         assert!(buy.limit_micro>=q.ask);
-        assert!((buy.limit_micro as i128)<=q.ask as i128*10_005/10_000);
-        // A sell must cross the current bid, while staying within the 5 bp adverse cap.
+        assert!((buy.limit_micro as i128)<=q.ask as i128*10_010/10_000);
+        // A sell must cross the current bid, while staying within the 10 bp adverse cap.
         assert_eq!(sell.intent.side,Direction::Sell);
         assert!(!sell.intent.reduce_only);
         assert!(sell.limit_micro<=q.bid);
-        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_995+9_999)/10_000));
-        assert_eq!(buy.limit_micro,50_026_000_000); // $50,001 ask +0.05%, rounded down to $0.10 tick.
-        assert_eq!(sell.limit_micro,49_975_000_000); // $50,000 bid -0.05%, rounded up to $0.10 tick.
+        assert!((sell.limit_micro as i128)>=((q.bid as i128*9_990+9_999)/10_000));
+        assert_eq!(buy.limit_micro,50_051_000_000); // $50,001 ask +0.10%, rounded down to $0.10 tick.
+        assert_eq!(sell.limit_micro,49_950_000_000); // $50,000 bid -0.10%, rounded up to $0.10 tick.
         assert_eq!(close_long.intent.side,Direction::Sell);
         assert!(close_long.intent.reduce_only);
         assert_eq!(close_long.body["reduce_only"],true);
@@ -711,8 +709,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(snapshot["delta_quote"]["ask_size_raw"],delta.ask_size);
         assert_eq!(snapshot["execution_reference_price_micro"],delta.ask);
         assert_eq!(snapshot["executable_top_of_book_size_raw"],delta.ask_size);
-        assert_eq!(snapshot["limit_offset_from_reference_ppm"],500);
-        assert_eq!(snapshot["adverse_offset_ppm"],500);
+        assert_eq!(snapshot["limit_offset_from_reference_ppm"],1_000);
+        assert_eq!(snapshot["adverse_offset_ppm"],1_000);
         assert_eq!(snapshot["max_adverse_limit_ppm"],LIVE_IOC_PRICE_CAP_PPM);
         assert_eq!(snapshot["limit_marketable_on_captured_bbo"],true);
         assert_eq!(snapshot["phase"],"signal_admission");
@@ -724,8 +722,8 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let short_snapshot=ioc_price_snapshot(short_signal,&short_prepared,p.tick_micro,"signal_admission",t+25);
         assert_eq!(short_prepared.intent.side,Direction::Sell);
         assert_eq!(short_snapshot["execution_reference_price_micro"],delta.bid);
-        assert_eq!(short_snapshot["limit_offset_from_reference_ppm"],-500);
-        assert_eq!(short_snapshot["adverse_offset_ppm"],500);
+        assert_eq!(short_snapshot["limit_offset_from_reference_ppm"],-1_000);
+        assert_eq!(short_snapshot["adverse_offset_ppm"],1_000);
         assert_eq!(short_snapshot["max_adverse_limit_ppm"],LIVE_IOC_PRICE_CAP_PPM);
         assert_eq!(short_snapshot["limit_marketable_on_captured_bbo"],true);
     }
