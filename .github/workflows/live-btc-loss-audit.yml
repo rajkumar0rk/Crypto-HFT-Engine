@@ -109,6 +109,20 @@ jobs:
                   "live_signal_event_ready","live_signal_event_sequence_gap","live_signal_event_queue_pending",
                   "live_signal_event_sequence","live_signal_event_head_sequence","last_signal_ns","last_signal_diagnostic")
               print("LIVE_READINESS_FIELDS",json.dumps({k:snap.get(k) for k in gate_keys},separators=(",",":"),default=str),flush=True)
+              proc_env={}
+              try:
+                  proc_env=dict(item.split("=",1) for item in Path("/proc/"+sys.argv[2]+"/environ").read_bytes().decode().split("\0") if "=" in item)
+              except Exception as e:
+                  proc_env={"read_error":type(e).__name__}
+              env_file={}
+              for entry in Path.home().joinpath(".config/crypto-hft-engine/live-btc.env").read_text().splitlines():
+                  if entry.startswith(("HFT_LIVE_LEVERAGE=","HFT_LIVE_WRITE=","HFT_LIVE_CAPITAL_USD=","HFT_LIVE_LOTS=","HFT_LIVE_DAILY_LOSS_USD=")):
+                      k,v=entry.split("=",1);env_file[k]=v.strip().strip('"').strip("'")
+              print("LIVE_CONFIG_PROVENANCE",json.dumps({
+                  "runtime_pid":sys.argv[2],"runtime_env_leverage":proc_env.get("HFT_LIVE_LEVERAGE"),
+                  "runtime_env_write":proc_env.get("HFT_LIVE_WRITE"),"live_env_file":env_file,
+                  "status_leverage":snap.get("leverage"),"status_updated_ms":snap.get("updated_ms")
+              },separators=(",",":"),default=str),flush=True)
           except Exception: pass
           def api(path,params=None,public=False):
               pairs=list((params or {}).items()); out=[]
@@ -497,7 +511,7 @@ jobs:
           systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-loss-audit-$1" \
             --property="EnvironmentFile=$envfile" \
             --property=NoNewPrivileges=yes \
-            /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py" "$root"
+            /usr/bin/env HFT_LIVE_WRITE=NO /usr/bin/python3 "$tmp/audit.py" "$root" "$before_pid"
           echo "ACTIVE_USER_SERVICES_BEGIN"
           systemctl --user list-units --type=service --state=running --no-legend --plain || true
           echo "ACTIVE_USER_SERVICES_END"
