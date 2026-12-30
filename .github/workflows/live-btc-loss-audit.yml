@@ -102,6 +102,13 @@ jobs:
               print("DASHBOARD",json.dumps({k:snap.get(k) for k in ("actual_entries","actual_closed","actual_net_micro","owned_lots","pending","deferred_accounting","stop_verified")},separators=(",",":")),flush=True)
               safe={k:v for k,v in snap.items() if not any(x in k.lower() for x in ("secret","token","credential","signature","api_key","api_secret"))}
               print("LIVE_RUNTIME_STATUS",json.dumps(safe,separators=(",",":"),default=str)[:14000],flush=True)
+    gate_keys=("state","updated_ms","orders_enabled","account_preflight_verified","signal_fresh",
+        "signal_gap_recovery_required","signal_gap_recovery_checks","integrity_halted","daily_loss_halted",
+        "owned_lots","pending","deferred_accounting","post_submission_in_flight",
+        "intent_persistence_in_flight","post_verification_in_flight",
+        "live_signal_event_ready","live_signal_event_sequence_gap","live_signal_event_queue_pending",
+        "live_signal_event_sequence","live_signal_event_head_sequence","last_signal_ns","last_signal_diagnostic")
+    print("LIVE_READINESS_FIELDS",json.dumps({k:snap.get(k) for k in gate_keys},separators=(",",":"),default=str),flush=True)
           except Exception: pass
           def api(path,params=None,public=False):
               pairs=list((params or {}).items()); out=[]
