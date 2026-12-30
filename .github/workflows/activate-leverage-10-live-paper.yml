@@ -41,7 +41,7 @@ jobs:
           install -m 0755 target/release/live-btc-execution package/live-btc-execution
           install -m 0755 target/release/crypto-hft-engine package/crypto-hft-engine
           install -m 0600 deploy/vps/set-leverage-10.py package/set-leverage-10.py
-          printf '%s\\n' "$GITHUB_SHA" > package/COMMIT
+          printf '%s\n' "$GITHUB_SHA" > package/COMMIT
           (cd package && sha256sum live-btc-execution crypto-hft-engine set-leverage-10.py COMMIT > SHA256SUMS)
           tar -czf leverage-10-live-paper.tar.gz -C package .
       - name: Guarded Live and Paper migration on delta-demo-trading
@@ -56,8 +56,8 @@ jobs:
           umask 077
           d=$(mktemp -d)
           trap 'rm -rf "$d"' EXIT
-          printf '%s\\n' "$VPS_SSH_KEY" | tr -d '\\r' > "$d/key"
-          printf '%s\\n' "$VPS_KNOWN_HOSTS" | tr -d '\\r' > "$d/known_hosts"
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
           [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
