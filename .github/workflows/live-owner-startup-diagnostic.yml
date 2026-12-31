@@ -155,5 +155,19 @@ jobs:
           for name,why in failures[:12]: print("LIVE_JOURNAL_STRUCTURAL_FAILURE="+name+":"+why)
           PY
           echo "LIVE_JOURNAL_STRUCTURAL_AUDIT_END"
+          echo "LIVE_JOURNAL_EXCEPTION_RECORDS_BEGIN"
+          python3 - "$root/data/live-btc/orders" <<'PY'
+          import json,pathlib,sys
+          d=pathlib.Path(sys.argv[1])
+          for n in (1,2,3,33,34,35,36,1160):
+              p=d/("%020d.state.json"%n)
+              if not p.is_file(): continue
+              x=json.loads(p.read_text()); c=x.get("config") or {}
+              fields=("seq","account","pid","epoch_ns","owned","entries","closed","pending","entry","exit_legs","deferred","posted_net_e8","integrity_halted","day_halted","signal_gap_recovery_required","signal_gap_recovery_checks")
+              safe={k:x.get(k) for k in fields}
+              safe["config"]=c
+              print("LIVE_JOURNAL_RECORD="+json.dumps(safe,sort_keys=True,separators=(",",":")))
+          PY
+          echo "LIVE_JOURNAL_EXCEPTION_RECORDS_END"
           REMOTE
 # Independent read-only diagnostic refresh 2026-12-31T11:04Z
