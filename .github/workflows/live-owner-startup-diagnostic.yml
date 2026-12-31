@@ -48,7 +48,7 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" <<'REMOTE'
           set -u
           root="$HOME/.local/share/crypto-hft-engine"
-          run_id=52952216714
+          run_id=52953599944
           archive="$HOME/.hft-enable-live-owner-$run_id.tar.gz"
           backup="$root/backups/live-owner-enable-10-$run_id"
           echo "LIVE_FINALIZATION_ARTIFACT_STATE_BEGIN"
@@ -191,6 +191,6 @@ jobs:
           PY
           echo "LIVE_JOURNAL_EXCEPTION_RECORDS_END"
           REMOTE
-# Independent read-only diagnostic refresh 2026-12-31T11:10Z with legacy record detail
+# Independent read-only diagnostic refresh after successful Live 10x finalization
 # Independent read-only finalization check 2026-12-31T11:13Z
 # Final independent read-only audit after successful Live activation
