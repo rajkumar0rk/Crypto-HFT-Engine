@@ -48,7 +48,7 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" <<'REMOTE'
           set -u
           root="$HOME/.local/share/crypto-hft-engine"
-          run_id=52951956768
+          run_id=52952216714
           archive="$HOME/.hft-enable-live-owner-$run_id.tar.gz"
           backup="$root/backups/live-owner-enable-10-$run_id"
           echo "LIVE_FINALIZATION_ARTIFACT_STATE_BEGIN"
@@ -93,5 +93,67 @@ jobs:
             echo "LIVE_MAIN_PID_NOT_RUNNING"
           fi
           echo "LIVE_RUNTIME_PROCESS_END"
+          echo "LIVE_STATUS_SNAPSHOT_BEGIN"
+          python3 - "$root/public/live-btc.json" <<'PY'
+          import json,pathlib,sys,time
+          p=pathlib.Path(sys.argv[1])
+          try:
+              d=json.loads(p.read_text()); age=time.time()*1000-float(d.get("updated_ms",0))
+              keys=("state","leverage","orders_enabled","account_preflight_verified","restart_recovery_verified","restart_recovery_checks","owned_lots","pending","integrity_halted","daily_loss_halted","signal_gap_recovery_required","new_entry_audit_gate_open","live_signal_event_ready","live_signal_event_sequence_gap","live_signal_event_queue_pending","entry_gap_pct","exit_gap_pct")
+              print("LIVE_STATUS_PRESENT=YES age_ms="+str(round(age,1)))
+              for k in keys:
+                  if k in d: print("LIVE_STATUS_"+k.upper()+"="+str(d[k]))
+          except Exception as e: print("LIVE_STATUS_READ_ERROR="+type(e).__name__+":"+str(e))
+          PY
+          echo "LIVE_STATUS_SNAPSHOT_END"
+          echo "LIVE_JOURNAL_STRUCTURAL_AUDIT_BEGIN"
+          python3 - "$root/data/live-btc/orders" <<'PY'
+          import json,pathlib,sys
+          d=pathlib.Path(sys.argv[1]); files=sorted(d.glob("*.state.json"))
+          print("LIVE_JOURNAL_FILE_COUNT="+str(len(files)))
+          prior=None; failures=[]
+          for i,p in enumerate(files,1):
+              try: s=json.loads(p.read_text())
+              except Exception as e:
+                  failures.append((p.name,"json_"+type(e).__name__)); continue
+              c=s.get("config") or {}
+              row={"seq":s.get("seq"),"file":p.name,"leverage":c.get("leverage"),
+                   "owned":s.get("owned"),"entries":s.get("entries"),"closed":s.get("closed"),
+                   "pending":s.get("pending") is not None,"deferred":len(s.get("deferred") or []),
+                   "entry":s.get("entry") is not None,"exit_legs":len(s.get("exit_legs") or []),
+                   "posted_net_present":s.get("posted_net_e8") is not None,
+                   "integrity_halted":s.get("integrity_halted"),
+                   "signal_gap_recovery_required":s.get("signal_gap_recovery_required")}
+              issues=[]
+              if s.get("seq")!=i: issues.append("sequence")
+              if p.name!=("%020d.state.json"%i): issues.append("filename")
+              if not (1<=int(c.get("leverage",0) or 0)<=50): issues.append("historical_leverage_range")
+              if abs(int(s.get("owned",0) or 0))>int(c.get("lots",0) or 0): issues.append("owned_lots")
+              if int(s.get("closed",0) or 0)>int(s.get("entries",0) or 0): issues.append("closed_gt_entries")
+              if s.get("recent_signal_decisions") is not None and len(s["recent_signal_decisions"])>128: issues.append("recent_decisions")
+              if len(s.get("deferred") or [])>(int(c.get("lots",0) or 0)+1): issues.append("deferred_len")
+              if len(s.get("exit_legs") or [])>int(c.get("lots",0) or 0): issues.append("exit_legs_len")
+              if int(s.get("entries",0) or 0)-int(s.get("closed",0) or 0)!=(1 if int(s.get("owned",0) or 0)!=0 else 0): issues.append("entry_closed_owned")
+              if prior is not None:
+                  if any(s.get(k)!=prior.get(k) for k in ("account","pid","epoch_ns")): issues.append("identity_changed")
+                  if int(prior.get("entries",0) or 0)>int(s.get("entries",0) or 0): issues.append("entries_decreased")
+                  if int(prior.get("closed",0) or 0)>int(s.get("closed",0) or 0): issues.append("closed_decreased")
+                  if prior.get("config")!=s.get("config"):
+                      def flat(x):
+                          return (x.get("owned")==0 and x.get("pending") is None and not x.get("deferred")
+                                  and x.get("entry") is None and not x.get("exit_legs")
+                                  and x.get("posted_net_e8") is not None and not x.get("integrity_halted")
+                                  and not x.get("signal_gap_recovery_required"))
+                      if not flat(prior) or not flat(s): issues.append("unsafe_config_transition")
+              if issues: failures.append((p.name,",".join(issues)))
+              prior=s
+          if files:
+              last=json.loads(files[-1].read_text())
+              c=last.get("config") or {}
+              print("LIVE_JOURNAL_LAST_SEQ="+str(last.get("seq"))+" leverage="+str(c.get("leverage"))+" owned="+str(last.get("owned"))+" pending="+str(last.get("pending") is not None)+" entries="+str(last.get("entries"))+" closed="+str(last.get("closed")))
+          print("LIVE_JOURNAL_STRUCTURAL_FAILURE_COUNT="+str(len(failures)))
+          for name,why in failures[:12]: print("LIVE_JOURNAL_STRUCTURAL_FAILURE="+name+":"+why)
+          PY
+          echo "LIVE_JOURNAL_STRUCTURAL_AUDIT_END"
           REMOTE
 # Independent read-only diagnostic refresh 2026-12-31T11:04Z
