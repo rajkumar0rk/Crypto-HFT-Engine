@@ -61,14 +61,14 @@ jobs:
             echo "LIVE_OWNER_BINARY_PROVENANCE_END"
             echo "LIVE_OWNER_STATUS_FILE_BEGIN"
             python3 - "$root/public/live-btc.json" <<'PY'
-import json,os,sys,time
-p=sys.argv[1]
-try:
- s=json.load(open(p)); age=time.time()*1000-float(s.get("updated_ms",0))
- print("LIVE_OWNER_STATUS_FIELDS",json.dumps({k:s.get(k) for k in ("state","updated_ms","leverage","capital_micro","lots","orders_enabled","account_preflight_verified","restart_recovery_verified","restart_recovery_checks","verification_failure","owned_lots","pending","integrity_halted","signal_gap_recovery_required")},separators=(",",":")))
- print("LIVE_OWNER_STATUS_AGE_MS",round(age,1))
- print("LIVE_OWNER_STATUS_MTIME",os.stat(p).st_mtime)
-except Exception as e: print("LIVE_OWNER_STATUS_READ_ERROR",type(e).__name__,str(e)[:160])
+          import json,os,sys,time
+          p=sys.argv[1]
+          try:
+           s=json.load(open(p)); age=time.time()*1000-float(s.get("updated_ms",0))
+           print("LIVE_OWNER_STATUS_FIELDS",json.dumps({k:s.get(k) for k in ("state","updated_ms","leverage","capital_micro","lots","orders_enabled","account_preflight_verified","restart_recovery_verified","restart_recovery_checks","verification_failure","owned_lots","pending","integrity_halted","signal_gap_recovery_required")},separators=(",",":")))
+           print("LIVE_OWNER_STATUS_AGE_MS",round(age,1))
+           print("LIVE_OWNER_STATUS_MTIME",os.stat(p).st_mtime)
+          except Exception as e: print("LIVE_OWNER_STATUS_READ_ERROR",type(e).__name__,str(e)[:160])
 PY
             echo "LIVE_OWNER_STATUS_FILE_END"
             echo "LIVE_OWNER_FULL_JOURNAL_BEGIN"
