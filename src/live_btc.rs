@@ -53,6 +53,14 @@ impl LiveConfig {
         (1..=10).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
         self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
     }
+    /// Historical journal records may have been committed when Live supported
+    /// up to 50x. This is only for validating immutable history: environment
+    /// parsing and configuration changes continue to use the strict 10x valid().
+    pub(crate) fn valid_for_journal(self)->bool{
+        (1_000_000..=1_000_000_000).contains(&self.capital_micro)&&
+        (1..=50).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
+        self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
+    }
     pub fn from_env()->R<Self>{
         Self::parse(|k|match std::env::var(k){
             Ok(v)=>Ok(Some(v)),Err(std::env::VarError::NotPresent)=>Ok(None),
