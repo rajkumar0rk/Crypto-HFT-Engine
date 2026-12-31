@@ -155,6 +155,22 @@ jobs:
               print("LIVE_JOURNAL_LAST_SEQ="+str(last.get("seq"))+" leverage="+str(c.get("leverage"))+" owned="+str(last.get("owned"))+" pending="+str(last.get("pending") is not None)+" entries="+str(last.get("entries"))+" closed="+str(last.get("closed")))
           print("LIVE_JOURNAL_STRUCTURAL_FAILURE_COUNT="+str(len(failures)))
           for name,why in failures[:12]: print("LIVE_JOURNAL_STRUCTURAL_FAILURE="+name+":"+why)
+          for n in (1,2,34,35,36):
+              p=d/("%020d.state.json"%n)
+              if not p.is_file(): continue
+              q=json.loads(p.read_text()); c=q.get("config") or {}
+              detail={"seq":q.get("seq"),"config":{k:c.get(k) for k in ("capital_micro","leverage","lots","daily_loss_micro")},
+                  "owned":q.get("owned"),"entries":q.get("entries"),"closed":q.get("closed"),
+                  "pending":q.get("pending") is not None,"deferred":len(q.get("deferred") or []),
+                  "entry":q.get("entry") is not None,"exit_legs":len(q.get("exit_legs") or []),
+                  "posted_net_present":q.get("posted_net_e8") is not None,
+                  "integrity_halted":q.get("integrity_halted"),
+                  "signal_gap_recovery_required":q.get("signal_gap_recovery_required"),
+                  "recent_signal_decisions":len(q.get("recent_signal_decisions") or []),
+                  "ioc_entry_attempts":q.get("ioc_entry_attempts"),
+                  "ioc_entry_side":q.get("ioc_entry_side"),
+                  "ioc_entry_retry_allowed":q.get("ioc_entry_retry_allowed")}
+              print("LIVE_JOURNAL_DETAIL="+json.dumps(detail,separators=(",",":")))
           PY
           echo "LIVE_JOURNAL_STRUCTURAL_AUDIT_END"
           echo "LIVE_JOURNAL_EXCEPTION_RECORDS_BEGIN"
@@ -172,4 +188,4 @@ jobs:
           PY
           echo "LIVE_JOURNAL_EXCEPTION_RECORDS_END"
           REMOTE
-# Independent read-only diagnostic refresh 2026-12-31T11:04Z
+# Independent read-only diagnostic refresh 2026-12-31T11:10Z with legacy record detail
