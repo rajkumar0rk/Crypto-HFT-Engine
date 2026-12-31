@@ -37,7 +37,7 @@ jobs:
           set -u
           unit=crypto-hft-engine-live-btc-execution.service
           echo "LIVE_UNIT_STATUS_BEGIN"
-          systemctl --user show "$unit" -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p Result -p ExecMainCode -p ExecMainStatus -p ExecStart --no-pager || true
+          systemctl --user show "$unit" -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p Result -p ExecMainCode -p ExecMainStatus -p ExecStart -p Environment -p EnvironmentFiles -p DropInPaths -p FragmentPath --no-pager || true
           echo "LIVE_UNIT_STATUS_END"
           echo "LIVE_UNIT_DEFINITION_BEGIN"
           systemctl --user cat "$unit" 2>/dev/null | sed -E 's/(api-key|secret|signature|token)([=: ]+)[^ ]+/\\1\\2[REDACTED]/Ig' || true
@@ -48,7 +48,14 @@ jobs:
           echo "LIVE_RUNTIME_PROCESS_BEGIN"
           pid="$(systemctl --user show "$unit" -p MainPID --value 2>/dev/null || true)"
           if [[ "$pid" =~ ^[1-9][0-9]*$ ]] && [[ -r "/proc/$pid/environ" ]]; then
-            tr '\\0' '\\n' < "/proc/$pid/environ" | grep -E '^(HFT_LIVE_WRITE|HFT_LIVE_LEVERAGE|HFT_LIVE_CAPITAL_USD|HFT_LIVE_LOTS|HFT_LIVE_DAILY_LOSS_USD)=' || true
+            python3 - "$pid" <<'PY'
+          import pathlib,sys
+          fields={b"HFT_LIVE_WRITE",b"HFT_LIVE_LEVERAGE",b"HFT_LIVE_CAPITAL_USD",b"HFT_LIVE_LOTS",b"HFT_LIVE_DAILY_LOSS_USD"}
+          for item in pathlib.Path("/proc",sys.argv[1],"environ").read_bytes().split(b"\\0"):
+              if b"=" in item:
+                  k,v=item.split(b"=",1)
+                  if k in fields: print(k.decode()+"="+v.decode(errors="replace"))
+          PY
             readlink "/proc/$pid/exe" || true
           else
             echo "LIVE_MAIN_PID_NOT_RUNNING"
