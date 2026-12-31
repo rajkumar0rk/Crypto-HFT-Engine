@@ -48,10 +48,16 @@ impl Default for LiveConfig {
     fn default()->Self{Self{capital_micro:CAPITAL_MICRO,leverage:LEVERAGE,lots:LOTS,daily_loss_micro:1_000_000}}
 }
 impl LiveConfig {
-    pub fn valid(self)->bool{
+    // Historical journal snapshots may still contain the previously deployed
+    // 50x configuration. Accept that value only while validating persisted
+    // history; active runtime configuration remains capped at 10x by valid().
+    pub(crate) fn valid_for_journal(self)->bool{
         (1_000_000..=1_000_000_000).contains(&self.capital_micro)&&
-        (1..=10).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
+        (1..=50).contains(&self.leverage)&&(1..=MAX_LIVE_LOTS).contains(&self.lots)&&
         self.daily_loss_micro>0&&self.daily_loss_micro<=self.capital_micro
+    }
+    pub fn valid(self)->bool{
+        self.valid_for_journal()&&(1..=10).contains(&self.leverage)
     }
     pub fn from_env()->R<Self>{
         Self::parse(|k|match std::env::var(k){
@@ -539,6 +545,10 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         let c=read(&[("HFT_LIVE_CAPITAL_USD","20.50"),("HFT_LIVE_LEVERAGE","5"),("HFT_LIVE_ENTRY_GAP","150"),("HFT_LIVE_EXIT_GAP","30"),("HFT_LIVE_DAILY_LOSS_USD","2")]).unwrap();
         assert_eq!((c.capital_micro,c.leverage,c.lots,c.daily_loss_micro),(20_500_000,5,LOTS,2_000_000));
         for (k,v) in [("HFT_LIVE_CAPITAL_USD","NaN"),("HFT_LIVE_LOTS","6"),("HFT_LIVE_LEVERAGE","11"),("HFT_LIVE_MARGIN_MODE","cross"),("HFT_LIVE_DAILY_LOSS_USD","0")]{assert!(read(&[(k,v)]).is_err());}
+        let historical_50x=LiveConfig{leverage:50,..LiveConfig::default()};
+        assert!(historical_50x.valid_for_journal());
+        assert!(!historical_50x.valid());
+        assert!(read(&[("HFT_LIVE_LEVERAGE","50")]).is_err());
     }
     #[test]fn configurable_lots_budget_and_reduce_only_size(){
         let t=1_000_000_000;let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:500_000_000,ask_size:500_000_000,exchange_ns:t,received_ns:t,sequence:1};
