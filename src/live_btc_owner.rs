@@ -457,7 +457,7 @@ impl State{
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
-        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.recent_signal_decisions.len()<=MAX_RECENT_SIGNAL_DECISIONS&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
+        self.config.valid_for_journal()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.recent_signal_decisions.len()<=MAX_RECENT_SIGNAL_DECISIONS&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
         self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
@@ -2840,6 +2840,37 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         s.change_config(c).unwrap();assert_eq!(s.entry_budget(20_000_000),Some(20_000_000));assert_eq!(s.initial_wallet_e8,2_000_000_000);
         s.owned=1;assert!(s.change_config(LiveConfig::default()).is_err());
         s.owned=0;s.posted_net_e8=None;assert!(s.change_config(LiveConfig::default()).is_err());
+    }
+    #[test]fn legacy_50x_journal_migrates_to_strict_10x_without_rewriting_history(){
+        let t=1_775_000_000_000_000_000u64;
+        let dir=std::env::temp_dir().join(format!("live-legacy-50x-{}-{}",std::process::id(),journal::utc_ns().unwrap()));
+        let store=Store::open(&dir).unwrap();
+        let mut legacy=State::new(42,27,2_000_000_000,t).unwrap();
+        legacy.config.leverage=50;
+        assert!(!legacy.config.valid(),"50x must remain invalid for new runtime configuration");
+        assert!(legacy.config.valid_for_journal(),"50x is valid only as legacy journal history");
+        assert!(legacy.valid());
+        store.commit(&mut legacy).unwrap();
+        drop(store);
+
+        let store=Store::open(&dir).unwrap();
+        let mut migrated=store.load().unwrap().unwrap();
+        assert_eq!(migrated.seq,1);
+        assert_eq!(migrated.config.leverage,50);
+        assert!(migrated.can_change_config());
+        migrated.change_config(LiveConfig::default()).unwrap();
+        store.commit(&mut migrated).unwrap();
+        drop(store);
+
+        let store=Store::open(&dir).unwrap();
+        let loaded=store.load().unwrap().unwrap();
+        assert_eq!(loaded.seq,2);
+        assert_eq!(loaded.config.leverage,10);
+        assert_eq!(loaded.entries,0);
+        assert_eq!(loaded.closed,0);
+        assert_eq!(loaded.owned,0);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
     }
     #[test]fn queued_exit_is_durable_across_pending_entry_and_clears_only_when_flat(){
         let t=1_775_000_000_000_000_000u64;
