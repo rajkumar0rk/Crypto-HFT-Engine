@@ -51,7 +51,10 @@ jobs:
           fi
           if [[ "$before_state" == "active" ]]; then
             echo "LIVE_SYSTEMD_DETAILS_BEGIN"
-            systemctl --user show "$unit" -p Type -p ActiveState -p SubState -p Result -p MainPID -p NRestarts -p ExecMainCode -p ExecMainStatus -p ExecMainStartTimestamp -p ActiveEnterTimestamp -p InactiveEnterTimestamp -p StateChangeTimestamp -p ExecStart -p FragmentPath
+            systemctl --user show "$unit" -p Type -p ActiveState -p SubState -p Result -p MainPID -p NRestarts -p ExecMainCode -p ExecMainStatus -p ExecMainStartTimestamp -p ActiveEnterTimestamp -p InactiveEnterTimestamp -p StateChangeTimestamp -p ExecStart -p FragmentPath -p EnvironmentFiles -p UnsetEnvironment -p PassEnvironment
+            echo "LIVE_OWNER_UNIT_CONFIG_BEGIN"
+            systemctl --user cat "$unit" 2>&1 | grep -E '^#|^[[:space:]]*(Type|ExecStart|Restart|RestartSec|EnvironmentFile|UnsetEnvironment|PassEnvironment)=' | sed -E 's/(API_KEY|API_SECRET|SECRET|TOKEN|PASSWORD)=([^ ]+)/\\1=<redacted>/g' || true
+            echo "LIVE_OWNER_UNIT_CONFIG_END"
             live_bin="$root/bin/live-btc-execution"
             echo "LIVE_OWNER_BINARY_PROVENANCE_BEGIN"
             printf 'LIVE_OWNER_DISK_BINARY='; sha256sum "$live_bin" | awk '{print $1}'
