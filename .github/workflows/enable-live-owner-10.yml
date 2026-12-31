@@ -1,0 +1,65 @@
+name: Finalize Live owner 10x activation (Paper kept, Demo excluded)
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/enable-live-owner-10.yml'
+      - 'deploy/vps/enable-live-owner-10.sh'
+      - 'src/bin/live-btc-execution.rs'
+      - 'src/live_btc_owner.rs'
+      - 'src/live_btc.rs'
+      - 'deploy/vps/set-leverage-10.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: hft-live-owner-finalization
+  cancel-in-progress: false
+jobs:
+  build-and-finalize:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Test execution configurations and Live safety gates
+        run: |
+          set -euo pipefail
+          cargo test --all-targets
+          cargo test --all-targets --no-default-features --features testnet-execution
+          cargo test --all-targets --no-default-features --features live-orders
+          python3 -m py_compile deploy/vps/set-leverage-10.py
+          bash -n deploy/vps/enable-live-owner-10.sh
+      - name: Build production Live BTC owner only
+        run: cargo build --release --features live-orders --bin live-btc-execution
+      - name: Package audited Live binary and read-only account verifier
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 package
+          install -m 0755 target/release/live-btc-execution package/live-btc-execution
+          install -m 0600 deploy/vps/set-leverage-10.py package/set-leverage-10.py
+          printf '%s\n' "$GITHUB_SHA" > package/COMMIT
+          (cd package && sha256sum live-btc-execution set-leverage-10.py COMMIT > SHA256SUMS)
+          tar -czf enable-live-owner-10.tar.gz -C package .
+      - name: Guarded Live owner enablement on delta-demo-trading
+        env:
+          VPS_HOST: \${{ secrets.VPS_HOST }}
+          VPS_USER: \${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: \${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: \${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "\${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
+          scp "\${opts[@]}" enable-live-owner-10.tar.gz "$VPS_USER@$VPS_HOST:.hft-enable-live-owner-$GITHUB_RUN_ID.tar.gz"
+          ssh "\${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/enable-live-owner-10.sh
