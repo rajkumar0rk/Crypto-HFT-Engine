@@ -457,7 +457,7 @@ impl State{
             ioc_entry_side:None,ioc_entry_attempts:0,ioc_entry_retry_allowed:false})
     }
     fn valid(&self)->bool{
-        self.config.valid()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.recent_signal_decisions.len()<=MAX_RECENT_SIGNAL_DECISIONS&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
+        self.config.valid_for_journal()&&self.account>0&&self.pid>0&&self.owned.unsigned_abs()<=self.config.lots as u32&&self.closed<=self.entries&&self.recent_signal_decisions.len()<=MAX_RECENT_SIGNAL_DECISIONS&&self.signal_gap_recovery_checks<=3&&(!self.signal_gap_recovery_required||self.signal_gap_recovery_checks<3)&&
         self.ioc_entry_attempts<=MAX_ENTRY_IOC_ATTEMPTS&&(self.ioc_entry_attempts==0)==self.ioc_entry_side.is_none()&&
         (!self.ioc_entry_retry_allowed||self.ioc_entry_attempts>0&&self.ioc_entry_side.is_some())&&
         self.entries-self.closed==u64::from(self.owned!=0)&&self.deferred.len()<=self.config.lots as usize+1&&self.exit_legs.len()<=self.config.lots as usize&&
@@ -2206,6 +2206,27 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn legacy_50x_journal_loads_and_migrates_only_to_valid_10x_runtime_config(){
+        let t=1_775_000_000_000_000_000u64;
+        let dir=std::env::temp_dir().join(format!("live-legacy-50x-journal-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
+        let store=Store::open(&dir).unwrap();
+        let mut legacy=State::new(42,27,1_000_000_000,t).unwrap();
+        legacy.config.leverage=50;
+        assert!(!legacy.config.valid());
+        assert!(legacy.config.valid_for_journal());
+        assert!(legacy.valid());
+        store.commit(&mut legacy).unwrap();
+        let mut restored=store.load().unwrap().unwrap();
+        assert_eq!(restored.config.leverage,50);
+        let target=LiveConfig{leverage:10,..LiveConfig::default()};
+        assert!(restored.can_change_config());
+        restored.change_config(target).unwrap();
+        store.commit(&mut restored).unwrap();
+        let current=store.load().unwrap().unwrap();
+        assert_eq!(current.config.leverage,10);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]fn paper_snapshot_fallback_requires_ready_publisher_and_paper_300ms_freshness(){
         let t=1_775_000_000_000_000_000u64;
         let q=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:1,ask_size:1,
