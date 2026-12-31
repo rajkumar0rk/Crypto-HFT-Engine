@@ -46,10 +46,13 @@ PY
       /usr/bin/python3 "$tmp/set-leverage-10.py" --mode live --action check; then
       systemctl --user stop "$unit"
       install -m 0755 "$backup/live-btc-execution" "$live_bin"
-      install -m 0644 "$backup/live-unit.service" "$unit_file"
-      systemctl --user daemon-reload
-      systemctl --user start "$unit"
-      echo "LIVE_OWNER_FINALIZATION_ROLLBACK=READ_ONLY_RESTORED"
+      cp -a "$backup/live-unit.service" "$unit_file.rollback"
+      mv -f "$unit_file.rollback" "$unit_file"
+      if systemctl --user daemon-reload && systemctl --user start "$unit"; then
+        echo "LIVE_OWNER_FINALIZATION_ROLLBACK=READ_ONLY_RESTORED"
+      else
+        echo "LIVE_OWNER_FINALIZATION_ROLLBACK=FAILED_TO_RESTART_OLD_UNIT" >&2
+      fi
     else
       echo "LIVE_OWNER_FINALIZATION_ROLLBACK=NOT_SAFE; LIVE_OWNER_LEFT_RUNNING_FOR_POSITION_MANAGEMENT" >&2
     fi
@@ -136,8 +139,8 @@ systemd-run --user --wait --pipe --collect --quiet --unit="hft-live-enable-prefl
 # unit is stopped, edited, or restarted by this finalization.
 cp -a "$live_bin" "$backup/live-btc-execution"
 cp -a "$unit_file" "$backup/live-unit.service"
-chmod 0600 "$backup/live-unit.service"
 
+armed=1
 systemctl --user stop "$unit"
 test "$(systemctl --user is-active "$unit" 2>/dev/null || true)" != active
 
@@ -167,7 +170,6 @@ effective="$(systemctl --user show "$unit" -p Environment --value)"
 [[ "$effective" == *"HFT_LIVE_WRITE=YES"* ]]
 ! [[ "$effective" == *"HFT_LIVE_WRITE=NO"* ]]
 
-armed=1
 systemctl --user start "$unit"
 
 # Live owner publishes only after starting the owner path. Wait for account
