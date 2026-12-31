@@ -1204,6 +1204,7 @@ impl RestartRecovery{
 pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // Unit ships with NO. This code path requires explicit live feature and
     // operator configuration; never arm using Demo variables.
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=begin");
     if std::env::var("HFT_LIVE_WRITE").as_deref()!=Ok("YES"){return Err("live write gate closed".into())}
     let account=std::env::var("HFT_LIVE_ACCOUNT_ID")?.parse::<u64>()?;
     let audit_session_ns=journal::utc_ns()?;
@@ -1223,12 +1224,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     let mut live_event_epoch=0u64;let mut live_event_cursor=0u64;let mut live_event_initialized=false;
     let store=std::sync::Arc::new(Store::open(&root.join("data/live-btc/orders"))?);
     let out=root.join("public/live-btc.json");
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=reader_ready");
     let p=reader.identity_product(account).await?;
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=production_identity_verified");
     // Pre-establish the isolated production order pool with a read-only
     // product lookup. This cannot submit, cancel or alter account state.
     if reader.warm_order_connection().await.is_err(){
         eprintln!("LIVE_ORDER_POOL_WARMUP_FAILED");
     }
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=order_pool_warmup_finished");
     // Refresh the dedicated connection every 30 seconds. The keepwarm GET
     // is concurrent and never delays a real order POST.
     let keepwarm_reader=reader.clone();
@@ -1244,7 +1248,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // only; they never prove an order or position transition.
     let private_wake=std::sync::Arc::new(tokio::sync::Notify::new());
     let mut private_ws=crate::live_btc_private::start(account,p.id,private_wake.clone());
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=private_ws_started");
     let loaded=store.load()?;
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=journal_loaded present={}",loaded.is_some());
     let mut recovery=RestartRecovery::new(Instant::now(),loaded.is_some());
     let mut s=if let Some(s)=loaded{if s.account!=account||s.pid!=p.id{return Err("live journal identity mismatch".into())}s}else{
         let (_,available)=reader.preflight(account).await?;
@@ -1298,13 +1304,19 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // A Some(false) pending record is a write-ahead intent for which this
     // process never started the POST. It is safe to retire after a crash.
     if s.discard_unsubmitted(){store.commit_worker(&mut s).await?;}
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=journal_state_ready owned={} pending={} deferred={} config_matches={}",s.owned,s.pending.is_some(),s.deferred.len(),s.config==config);
     if s.config!=config{
+        eprintln!("LIVE_OWNER_STARTUP_STAGE=config_migration_begin");
         if !s.can_change_config(){return Err("configuration change requires flat reconciled state".into())}
         reader.preflight(account).await?;
+        eprintln!("LIVE_OWNER_STARTUP_STAGE=config_migration_preflight_passed");
         cashflow(&reader,&mut s,&store).await?;
+        eprintln!("LIVE_OWNER_STARTUP_STAGE=config_migration_cashflow_passed");
         s.change_config(config)?;store.commit_worker(&mut s).await?;
+        eprintln!("LIVE_OWNER_STARTUP_STAGE=config_migration_committed");
     }
     // No new admission before recovery of any retained pending intent.
+    eprintln!("LIVE_OWNER_STARTUP_STAGE=owner_loop_entering");
     let mut available=None;let mut refreshed=Instant::now()-Duration::from_secs(60);
     let mut last_status=Instant::now()-Duration::from_secs(60);
     let mut last_reconcile=Instant::now()-Duration::from_secs(60);
