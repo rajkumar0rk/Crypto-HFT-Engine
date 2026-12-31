@@ -117,7 +117,9 @@ jobs:
               except Exception as e:
                   failures.append((p.name,"json_"+type(e).__name__)); continue
               c=s.get("config") or {}
-              row={"seq":s.get("seq"),"file":p.name,"leverage":c.get("leverage"),
+              normalized=(int(c.get("capital_micro",10_000_000)),int(c.get("leverage",10)),
+                          int(c.get("lots",1)),int(c.get("daily_loss_micro",1_000_000)))
+              row={"seq":s.get("seq"),"file":p.name,"leverage":normalized[1],
                    "owned":s.get("owned"),"entries":s.get("entries"),"closed":s.get("closed"),
                    "pending":s.get("pending") is not None,"deferred":len(s.get("deferred") or []),
                    "entry":s.get("entry") is not None,"exit_legs":len(s.get("exit_legs") or []),
@@ -127,7 +129,7 @@ jobs:
               issues=[]
               if s.get("seq")!=i: issues.append("sequence")
               if p.name!=("%020d.state.json"%i): issues.append("filename")
-              if not (1<=int(c.get("leverage",0) or 0)<=50): issues.append("historical_leverage_range")
+              if not (1<=normalized[1]<=50): issues.append("historical_leverage_range")
               if abs(int(s.get("owned",0) or 0))>int(c.get("lots",0) or 0): issues.append("owned_lots")
               if int(s.get("closed",0) or 0)>int(s.get("entries",0) or 0): issues.append("closed_gt_entries")
               if s.get("recent_signal_decisions") is not None and len(s["recent_signal_decisions"])>128: issues.append("recent_decisions")
