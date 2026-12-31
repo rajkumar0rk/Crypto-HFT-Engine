@@ -140,7 +140,10 @@ jobs:
                   if any(s.get(k)!=prior.get(k) for k in ("account","pid","epoch_ns")): issues.append("identity_changed")
                   if int(prior.get("entries",0) or 0)>int(s.get("entries",0) or 0): issues.append("entries_decreased")
                   if int(prior.get("closed",0) or 0)>int(s.get("closed",0) or 0): issues.append("closed_decreased")
-                  if prior.get("config")!=s.get("config"):
+                  prior_cfg=prior.get("config") or {}
+                  prior_norm=(int(prior_cfg.get("capital_micro",10_000_000)),int(prior_cfg.get("leverage",10)),
+                              int(prior_cfg.get("lots",1)),int(prior_cfg.get("daily_loss_micro",1_000_000)))
+                  if prior_norm!=normalized:
                       def flat(x):
                           return (x.get("owned")==0 and x.get("pending") is None and not x.get("deferred")
                                   and x.get("entry") is None and not x.get("exit_legs")
