@@ -69,7 +69,7 @@ jobs:
            print("LIVE_OWNER_STATUS_AGE_MS",round(age,1))
            print("LIVE_OWNER_STATUS_MTIME",os.stat(p).st_mtime)
           except Exception as e: print("LIVE_OWNER_STATUS_READ_ERROR",type(e).__name__,str(e)[:160])
-PY
+          PY
             echo "LIVE_OWNER_STATUS_FILE_END"
             echo "LIVE_OWNER_FULL_JOURNAL_BEGIN"
             journalctl --user -u "$unit" -n 160 --no-pager -o short-iso 2>&1 | tail -n 160 || true
