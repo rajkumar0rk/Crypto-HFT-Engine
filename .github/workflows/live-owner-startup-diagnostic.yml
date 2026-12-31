@@ -47,6 +47,26 @@ jobs:
           echo "SSH_REMOTE_HOST_IDENTITY=PASS"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" <<'REMOTE'
           set -u
+          root="$HOME/.local/share/crypto-hft-engine"
+          run_id=52951956768
+          archive="$HOME/.hft-enable-live-owner-$run_id.tar.gz"
+          backup="$root/backups/live-owner-enable-10-$run_id"
+          echo "LIVE_FINALIZATION_ARTIFACT_STATE_BEGIN"
+          for p in "$root/data" "$root/public" "$root/bin/live-btc-execution" "$HOME/.config/crypto-hft-engine/live-btc.env" "$HOME/.config/systemd/user/crypto-hft-engine-live-btc-execution.service" "$archive" "$backup" "$backup/live-btc-execution" "$backup/live-unit.service"; do
+            if [[ -e "$p" ]]; then
+              printf 'PATH_PRESENT %s ' "${p#$HOME/}"
+              stat -c 'type=%F size=%s mode=%a mtime=%Y' "$p" 2>/dev/null || true
+            else
+              printf 'PATH_ABSENT %s\\n' "${p#$HOME/}"
+            fi
+          done
+          if [[ -f "$root/bin/live-btc-execution" ]]; then
+            printf 'LIVE_DISK_BINARY_SHA256='; sha256sum "$root/bin/live-btc-execution" | awk '{print $1}'
+          fi
+          if [[ -f "$backup/live-btc-execution" ]]; then
+            printf 'LIVE_BACKUP_BINARY_SHA256='; sha256sum "$backup/live-btc-execution" | awk '{print $1}'
+          fi
+          echo "LIVE_FINALIZATION_ARTIFACT_STATE_END"
           unit=crypto-hft-engine-live-btc-execution.service
           echo "LIVE_UNIT_STATUS_BEGIN"
           systemctl --user show "$unit" -p Id -p ActiveState -p SubState -p MainPID -p NRestarts -p Result -p ExecMainCode -p ExecMainStatus -p ExecStart -p Environment -p EnvironmentFiles -p DropInPaths -p FragmentPath --no-pager || true
