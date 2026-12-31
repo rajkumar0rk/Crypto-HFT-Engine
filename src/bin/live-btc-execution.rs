@@ -55,5 +55,5 @@ async fn main(){
     let a=std::env::args().collect::<Vec<_>>();
     if a.len()!=2{eprintln!("live-btc-execution ROOT (read-only commissioning)");std::process::exit(2)}
     if rustls::crypto::CryptoProvider::get_default().is_none()&&rustls::crypto::ring::default_provider().install_default().is_err(){std::process::exit(1)}
-    if run(Path::new(&a[1])).await.is_err(){eprintln!("LIVE_BTC_EXECUTION_STOPPED");std::process::exit(1)}
+    if let Err(error)=run(Path::new(&a[1])).await{eprintln!("LIVE_BTC_EXECUTION_STOPPED: {error:?}");std::process::exit(1)}
 }
