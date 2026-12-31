@@ -60,6 +60,7 @@ jobs:
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
           ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          scp_opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
-          scp "${opts[@]}" enable-live-owner-10.tar.gz "$VPS_USER@$VPS_HOST:.hft-enable-live-owner-$GITHUB_RUN_ID.tar.gz"
+          scp "${scp_opts[@]}" enable-live-owner-10.tar.gz "$VPS_USER@$VPS_HOST:.hft-enable-live-owner-$GITHUB_RUN_ID.tar.gz"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/enable-live-owner-10.sh
