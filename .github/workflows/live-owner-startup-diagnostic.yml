@@ -1,4 +1,4 @@
-name: Live owner startup diagnostic (read-only)
+name: Live owner startup diagnostic (read-only) # safe state check after finalization attempt
 on:
   push:
     branches: [main]
