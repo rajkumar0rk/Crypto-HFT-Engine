@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 permissions: {}
 concurrency:
-  group: hft-live-readonly-audit
+  group: hft-live-startup-diagnostic
   cancel-in-progress: false
 jobs:
   diagnose:
