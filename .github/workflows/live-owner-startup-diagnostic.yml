@@ -30,9 +30,21 @@ jobs:
           [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
           [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           ssh-keygen -y -P '' -f "$d/key" >/dev/null
-          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          echo "SSH_PRIVATE_KEY_VALIDATION=PASS"
+          if ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null; then
+            echo "SSH_KNOWN_HOST_MATCH=PASS"
+          else
+            echo "SSH_KNOWN_HOST_MATCH=FAIL"
+            exit 1
+          fi
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
+          if ! remote_host="$(ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'hostname -s')"; then
+            echo "SSH_REMOTE_HOST_QUERY=FAIL"
+            exit 1
+          fi
+          printf 'SSH_REMOTE_HOSTNAME=%s\\n' "$remote_host"
+          [[ "$remote_host" == delta-demo-trading ]]
+          echo "SSH_REMOTE_HOST_IDENTITY=PASS"
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" <<'REMOTE'
           set -u
           unit=crypto-hft-engine-live-btc-execution.service
