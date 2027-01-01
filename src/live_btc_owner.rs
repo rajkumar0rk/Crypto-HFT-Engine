@@ -485,7 +485,8 @@ impl State{
         if self.signal_gap_recovery_checks>=3{self.signal_gap_recovery_required=false;}
         true
     }
-    fn can_change_config(&self)->bool{self.owned==0&&self.pending.is_none()&&self.deferred.is_empty()&&self.entry.is_none()&&self.exit_legs.is_empty()&&self.posted_net_e8.is_some()&&!self.integrity_halted&&!self.signal_gap_recovery_required}
+    fn can_reconcile_config_change(&self)->bool{self.owned==0&&self.pending.is_none()&&self.deferred.is_empty()&&self.entry.is_none()&&self.exit_legs.is_empty()&&!self.integrity_halted&&!self.signal_gap_recovery_required}
+    fn can_change_config(&self)->bool{self.can_reconcile_config_change()&&self.posted_net_e8.is_some()}
     fn change_config(&mut self,c:LiveConfig)->R<()>{
         if !c.valid()||!self.can_change_config(){return Err("configuration change requires a reconciled flat journal".into())}
         self.config=c;
@@ -1299,9 +1300,14 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     // process never started the POST. It is safe to retire after a crash.
     if s.discard_unsubmitted(){store.commit_worker(&mut s).await?;}
     if s.config!=config{
-        if !s.can_change_config(){return Err("configuration change requires flat reconciled state".into())}
+        // A flat journal may still need its authoritative wallet cashflow
+        // reconciled after the last close. Permit that read-only reconciliation
+        // first, but never cross the config boundary while exposure, an intent,
+        // deferred accounting, or an integrity/signal-gap halt remains.
+        if !s.can_reconcile_config_change(){return Err("configuration change requires flat reconciled state".into())}
         reader.preflight(account).await?;
         cashflow(&reader,&mut s,&store).await?;
+        if !s.can_change_config(){return Err("configuration change requires reconciled flat cashflow".into())}
         s.change_config(config)?;store.commit_worker(&mut s).await?;
     }
     // No new admission before recovery of any retained pending intent.
@@ -2861,6 +2867,15 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         s.change_config(c).unwrap();assert_eq!(s.entry_budget(20_000_000),Some(20_000_000));assert_eq!(s.initial_wallet_e8,2_000_000_000);
         s.owned=1;assert!(s.change_config(LiveConfig::default()).is_err());
         s.owned=0;s.posted_net_e8=None;assert!(s.change_config(LiveConfig::default()).is_err());
+    }
+    #[test]fn flat_config_change_can_reconcile_missing_posted_cashflow_first(){
+        let t=1_775_000_000_000_000_000;let mut s=State::new(42,27,2_000_000_000,t).unwrap();
+        s.posted_net_e8=None;
+        assert!(!s.can_change_config());assert!(s.can_reconcile_config_change());
+        let wallet=s.flat_wallet_e8;let posted=wallet-s.initial_wallet_e8;
+        s.flat_cashflow(wallet,posted,t).unwrap();assert!(s.can_change_config());
+        let c=LiveConfig{leverage:50,..LiveConfig::default()};s.change_config(c).unwrap();
+        assert_eq!(s.config.leverage,50);assert_eq!(s.posted_net_e8,Some(posted));
     }
     #[test]fn queued_exit_is_durable_across_pending_entry_and_clears_only_when_flat(){
         let t=1_775_000_000_000_000_000u64;
