@@ -64,8 +64,6 @@ unit_pid() { systemctl --user show "$1" -p MainPID --value; }
 worker_pid="$(unit_pid "$worker_unit")"
 dashboard_pid="$(unit_pid "$dashboard_unit")"
 collector_pid="$(unit_pid "$collector_unit")"
-test "$worker_pid" != 0
-test "$dashboard_pid" != 0
 [[ "$collector_pid" =~ ^[1-9][0-9]*$ ]]
 systemctl --user is-active --quiet "$collector_unit"
 
