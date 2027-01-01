@@ -156,6 +156,7 @@ jobs:
               last=json.loads(files[-1].read_text())
               c=last.get("config") or {}
               print("LIVE_JOURNAL_LAST_SEQ="+str(last.get("seq"))+" leverage="+str(c.get("leverage"))+" owned="+str(last.get("owned"))+" pending="+str(last.get("pending") is not None)+" entries="+str(last.get("entries"))+" closed="+str(last.get("closed")))
+              print("LIVE_JOURNAL_LAST_RECONCILIATION="+json.dumps({"seq":last.get("seq"),"config":c,"owned":last.get("owned"),"pending":last.get("pending"),"deferred":len(last.get("deferred") or []),"entry":last.get("entry"),"exit_legs":last.get("exit_legs"),"posted_net_e8":last.get("posted_net_e8"),"flat_wallet_e8":last.get("flat_wallet_e8"),"integrity_halted":last.get("integrity_halted"),"signal_gap_recovery_required":last.get("signal_gap_recovery_required"),"day_halted":last.get("day_halted")},separators=(",",":")))
           print("LIVE_JOURNAL_STRUCTURAL_FAILURE_COUNT="+str(len(failures)))
           for name,why in failures[:12]: print("LIVE_JOURNAL_STRUCTURAL_FAILURE="+name+":"+why)
           for n in (1,2,34,35,36):
@@ -193,4 +194,4 @@ jobs:
           REMOTE
 # Independent read-only diagnostic refresh after successful Live 10x finalization
 # Independent read-only finalization check 2026-12-31T11:13Z
-# Read-only audit of Live/Paper state after 50x activation verification failure
+# Read-only audit of Live/Paper state after 50x config transition guard failure
