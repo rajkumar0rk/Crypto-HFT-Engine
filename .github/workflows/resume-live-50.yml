@@ -1,0 +1,64 @@
+name: Recover and activate Live BTC 50x after cashflow reconciliation
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/live_btc_owner.rs'
+      - 'deploy/vps/resume-live-leverage-50.sh'
+      - '.github/workflows/resume-live-50.yml'
+permissions:
+  contents: read
+concurrency:
+  group: hft-vps-deployment
+  cancel-in-progress: false
+jobs:
+  test-build-and-resume-live:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Test journal reconciliation and Live execution paths
+        run: |
+          set -euo pipefail
+          cargo test
+          cargo test --features testnet-execution
+          cargo test --features live-orders
+          python3 -m py_compile deploy/vps/set-leverage-50.py
+          bash -n deploy/vps/resume-live-leverage-50.sh
+      - name: Build production Live BTC owner
+        run: |
+          set -euo pipefail
+          cargo build --release --features live-orders --bin live-btc-execution
+      - name: Package Live owner and read-only leverage verifier
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 package
+          install -m 0755 target/release/live-btc-execution package/live-btc-execution
+          install -m 0600 deploy/vps/set-leverage-50.py package/set-leverage-50.py
+          printf '%s\n' "$GITHUB_SHA" > package/COMMIT
+          (cd package && sha256sum live-btc-execution set-leverage-50.py COMMIT > SHA256SUMS)
+          tar -czf live-50-recovery.tar.gz -C package .
+      - name: Guarded Live-only recovery on delta-demo-trading
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          printf '%s\n' "$VPS_SSH_KEY" | tr -d '\r' > "$d/key"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > "$d/known_hosts"
+          [[ "$VPS_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]]
+          [[ "$VPS_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          ssh-keygen -y -P '' -f "$d/key" >/dev/null
+          ssh-keygen -F "$VPS_HOST" -f "$d/known_hosts" >/dev/null
+          opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          scp_opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'test "$(hostname -s)" = delta-demo-trading'
+          scp "${scp_opts[@]}" live-50-recovery.tar.gz "$VPS_USER@$VPS_HOST:.hft-live-50-recovery-$GITHUB_RUN_ID.tar.gz"
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_SHA $GITHUB_RUN_ID" < deploy/vps/resume-live-leverage-50.sh
