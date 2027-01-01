@@ -5,9 +5,6 @@ on:
     paths:
       - '.github/workflows/enable-live-owner-10.yml'
       - 'deploy/vps/enable-live-owner-10.sh'
-      - 'src/bin/live-btc-execution.rs'
-      - 'src/live_btc_owner.rs'
-      - 'src/live_btc.rs'
       - 'deploy/vps/set-leverage-10.py'
   workflow_dispatch:
 permissions:
