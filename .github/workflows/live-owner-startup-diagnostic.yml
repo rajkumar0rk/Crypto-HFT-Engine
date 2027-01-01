@@ -48,9 +48,9 @@ jobs:
           ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" <<'REMOTE'
           set -u
           root="$HOME/.local/share/crypto-hft-engine"
-          run_id=52953599944
-          archive="$HOME/.hft-enable-live-owner-$run_id.tar.gz"
-          backup="$root/backups/live-owner-enable-10-$run_id"
+          run_id=53154641874
+          archive="$HOME/.hft-leverage-50-$run_id.tar.gz"
+          backup="$root/backups/leverage-50-live-paper-$run_id"
           echo "LIVE_FINALIZATION_ARTIFACT_STATE_BEGIN"
           for p in "$root/data" "$root/public" "$root/bin/live-btc-execution" "$HOME/.config/crypto-hft-engine/live-btc.env" "$HOME/.config/systemd/user/crypto-hft-engine-live-btc-execution.service" "$archive" "$backup" "$backup/live-btc-execution" "$backup/live-unit.service"; do
             if [[ -e "$p" ]]; then
@@ -193,4 +193,4 @@ jobs:
           REMOTE
 # Independent read-only diagnostic refresh after successful Live 10x finalization
 # Independent read-only finalization check 2026-12-31T11:13Z
-# Final independent read-only audit after successful Live activation
+# Read-only audit of Live/Paper state after 50x activation verification failure
