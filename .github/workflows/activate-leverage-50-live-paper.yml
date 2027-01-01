@@ -1,13 +1,6 @@
 name: Activate 50x on Live BTC and native Paper BTC ETH (Demo excluded)
+# Manual full migration only. Routine source pushes use the guarded Live-only recovery workflow.
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/activate-leverage-50-live-paper.yml'
-      - 'src/live_btc.rs'
-      - 'src/leadlag_paper.rs'
-      - 'deploy/vps/activate-leverage-50-all.sh'
-      - 'deploy/vps/set-leverage-50.py'
   workflow_dispatch:
 permissions:
   contents: read
