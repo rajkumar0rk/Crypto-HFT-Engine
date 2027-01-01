@@ -3,7 +3,6 @@ on:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/enable-live-owner-10.yml'
       - 'deploy/vps/enable-live-owner-10.sh'
       - 'deploy/vps/set-leverage-10.py'
   workflow_dispatch:
