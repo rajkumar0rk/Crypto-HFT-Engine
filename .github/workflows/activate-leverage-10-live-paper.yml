@@ -3,9 +3,6 @@ on:
   push:
     branches: [main]
     paths:
-      - '.github/workflows/activate-leverage-10-live-paper.yml'
-      - 'src/live_btc.rs'
-      - 'src/leadlag_paper.rs'
       - 'deploy/vps/activate-leverage-10-all.sh'
       - 'deploy/vps/set-leverage-10.py'
   workflow_dispatch:

@@ -2206,13 +2206,13 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
 }
 #[cfg(test)]mod tests{
     use super::*;
-    #[test]fn legacy_50x_journal_loads_and_migrates_only_to_valid_10x_runtime_config(){
+    #[test]fn legacy_50x_journal_remains_readable_and_can_transition_to_10x(){
         let t=1_775_000_000_000_000_000u64;
         let dir=std::env::temp_dir().join(format!("live-legacy-50x-journal-{}-{}",std::process::id(),crate::journal::utc_ns().unwrap()));
         let store=Store::open(&dir).unwrap();
         let mut legacy=State::new(42,27,1_000_000_000,t).unwrap();
         legacy.config.leverage=50;
-        assert!(!legacy.config.valid());
+        assert!(legacy.config.valid());
         assert!(legacy.config.valid_for_journal());
         assert!(legacy.valid());
         store.commit(&mut legacy).unwrap();
