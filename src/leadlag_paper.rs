@@ -4,7 +4,7 @@ use crate::{Quote,Side,leadlag::{Action,Asset,Signal,MAX_AGE_NS}};
 use serde::{Deserialize,Serialize};
 const SEC:u64=1_000_000_000;
 const CAPITAL:i128=10_000_000;
-pub const PAPER_LEVERAGE:u32=10;
+pub const PAPER_LEVERAGE:u32=50;
 const LOT_DEPTH:i64=100_000_000;
 #[derive(Clone,Copy,Debug)]
 pub struct Terms{pub at:u64,pub taker_gst_ppm:u32,pub maintenance_ppm:u32,pub initial_ppm:u32,pub max_notional_micro:i64}
@@ -190,13 +190,13 @@ impl Lane{
         l.step(Asset::Btc,t,Some(s),Some(d),None,Some(funding(t)),Some(Mark{at:t,price:d.bid}));assert_eq!(l.entries,0);
     }
 
-    #[test]fn new_paper_positions_use_ten_x_margin(){
-        assert_eq!(PAPER_LEVERAGE,10);
+    #[test]fn new_paper_positions_use_fifty_x_margin(){
+        assert_eq!(PAPER_LEVERAGE,50);
         let mut lane=Lane::default();
         open(&mut lane,SEC);
         let position=lane.position.unwrap();
         let n=notional(Asset::Btc,position.entry);
-        assert_eq!(position.margin,(n+9)/10);
+        assert_eq!(position.margin,(n+49)/50);
     }
     #[test]fn mark_risk_exit_without_signal(){
         let mut l=Lane::default();open(&mut l,SEC);let t=2*SEC;
