@@ -1070,7 +1070,7 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>
         snapshot["terminal_receipt_observed_ns"]=json!(receipt_observed_ns);
         snapshot["exchange_order_created_at_us"]=json!(receipt.diagnostics.created_us);
         snapshot["exchange_order_updated_at_us"]=json!(receipt.diagnostics.updated_us);
-        snapshot["cancellation_reason"]=json!(receipt.diagnostics.cancellation_reason);
+        snapshot["cancellation_reason"]=json!(receipt.diagnostics.cancellation_reason.clone());
         snapshot["filled_lots"]=json!(receipt.order.filled);
         snapshot["requested_lots"]=json!(receipt.order.size);
         Some(snapshot)
