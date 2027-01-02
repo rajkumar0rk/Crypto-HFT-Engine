@@ -13,7 +13,8 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 3
     steps:
-      - name: Read Live owner unit and startup journal (no exchange calls)
+      - uses: actions/checkout@v4
+      - name: Read Live, Paper and Delta production leverage (read-only)
         env:
           VPS_HOST: ${{ secrets.VPS_HOST }}
           VPS_USER: ${{ secrets.VPS_USER }}
@@ -38,6 +39,8 @@ jobs:
             exit 1
           fi
           opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          scp_opts=(-F /dev/null -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o PasswordAuthentication=no -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$d/known_hosts" -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=15 -o ClearAllForwardings=yes -o ForwardAgent=no)
+          scp "${scp_opts[@]}" deploy/vps/set-leverage-50.py "$VPS_USER@$VPS_HOST:.hft-leverage-50-verify-$GITHUB_RUN_ID.py"
           if ! remote_host="$(ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" 'hostname -s')"; then
             echo "SSH_REMOTE_HOST_QUERY=FAIL"
             exit 1
@@ -45,8 +48,11 @@ jobs:
           printf 'SSH_REMOTE_HOSTNAME=%s\\n' "$remote_host"
           [[ "$remote_host" == delta-demo-trading ]]
           echo "SSH_REMOTE_HOST_IDENTITY=PASS"
-          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" <<'REMOTE'
+          ssh "${opts[@]}" -T -l "$VPS_USER" "$VPS_HOST" "bash -s -- $GITHUB_RUN_ID" <<'REMOTE'
           set -u
+          run_id="$1"
+          leverage_helper="$HOME/.hft-leverage-50-verify-$run_id.py"
+          chmod 0600 "$leverage_helper"
           root="$HOME/.local/share/crypto-hft-engine"
           run_id=53154641874
           archive="$HOME/.hft-leverage-50-$run_id.tar.gz"
@@ -191,7 +197,51 @@ jobs:
               print("LIVE_JOURNAL_RECORD="+json.dumps(safe,sort_keys=True,separators=(",",":")))
           PY
           echo "LIVE_JOURNAL_EXCEPTION_RECORDS_END"
+          echo "LIVE_AND_PAPER_RUNTIME_LEVERAGE_CHECK_BEGIN"
+          python3 - "$root/public/live-btc.json" "$root/public/status.json" "$root/data/live-btc/orders" <<'PY'
+          import json,pathlib,sys,time
+          live_path,paper_path,journal_dir=map(pathlib.Path,sys.argv[1:])
+          live=json.loads(live_path.read_text())
+          live_age=time.time()*1000-float(live.get("updated_ms",0))
+          assert 0<=live_age<10000, "Live status is stale"
+          assert live.get("mode")=="live_btc_execution", "Live status mode mismatch"
+          assert live.get("leverage")==50, "Live runtime status is not 50x"
+          assert live.get("account_preflight_verified") is True, "Live account preflight not verified"
+          print("LIVE_RUNTIME_LEVERAGE=50")
+          print("LIVE_RUNTIME_STATUS_AGE_MS="+str(round(live_age,1)))
+          print("LIVE_RUNTIME_STATE="+str(live.get("state")))
+          print("LIVE_RUNTIME_ORDERS_ENABLED="+str(live.get("orders_enabled")))
+          print("LIVE_RUNTIME_ACCOUNT_PREFLIGHT=PASS")
+          paper=json.loads(paper_path.read_text())
+          paper_age=time.time()*1000-float(paper.get("updated_ms",0))
+          assert 0<=paper_age<10000, "Paper status is stale"
+          assert paper.get("state")=="running", "Paper collector is not running"
+          p=paper["native_leadlag"]["paper_shadow"]
+          assert p.get("authoritative") is True and p.get("journal_failed") is False
+          assert p.get("orders_enabled") is False
+          assert p.get("leverage")==50, "Paper runtime is not 50x"
+          assets={x.get("asset"):x for x in p.get("assets",[])}
+          assert set(assets)=={"BTC","ETH"}
+          print("PAPER_RUNTIME_LEVERAGE=50")
+          print("PAPER_RUNTIME_ASSETS=BTC,ETH")
+          print("PAPER_RUNTIME_LEDGER=AUTHORITATIVE_HEALTHY")
+          files=sorted(journal_dir.glob("*.state.json"))
+          assert files, "Live journal is missing"
+          last=json.loads(files[-1].read_text())
+          assert (last.get("config") or {}).get("leverage")==50, "Live journal config is not 50x"
+          assert last.get("account") and last.get("pid")==27
+          print("LIVE_JOURNAL_CONFIG_LEVERAGE=50")
+          print("LIVE_JOURNAL_SEQUENCE="+str(last.get("seq")))
+          PY
+          echo "DELTA_PRODUCTION_LEVERAGE_READ_ONLY_VERIFY_BEGIN"
+          delta_verify="$(systemd-run --user --wait --pipe --collect --quiet --unit="hft-lev50-readonly-check-$run_id" --property="EnvironmentFile=$HOME/.config/crypto-hft-engine/live-btc.env" --property=NoNewPrivileges=yes /usr/bin/python3 "$leverage_helper" --mode live --action verify)" || { echo "DELTA_PRODUCTION_LEVERAGE_READ_ONLY_VERIFY=FAIL"; exit 1; }
+          printf '%s\n' "$delta_verify"
+          printf '%s' "$delta_verify" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("mode")=="live" and d.get("status")=="READ_ONLY_VERIFY"; p=d.get("products",[]); assert len(p)==1 and p[0].get("symbol")=="BTCUSD" and str(p[0].get("leverage"))=="50"; assert d.get("orders_submitted")==0 and d.get("order_cancellations")==0; print("DELTA_PRODUCTION_BTCUSD_LEVERAGE=50"); print("DELTA_PRODUCTION_ACCOUNT_IDENTITY_MARGIN_MODE=VERIFIED"); print("DELTA_READ_ONLY_NO_ORDER_ACTIVITY=PASS")'
+          echo "DELTA_PRODUCTION_LEVERAGE_READ_ONLY_VERIFY_END"
+          echo "LIVE_AND_PAPER_RUNTIME_LEVERAGE_CHECK_END"
+          rm -f "$leverage_helper"
           REMOTE
+# Live and Paper runtime plus Delta India production read-only 50x verification
 # Independent read-only diagnostic refresh after successful Live 10x finalization
 # Independent read-only finalization check 2026-12-31T11:13Z
 # Read-only audit of Live/Paper state after 50x config transition guard failure
