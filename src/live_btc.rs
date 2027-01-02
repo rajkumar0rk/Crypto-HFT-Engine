@@ -145,14 +145,15 @@ pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Pre
     prepared.body["post_only"]=json!(false);
     Some(prepared)
 }
-pub(crate) fn ioc_price_snapshot(
-    signal:Signal,prepared:&Prepared,tick_micro:i64,phase:&str,captured_at_ns:u64
+pub(crate) fn ioc_signal_snapshot(
+    signal:Signal,side:Direction,requested_lots:i32,limit_micro:i64,tick_micro:i64,
+    phase:&str,captured_at_ns:u64
 )->Value{
     let q=signal.delta;
-    let buy=prepared.intent.side==Direction::Buy;
+    let buy=side==Direction::Buy;
     let reference=if buy{q.ask}else{q.bid};
     let executable_size=if buy{q.ask_size}else{q.bid_size};
-    let scaled_offset=(prepared.limit_micro as i128-reference as i128)*1_000_000i128;
+    let scaled_offset=(limit_micro as i128-reference as i128)*1_000_000i128;
     // Round away from zero so the audit never understates the adverse price allowance.
     let signed_offset_ppm=if reference>0&&scaled_offset>=0{
         (scaled_offset+reference as i128-1)/reference as i128
@@ -167,6 +168,7 @@ pub(crate) fn ioc_price_snapshot(
         "captured_at_ns":captured_at_ns,
         "signal_id":signal.trace_id(),
         "signal_observed_ns":signal.observed_ns,
+        "signal_age_ns":captured_at_ns.saturating_sub(signal.observed_ns),
         "binance_quote":{
             "bid_micro":signal.binance.bid,"ask_micro":signal.binance.ask,
             "bid_price":price(signal.binance.bid),"ask_price":price(signal.binance.ask),
@@ -192,18 +194,28 @@ pub(crate) fn ioc_price_snapshot(
         "execution_reference_price":price(reference),
         "executable_top_of_book_size_raw":executable_size,
         "executable_top_of_book_size":size(executable_size),
-        "requested_lots":prepared.intent.size,
-        "limit_price_micro":prepared.limit_micro,
-        "limit_price":prepared.body.get("limit_price"),
+        "requested_lots":requested_lots,
+        "limit_price_micro":limit_micro,
+        "limit_price":price(limit_micro),
         "limit_offset_from_reference_ppm":signed_offset_ppm,
         "adverse_offset_ppm":adverse_offset_ppm,
         "max_adverse_limit_ppm":LIVE_IOC_PRICE_CAP_PPM,
-        "limit_marketable_on_captured_bbo":if buy{prepared.limit_micro>=q.ask}else{prepared.limit_micro<=q.bid},
+        "limit_marketable_on_captured_bbo":if buy{limit_micro>=q.ask}else{limit_micro<=q.bid},
         "tick_micro":tick_micro,
-        "order_type":prepared.body.get("order_type"),
-        "time_in_force":prepared.body.get("time_in_force"),
-        "post_only":prepared.body.get("post_only")
+        "order_type":"limit_order",
+        "time_in_force":"ioc",
+        "post_only":false
     })
+}
+pub(crate) fn ioc_price_snapshot(
+    signal:Signal,prepared:&Prepared,tick_micro:i64,phase:&str,captured_at_ns:u64
+)->Value{
+    let mut snapshot=ioc_signal_snapshot(signal,prepared.intent.side,prepared.intent.size,
+        prepared.limit_micro,tick_micro,phase,captured_at_ns);
+    snapshot["order_type"]=prepared.body.get("order_type").cloned().unwrap_or(Value::Null);
+    snapshot["time_in_force"]=prepared.body.get("time_in_force").cloned().unwrap_or(Value::Null);
+    snapshot["post_only"]=prepared.body.get("post_only").cloned().unwrap_or(Value::Null);
+    snapshot
 }
 
 fn percent_ppm(v:&Value)->Option<u32>{let n=number(v)?;if !(0.0..100.0).contains(&n){return None}Some((n*10_000.0).ceil()as u32)}
@@ -736,5 +748,30 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(short_snapshot["adverse_offset_ppm"],1_000);
         assert_eq!(short_snapshot["max_adverse_limit_ppm"],LIVE_IOC_PRICE_CAP_PPM);
         assert_eq!(short_snapshot["limit_marketable_on_captured_bbo"],true);
+    }
+    #[test]fn terminal_quote_snapshot_shows_when_the_original_limit_is_no_longer_marketable(){
+        let t=1_000_000_000u64;
+        let before=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:250_000_000,ask_size:400_000_000,exchange_ns:t,received_ns:t,sequence:7};
+        let binance_before=crate::Quote{bid:50_150_000_000,ask:50_151_000_000,bid_size:500_000_000,ask_size:600_000_000,exchange_ns:t,received_ns:t,sequence:9};
+        let signal_before=Signal::new(Asset::Btc,binance_before,before,t).unwrap();
+        let product=Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
+        let prepared=plan_config(product,signal_before,t,CAPITAL_MICRO,0,false,"cancel-snapshot",LiveConfig::default()).unwrap();
+        assert_eq!(prepared.intent.side,Direction::Buy);
+
+        // At terminal confirmation the synchronized book has moved above the
+        // exact buy limit sent earlier, explaining a possible no-match IOC.
+        let after=crate::Quote{bid:50_149_000_000,ask:50_150_000_000,bid_size:125_000_000,ask_size:175_000_000,exchange_ns:t+300_000_000,received_ns:t+310_000_000,sequence:11};
+        let binance_after=crate::Quote{bid:50_299_000_000,ask:50_300_000_000,bid_size:450_000_000,ask_size:550_000_000,exchange_ns:t+300_000_000,received_ns:t+310_000_000,sequence:13};
+        let signal_after=Signal::new(Asset::Btc,binance_after,after,t+310_000_000).unwrap();
+        let snapshot=ioc_signal_snapshot(signal_after,prepared.intent.side,prepared.intent.size,
+            prepared.limit_micro,product.tick_micro,"terminal_confirmation",t+320_000_000);
+        assert_eq!(snapshot["phase"],"terminal_confirmation");
+        assert_eq!(snapshot["limit_price_micro"],prepared.limit_micro);
+        assert_eq!(snapshot["delta_quote"]["ask_micro"],after.ask);
+        assert_eq!(snapshot["delta_quote"]["ask_size_raw"],after.ask_size);
+        assert_eq!(snapshot["limit_marketable_on_captured_bbo"],false);
+        assert_eq!(snapshot["signal_age_ns"],10_000_000);
+        assert_eq!(snapshot["delta_quote_receive_age_ns"],10_000_000);
+        assert_eq!(snapshot["binance_delta_exchange_skew_ns"],0);
     }
 }
