@@ -89,11 +89,18 @@ assert s.get("entry") is None and not (s.get("exit_legs") or []), "journal posit
 assert s.get("integrity_halted") is False, "Live integrity halt"
 assert s.get("signal_gap_recovery_required") is not True, "signal gap recovery remains"
 assert s.get("day_halted") is False, "Live daily loss halt"
-assert int(c.get("leverage",0))==10, "unexpected source journal leverage"
-if s.get("posted_net_e8") is None:
-    print("LIVE_JOURNAL_FLAT_CASHFLOW_RECONCILIATION_REQUIRED=YES")
+source_leverage=int(c.get("leverage",0))
+assert source_leverage in (10,50), "unexpected source journal leverage"
+if source_leverage==50:
+    # The current production journal may already have completed the 50x
+    # transition. In that case it must already contain reconciled cashflow;
+    # do not force a redundant config migration.
+    assert s.get("posted_net_e8") is not None, "50x source journal cashflow is not reconciled"
+    print("LIVE_JOURNAL_ALREADY_50X_CASHFLOW_RECONCILED=YES")
+elif s.get("posted_net_e8") is None:
+    print("LIVE_JOURNAL_10X_CASHFLOW_RECONCILIATION_REQUIRED=YES")
 else:
-    print("LIVE_JOURNAL_FLAT_CASHFLOW_ALREADY_RECONCILED=YES")
+    print("LIVE_JOURNAL_10X_CASHFLOW_ALREADY_RECONCILED=YES")
 paper=json.loads(pathlib.Path(sys.argv[2]).read_text())
 age=time.time()*1000-float(paper.get("updated_ms",0))
 assert paper.get("state")=="running" and 0<=age<10000, "Paper owner stale or stopped"
