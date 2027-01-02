@@ -749,4 +749,29 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert_eq!(short_snapshot["max_adverse_limit_ppm"],LIVE_IOC_PRICE_CAP_PPM);
         assert_eq!(short_snapshot["limit_marketable_on_captured_bbo"],true);
     }
+    #[test]fn terminal_quote_snapshot_shows_when_the_original_limit_is_no_longer_marketable(){
+        let t=1_000_000_000u64;
+        let before=crate::Quote{bid:50_000_000_000,ask:50_001_000_000,bid_size:250_000_000,ask_size:400_000_000,exchange_ns:t,received_ns:t,sequence:7};
+        let binance_before=crate::Quote{bid:50_150_000_000,ask:50_151_000_000,bid_size:500_000_000,ask_size:600_000_000,exchange_ns:t,received_ns:t,sequence:9};
+        let signal_before=Signal::new(Asset::Btc,binance_before,before,t).unwrap();
+        let product=Product{asset:Asset::Btc,id:12,tick_micro:100_000,maintenance_ppm:5000,fee_gst_ppm:590};
+        let prepared=plan_config(product,signal_before,t,CAPITAL_MICRO,0,false,"cancel-snapshot",LiveConfig::default()).unwrap();
+        assert_eq!(prepared.intent.side,Direction::Buy);
+
+        // At terminal confirmation the synchronized book has moved above the
+        // exact buy limit sent earlier, explaining a possible no-match IOC.
+        let after=crate::Quote{bid:50_149_000_000,ask:50_150_000_000,bid_size:125_000_000,ask_size:175_000_000,exchange_ns:t+300_000_000,received_ns:t+310_000_000,sequence:11};
+        let binance_after=crate::Quote{bid:50_299_000_000,ask:50_300_000_000,bid_size:450_000_000,ask_size:550_000_000,exchange_ns:t+300_000_000,received_ns:t+310_000_000,sequence:13};
+        let signal_after=Signal::new(Asset::Btc,binance_after,after,t+310_000_000).unwrap();
+        let snapshot=ioc_signal_snapshot(signal_after,prepared.intent.side,prepared.intent.size,
+            prepared.limit_micro,product.tick_micro,"terminal_confirmation",t+320_000_000);
+        assert_eq!(snapshot["phase"],"terminal_confirmation");
+        assert_eq!(snapshot["limit_price_micro"],prepared.limit_micro);
+        assert_eq!(snapshot["delta_quote"]["ask_micro"],after.ask);
+        assert_eq!(snapshot["delta_quote"]["ask_size_raw"],after.ask_size);
+        assert_eq!(snapshot["limit_marketable_on_captured_bbo"],false);
+        assert_eq!(snapshot["signal_age_ns"],10_000_000);
+        assert_eq!(snapshot["delta_quote_receive_age_ns"],10_000_000);
+        assert_eq!(snapshot["binance_delta_exchange_skew_ns"],0);
+    }
 }
