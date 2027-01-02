@@ -1497,14 +1497,6 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         let now=journal::utc_ns()?;
         let latest=*events.borrow_and_update();
         let sig=latest.signals(now)[0];
-        // RAM-only sampling from the quote snapshot already read by this loop.
-        // It runs only for an IOC that may have reached Delta; it never waits,
-        // writes files, performs network calls, or feeds data back into order creation.
-        if let Some(pending)=s.pending.as_ref(){
-            cancellation_quote_window.observe(pending,sig,now);
-        }else{
-            cancellation_quote_window.clear();
-        }
         // Latest quotes are from the Paper Runtime. Permit them only after the
         // sequenced Paper publisher is identified and the signal is <=300ms old.
         let mut admission_signal=None;
@@ -2362,6 +2354,12 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                 status_task=Some(tokio::task::spawn_blocking(move||status::atomic_write(&path,&body)));
             }
             last_status=Instant::now();
+        }
+        // Collect after the current owner-loop turn has launched any order POST.
+        // This bounded RAM copy is not part of signal admission, order creation,
+        // pre-POST validation, serialization, signing, or network submission.
+        if let Some(pending)=s.pending.as_ref(){
+            cancellation_quote_window.observe(pending,sig,now);
         }
         if event_queue_pending{
             tokio::task::yield_now().await;
