@@ -1,9 +1,11 @@
 name: Activate current BTC Live build with guarded preflight
-# Guarded Live BTC activation; existing IOC adverse-price cap remains symmetric at ±0.10%.
+# Guarded Live BTC activation; adverse IOC price protection remains capped at 0.10%.
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/live-btc-activate-current.yml']
+    paths:
+      - '.github/workflows/live-btc-activate-current.yml'
+      - 'src/live_btc.rs'
   workflow_dispatch:
 permissions:
   contents: read
