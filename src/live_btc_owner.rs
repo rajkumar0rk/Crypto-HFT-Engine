@@ -292,6 +292,116 @@ struct Pending{
     #[serde(default)] post_invocation_ns:Option<u64>,
     #[serde(default)] post_completed_ns:Option<u64>,
 }
+const LIVE_CANCEL_QUOTE_WINDOW_CAPACITY: usize = 96;
+
+#[derive(Clone,Copy)]
+struct CancellationQuoteSample{
+    captured_at_ns:u64,
+    signal:Signal,
+}
+
+/// A bounded RAM-only quote window for the currently unresolved Live IOC.
+/// Samples are copied from the owner’s existing synchronized quote snapshot;
+/// this type performs no I/O and is never consulted by order preparation or POST.
+struct CancellationQuoteWindow{
+    client_order_id:Option<String>,
+    trigger_signal_id:Option<String>,
+    trigger_signal_observed_ns:Option<u64>,
+    last_trace_key:Option<u64>,
+    samples:VecDeque<CancellationQuoteSample>,
+    total_samples:u64,
+    dropped_samples:u64,
+}
+impl CancellationQuoteWindow{
+    fn new()->Self{
+        Self{
+            client_order_id:None,
+            trigger_signal_id:None,
+            trigger_signal_observed_ns:None,
+            last_trace_key:None,
+            samples:VecDeque::with_capacity(LIVE_CANCEL_QUOTE_WINDOW_CAPACITY),
+            total_samples:0,
+            dropped_samples:0,
+        }
+    }
+    fn clear(&mut self){
+        self.client_order_id=None;
+        self.trigger_signal_id=None;
+        self.trigger_signal_observed_ns=None;
+        self.last_trace_key=None;
+        self.samples.clear();
+        self.total_samples=0;
+        self.dropped_samples=0;
+    }
+    fn begin_for(&mut self,pending:&Pending){
+        self.clear();
+        self.client_order_id=Some(pending.intent.id.clone());
+        self.trigger_signal_id=pending.trace.signal_id.clone();
+        self.trigger_signal_observed_ns=pending.trace.signal_observed_ns;
+    }
+    fn observe(&mut self,pending:&Pending,signal:Option<Signal>,captured_at_ns:u64){
+        // Ignore an unsubmitted write-ahead intent. Sampling starts only after
+        // the owner has marked that the exchange POST may have been invoked.
+        if pending.submission_attempted==Some(false)||
+            pending.body.get("time_in_force").and_then(Value::as_str)!=Some("ioc"){
+            self.clear();
+            return
+        }
+        if self.client_order_id.as_deref()!=Some(pending.intent.id.as_str()){
+            self.begin_for(pending);
+        }
+        let Some(signal)=signal else{return};
+        let trigger_ns=self.trigger_signal_observed_ns.unwrap_or(pending.started_ns);
+        if signal.asset!=Asset::Btc||signal.observed_ns<=trigger_ns||signal.observed_ns>captured_at_ns{return}
+        let key=signal.trace_key();
+        if self.last_trace_key==Some(key)||
+            self.samples.back().is_some_and(|sample|signal.observed_ns<=sample.signal.observed_ns){
+            return
+        }
+        if self.samples.len()==LIVE_CANCEL_QUOTE_WINDOW_CAPACITY{
+            self.samples.pop_front();
+            self.dropped_samples=self.dropped_samples.saturating_add(1);
+        }
+        self.samples.push_back(CancellationQuoteSample{captured_at_ns,signal});
+        self.last_trace_key=Some(key);
+        self.total_samples=self.total_samples.saturating_add(1);
+    }
+    fn snapshot(&self,pending:&Pending,tick_micro:i64)->Value{
+        let limit_micro=pending.body.get("limit_price").and_then(Value::as_str)
+            .and_then(|value|crate::fixed(value,6)).unwrap_or(0);
+        let trigger_ns=self.trigger_signal_observed_ns.unwrap_or(pending.started_ns);
+        let samples:Vec<Value>=self.samples.iter().enumerate().map(|(index,sample)|{
+            let mut value=live_btc::ioc_signal_snapshot(
+                sample.signal,pending.intent.side,pending.intent.size,limit_micro,tick_micro,
+                "post_signal_rolling_quote",sample.captured_at_ns
+            );
+            value["sample_index"]=json!(index);
+            value["owner_loop_captured_ns"]=json!(sample.captured_at_ns);
+            value["elapsed_since_trigger_ns"]=json!(sample.captured_at_ns.saturating_sub(trigger_ns));
+            value["signal_pair_key"]=json!(sample.signal.trace_key());
+            value
+        }).collect();
+        json!({
+            "capture_mode":"bounded_in_memory_only_flushed_on_confirmed_cancellation",
+            "client_order_id":pending.intent.id,
+            "trigger_signal_id":self.trigger_signal_id,
+            "trigger_signal_observed_ns":self.trigger_signal_observed_ns,
+            "capacity":LIVE_CANCEL_QUOTE_WINDOW_CAPACITY,
+            "total_unique_samples":self.total_samples,
+            "retained_samples":self.samples.len(),
+            "dropped_oldest_samples":self.dropped_samples,
+            "samples":samples
+        })
+    }
+}
+fn terminal_receipt_is_cancelled(terminal:&Value)->bool{
+    [terminal.get("order"),terminal.get("cancelled_exit")]
+        .into_iter().flatten().any(|receipt|
+            receipt.pointer("/order/terminal").and_then(Value::as_str)
+                .is_some_and(|state|state.eq_ignore_ascii_case("cancelled"))
+        )
+}
+
 #[derive(Clone,Debug,Serialize,Deserialize)]
 struct Deferred{
     intent:Intent,receipt:demo_reconcile::TerminalReceipt,started_ns:u64,confirmed_ns:u64,
@@ -1382,10 +1492,19 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
     }else{None};
     let mut hot_path=HotPathMetrics::default();
     let mut hot_path_distribution=HotPathDistribution::default();
+    let mut cancellation_quote_window=CancellationQuoteWindow::new();
     loop{
         let now=journal::utc_ns()?;
         let latest=*events.borrow_and_update();
         let sig=latest.signals(now)[0];
+        // RAM-only sampling from the quote snapshot already read by this loop.
+        // It runs only for an IOC that may have reached Delta; it never waits,
+        // writes files, performs network calls, or feeds data back into order creation.
+        if let Some(pending)=s.pending.as_ref(){
+            cancellation_quote_window.observe(pending,sig,now);
+        }else{
+            cancellation_quote_window.clear();
+        }
         // Latest quotes are from the Paper Runtime. Permit them only after the
         // sequenced Paper publisher is identified and the signal is <=300ms old.
         let mut admission_signal=None;
@@ -1799,6 +1918,11 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                             if let Some(terminal)=next.last_terminal.as_ref(){
                                 let order=terminal.get("order").and_then(|v|v.get("order"));
                                 let diagnostics=terminal.get("order").and_then(|v|v.get("diagnostics"));
+                                let cancelled=terminal_receipt_is_cancelled(terminal);
+                                let post_signal_quote_window=if cancelled{
+                                    s.pending.as_ref().map(|pending|
+                                        cancellation_quote_window.snapshot(pending,p.tick_micro))
+                                }else{None};
                                 let _=audit.record(json!({
                                     "event_type":"exchange_terminal_receipt",
                                     "signal_id":terminal.get("signal_id"),
@@ -1814,6 +1938,7 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                     "limit_price":terminal.get("limit_price"),
                                     "ioc_quote_snapshots":terminal.get("ioc_quote_snapshots"),
                                     "terminal_quote_snapshot":terminal.get("terminal_quote_snapshot"),
+                                    "post_signal_quote_window":post_signal_quote_window,
                                     "exchange_order_created_at_us":diagnostics.and_then(|v|v.get("created_us")),
                                     "exchange_order_updated_at_us":diagnostics.and_then(|v|v.get("updated_us")),
                                     "post_invocation_utc_ns":terminal.get("post_invocation_ns"),
@@ -1822,6 +1947,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                     "stop_verified":terminal.get("stop_verified")
                                 }));
                             }
+                            // Filled and other non-cancelled terminal outcomes discard
+                            // the RAM window too; only confirmed cancellations flush it.
+                            cancellation_quote_window.clear();
                         }
                         s=next;startup_verified=true;refreshed=Instant::now();last_reconcile=Instant::now();
                     }
@@ -3123,4 +3251,93 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
         invalid["uuid"]=json!("");assert!(wallet_receipt_key(&invalid).is_none());
         invalid["uuid"]=json!("x".repeat(129));assert!(wallet_receipt_key(&invalid).is_none());
     }
+
+    #[test]fn cancellation_quote_window_is_bounded_deduplicated_and_read_only(){
+        let t=1_775_000_000_000_000_000u64;
+        let trigger=test_live_signal(t,1);
+        let pending=Pending{
+            intent:Intent{id:"lb-window-test".into(),product_id:27,size:1,side:Direction::Buy,
+                reduce_only:false,before:0},
+            started_ns:t,
+            body:json!({"order_type":"limit_order","time_in_force":"ioc","limit_price":"50002.000000"}),
+            submission_attempted:Some(true),
+            trace:ExecutionTrace::strategy(trigger,t,"strategy_signal"),
+            ioc_quote_snapshots:vec![],
+            post_invocation_ns:None,
+            post_completed_ns:None
+        };
+        let original_body=pending.body.clone();
+        let original_intent=pending.intent.clone();
+        let mut window=CancellationQuoteWindow::new();
+        // The triggering quote is already recorded in the admission/pre-POST
+        // snapshot; the rolling window keeps only strictly later quote pairs.
+        window.observe(&pending,Some(trigger),t+1);
+        assert_eq!(window.total_samples,0);
+
+        let first=test_live_signal(t+10_000,2);
+        window.observe(&pending,Some(first),t+20_000);
+        window.observe(&pending,Some(first),t+21_000);
+        assert_eq!(window.total_samples,1);
+
+        let duplicate_time=test_live_signal(t+10_000,3);
+        window.observe(&pending,Some(duplicate_time),t+22_000);
+        assert_eq!(window.total_samples,1);
+
+        for i in 4..(LIVE_CANCEL_QUOTE_WINDOW_CAPACITY as u64+8){
+            let signal=test_live_signal(t+i*10_000,i);
+            window.observe(&pending,Some(signal),signal.observed_ns+1_000);
+        }
+        assert_eq!(window.samples.len(),LIVE_CANCEL_QUOTE_WINDOW_CAPACITY);
+        assert_eq!(window.total_samples,1+(LIVE_CANCEL_QUOTE_WINDOW_CAPACITY as u64+8-4));
+        assert_eq!(window.dropped_samples,window.total_samples-LIVE_CANCEL_QUOTE_WINDOW_CAPACITY as u64);
+
+        let report=window.snapshot(&pending,500_000);
+        assert_eq!(report["capture_mode"],"bounded_in_memory_only_flushed_on_confirmed_cancellation");
+        assert_eq!(report["client_order_id"],"lb-window-test");
+        assert_eq!(report["retained_samples"],LIVE_CANCEL_QUOTE_WINDOW_CAPACITY);
+        assert_eq!(report["dropped_oldest_samples"],window.dropped_samples);
+        assert_eq!(report["samples"][0]["phase"],"post_signal_rolling_quote");
+        assert_eq!(report["samples"][0]["time_in_force"],"ioc");
+
+        // The recorder receives immutable references and cannot alter the
+        // order body, identity, side, quantity, or price prepared for POST.
+        assert_eq!(pending.body,original_body);
+        assert_eq!(pending.intent,original_intent);
+    }
+    #[test]fn cancellation_quote_window_is_discarded_before_post_or_on_order_change(){
+        let t=1_775_000_000_000_000_000u64;
+        let trigger=test_live_signal(t,1);
+        let mut pending=Pending{
+            intent:Intent{id:"lb-window-first".into(),product_id:27,size:1,side:Direction::Buy,
+                reduce_only:false,before:0},
+            started_ns:t,
+            body:json!({"order_type":"limit_order","time_in_force":"ioc","limit_price":"50002.000000"}),
+            submission_attempted:Some(false),
+            trace:ExecutionTrace::strategy(trigger,t,"strategy_signal"),
+            ioc_quote_snapshots:vec![],
+            post_invocation_ns:None,
+            post_completed_ns:None
+        };
+        let mut window=CancellationQuoteWindow::new();
+        window.observe(&pending,Some(test_live_signal(t+10_000,2)),t+20_000);
+        assert!(window.samples.is_empty());
+
+        pending.submission_attempted=Some(true);
+        window.observe(&pending,Some(test_live_signal(t+20_000,3)),t+21_000);
+        assert_eq!(window.samples.len(),1);
+
+        pending.intent.id="lb-window-second".into();
+        pending.trace.signal_observed_ns=Some(t+30_000);
+        pending.trace.signal_id=Some(test_live_signal(t+30_000,4).trace_id());
+        window.observe(&pending,Some(test_live_signal(t+40_000,5)),t+41_000);
+        assert_eq!(window.client_order_id.as_deref(),Some("lb-window-second"));
+        assert_eq!(window.total_samples,1);
+    }
+    #[test]fn only_confirmed_cancelled_terminal_receipts_are_window_flush_candidates(){
+        assert!(terminal_receipt_is_cancelled(&json!({"order":{"order":{"terminal":"Cancelled"}}})));
+        assert!(terminal_receipt_is_cancelled(&json!({"cancelled_exit":{"order":{"terminal":"cancelled"}}})));
+        assert!(!terminal_receipt_is_cancelled(&json!({"order":{"order":{"terminal":"Filled"}}})));
+        assert!(!terminal_receipt_is_cancelled(&json!({"order":{"order":{"terminal":"Open"}}})));
+    }
+
 }
