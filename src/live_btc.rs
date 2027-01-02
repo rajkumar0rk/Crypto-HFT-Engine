@@ -29,13 +29,14 @@ pub const LEVERAGE:u32=50;
 // Exit uses the quarter-ppm denominator in the evaluator below.
 pub const LIVE_ENTRY_GAP_PPM:i128=1667;
 pub const LIVE_EXIT_GAP_QUARTER_PPM:i128=1667;
-/// BTC IOC price allowances are symmetric around the accepted Delta execution-side BBO.
-/// BUY is bounded from ask -0.10% through ask +0.10%; SELL from bid -0.10% through bid +0.10%.
-/// Better-than-band actual fills remain possible as price improvement under the limit order.
-pub const LIVE_IOC_BUY_FAVOURABLE_PPM:u32=1_000;
+/// BTC IOC validation bands measured from the accepted Delta execution-side BBO.
+/// BUY: ask -1.00% through ask +0.10%; SELL: bid -0.10% through bid +1.00%.
+/// The favourable edge is a validation bound; marketable IOC submission still uses
+/// the adverse edge (BUY ask +0.10%, SELL bid -0.10%).
+pub const LIVE_IOC_BUY_FAVOURABLE_PPM:u32=10_000;
 pub const LIVE_IOC_BUY_ADVERSE_PPM:u32=1_000;
 pub const LIVE_IOC_SELL_ADVERSE_PPM:u32=1_000;
-pub const LIVE_IOC_SELL_FAVOURABLE_PPM:u32=1_000;
+pub const LIVE_IOC_SELL_FAVOURABLE_PPM:u32=10_000;
 /// `Prepared.price_cap_ppm` stores the maximum adverse-side limit protection (0.10%).
 pub const LIVE_IOC_PRICE_CAP_PPM:u32=1_000;
 /// Validated once at startup. Copyable integer values; no hot-path ENV access.
@@ -93,8 +94,8 @@ fn result(v:&Value)->R<&Value>{if v["success"]!=true{return Err("unsuccessful re
 fn complete(v:&Value)->bool{match v.get("meta").and_then(|v|v.get("after")){None|Some(Value::Null)=>true,Some(Value::String(s))=>s.is_empty(),_=>false}}
 fn rows(v:&Value)->R<&Vec<Value>>{if !complete(v){return Err("incomplete account response".into())}result(v)?.as_array().ok_or_else(||"invalid account response".into())}
 fn positive_fixed(v:&Value,d:u32)->Option<i64>{crate::fixed(v.as_str()?,d).filter(|p|*p>0)}
-/// Check the complete symmetric ±0.10% IOC limit-price band against the accepted Delta BBO.
-/// BUY is measured from the Delta ask; SELL is measured from the Delta bid.
+/// Check the asymmetric IOC limit-price band against the accepted Delta BBO.
+/// BUY: ask -1.00% to ask +0.10%; SELL: bid -0.10% to bid +1.00%.
 fn within_ioc_limit_band(side:Direction,limit:i128,bid:i128,ask:i128)->bool{
     if limit<=0||bid<=0||ask<bid{return false}
     let scale=1_000_000i128;
@@ -110,11 +111,10 @@ fn within_ioc_limit_band(side:Direction,limit:i128,bid:i128,ask:i128)->bool{
         }
     }
 }
-/// Convert a Live BTC intent into a marketable limit IOC with symmetric ±0.10% allowances.
-/// The submitted limit must sit inside the requested side-specific band and remain marketable.
-/// As with any exchange limit order, BUY fills may be better (lower) than the lower band edge,
-/// and SELL fills may be better (higher) than the upper band edge; the limit protects the
-/// adverse side and does not reject favourable price improvement.
+/// Convert a Live BTC intent into a marketable limit IOC under the asymmetric validation bands.
+/// The submitted limit remains at the adverse edge: BUY ask +0.10%, SELL bid -0.10%.
+/// The opposite edge is non-marketable for an IOC and therefore does not change the generated
+/// order price; exchange fills may still receive favourable price improvement.
 /// No Demo payload builder or Demo order settings are modified.
 pub fn with_marketable_ioc(p:Product,s:Signal,mut prepared:Prepared)->Option<Prepared>{
     if p.asset!=Asset::Btc||s.asset!=Asset::Btc||prepared.intent.product_id!=p.id||
@@ -629,14 +629,14 @@ pub fn report_config(now:u64,ready:bool,available:Option<i64>,fresh:bool,preview
         assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"50"})),12).is_ok());
         assert!(verify_leverage(&ok(json!({"product_id":12,"leverage":"10"})),12).is_err());
     }
-    #[test]fn symmetric_ioc_limit_bands_are_inclusive_and_fail_closed(){
+    #[test]fn asymmetric_ioc_limit_bands_are_inclusive_and_fail_closed(){
         let scale=1_000_000i128;
         let bid=50_000_000_000i128;
         let ask=50_001_000_000i128;
-        let buy_low=ask*(scale-LIVE_IOC_BUY_FAVOURABLE_PPM as i128)/scale;
-        let buy_high=ask*(scale+LIVE_IOC_BUY_ADVERSE_PPM as i128)/scale;
-        let sell_low=bid*(scale-LIVE_IOC_SELL_ADVERSE_PPM as i128)/scale;
-        let sell_high=bid*(scale+LIVE_IOC_SELL_FAVOURABLE_PPM as i128)/scale;
+        let buy_low=ask*(scale-LIVE_IOC_BUY_FAVOURABLE_PPM as i128)/scale; // ask -1.00%
+        let buy_high=ask*(scale+LIVE_IOC_BUY_ADVERSE_PPM as i128)/scale; // ask +0.10%
+        let sell_low=bid*(scale-LIVE_IOC_SELL_ADVERSE_PPM as i128)/scale; // bid -0.10%
+        let sell_high=bid*(scale+LIVE_IOC_SELL_FAVOURABLE_PPM as i128)/scale; // bid +1.00%
         assert!(within_ioc_limit_band(Direction::Buy,buy_low,bid,ask));
         assert!(within_ioc_limit_band(Direction::Buy,buy_high,bid,ask));
         assert!(!within_ioc_limit_band(Direction::Buy,buy_low-1,bid,ask));
