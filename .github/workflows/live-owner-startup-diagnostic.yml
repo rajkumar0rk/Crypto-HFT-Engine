@@ -185,6 +185,44 @@ jobs:
               print("LIVE_JOURNAL_DETAIL="+json.dumps(detail,separators=(",",":")))
           PY
           echo "LIVE_JOURNAL_STRUCTURAL_AUDIT_END"
+          echo "LIVE_IOC_CANCEL_AUDIT_BEGIN"
+          python3 - "$root/data/live-btc/orders" <<'PY'
+          import collections,json,pathlib,sys
+          d=pathlib.Path(sys.argv[1]); found={}
+          for p in sorted(d.glob("*.state.json")):
+              try: s=json.loads(p.read_text())
+              except Exception: continue
+              if int((s.get("config") or {}).get("leverage",0))!=50: continue
+              lt=s.get("last_terminal")
+              if not isinstance(lt,dict): continue
+              # Snapshots repeat the latest receipt; de-duplicate by Delta order ID.
+              receipt=lt.get("order") if isinstance(lt.get("order"),dict) else lt.get("cancelled_exit")
+              if not isinstance(receipt,dict): continue
+              order=receipt.get("order") if isinstance(receipt.get("order"),dict) else {}
+              oid=receipt.get("exchange_order_id")
+              if not oid or not order: continue
+              found[str(oid)]={"seq":s.get("seq"),"exchange_order_id":oid,
+                "client_order_id":lt.get("client_order_id") or order.get("id"),
+                "side":order.get("side"),"reduce_only":lt.get("reduce_only",order.get("reduce_only")),
+                "size":order.get("size"),"filled":order.get("filled"),
+                "terminal":order.get("terminal"),
+                "cancellation_reason":(receipt.get("diagnostics") or {}).get("cancellation_reason"),
+                "time_in_force":(receipt.get("diagnostics") or {}).get("time_in_force"),
+                "limit_price":lt.get("limit_price")}
+          rows=list(found.values())
+          cancelled=[x for x in rows if str(x.get("terminal","")).lower()=="cancelled"]
+          zero=[x for x in cancelled if int(x.get("filled") or 0)==0]
+          partial=[x for x in cancelled if int(x.get("filled") or 0)>0]
+          reasons=collections.Counter(x.get("cancellation_reason") or "not_reported" for x in cancelled)
+          print("LIVE_50X_UNIQUE_TERMINAL_ORDER_COUNT="+str(len(rows)))
+          print("LIVE_50X_CANCELLED_ORDER_COUNT="+str(len(cancelled)))
+          print("LIVE_50X_ZERO_FILL_CANCEL_COUNT="+str(len(zero)))
+          print("LIVE_50X_PARTIAL_FILL_CANCEL_COUNT="+str(len(partial)))
+          print("LIVE_50X_CANCEL_REASONS="+json.dumps(dict(reasons),sort_keys=True,separators=(",",":")))
+          for x in sorted(cancelled,key=lambda a:int(a.get("seq") or 0))[-30:]:
+              print("LIVE_50X_CANCEL_ORDER="+json.dumps(x,sort_keys=True,separators=(",",":")))
+          PY
+          echo "LIVE_IOC_CANCEL_AUDIT_END"
           echo "LIVE_JOURNAL_EXCEPTION_RECORDS_BEGIN"
           python3 - "$root/data/live-btc/orders" <<'PY'
           import json,pathlib,sys
