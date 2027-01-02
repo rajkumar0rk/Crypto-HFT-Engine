@@ -1034,7 +1034,7 @@ async fn discover_native_stop(r:&Reader,p:Product,s:&State)->R<Value>{
     protection(r,p,s.account,0,None).await?;
     Ok(terminal)
 }
-async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
+async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>,terminal_signal:Option<Signal>,terminal_signal_captured_ns:u64)->R<()>{
     let pend=s.pending.clone().ok_or("no pending intent")?;
     let v=r.get(&format!("/v2/orders/client_order_id/{}",pend.intent.id),"",false).await?;
     // Preserve reconciliation for a legacy market-order intent already
@@ -1045,6 +1045,36 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>
     }else{
         demo_reconcile::live_limit_ioc_terminal_receipt(&v,&pend.intent,s.account,&pend.body)?
     };
+    // Preserve a second synchronized market snapshot at terminal confirmation.
+    // This is diagnostic-only, happens after the order has already reached a
+    // terminal state, and never gates or changes the POST payload.
+    let terminal_quote_snapshot=if matches!(receipt.order.terminal,crate::leadlag_execution::Terminal::Cancelled){
+        let receipt_observed_ns=journal::utc_ns()?;
+        let limit_micro=pend.body.get("limit_price").and_then(Value::as_str)
+            .and_then(|v|crate::fixed(v,6)).unwrap_or(0);
+        let mut snapshot=if let Some(signal)=terminal_signal{
+            live_btc::ioc_signal_snapshot(signal,pend.intent.side,pend.intent.size,limit_micro,
+                p.tick_micro,"terminal_confirmation_latest_synchronized_quote",terminal_signal_captured_ns)
+        }else{
+            json!({
+                "phase":"terminal_confirmation_latest_synchronized_quote",
+                "status":"no_synchronized_signal_available",
+                "captured_at_ns":terminal_signal_captured_ns,
+                "side":if pend.intent.side==Direction::Buy{"buy"}else{"sell"},
+                "requested_lots":pend.intent.size,
+                "limit_price_micro":limit_micro
+            })
+        };
+        snapshot["client_order_id"]=json!(pend.intent.id);
+        snapshot["exchange_order_id"]=json!(receipt.exchange_order_id);
+        snapshot["terminal_receipt_observed_ns"]=json!(receipt_observed_ns);
+        snapshot["exchange_order_created_at_us"]=json!(receipt.diagnostics.created_us);
+        snapshot["exchange_order_updated_at_us"]=json!(receipt.diagnostics.updated_us);
+        snapshot["cancellation_reason"]=json!(receipt.diagnostics.cancellation_reason);
+        snapshot["filled_lots"]=json!(receipt.order.filled);
+        snapshot["requested_lots"]=json!(receipt.order.size);
+        Some(snapshot)
+    }else{None};
     let a=actual(r,p).await?;
     if a.unsigned_abs()>s.config.lots as u32{return Err("position exceeds configured lots".into())}
     let expected=if pend.intent.reduce_only{s.expected_stop_micro}else{stop_price_micro(&pend.body["bracket_stop_loss_price"])};
@@ -1069,6 +1099,11 @@ async fn reconcile(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>
         let evidence=r.get(&format!("/v2/orders/{id}"),"",false).await?;
         next.recover_stop_race(&receipt,&evidence,journal::utc_ns()?)?;
     }else{next.confirm(&receipt,a,zero,stop,journal::utc_ns()?)?;}
+    if let Some(snapshot)=terminal_quote_snapshot{
+        if let Some(terminal)=next.last_terminal.as_mut(){
+            terminal["terminal_quote_snapshot"]=snapshot;
+        }
+    }
     store.commit_worker(&mut next).await?;*s=next;Ok(())
 }
 async fn recover_native_stop(r:&Reader,p:Product,s:&mut State,store:&std::sync::Arc<Store>)->R<()>{
@@ -1778,6 +1813,9 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                                     "cancellation_reason":diagnostics.and_then(|v|v.get("cancellation_reason")),
                                     "limit_price":terminal.get("limit_price"),
                                     "ioc_quote_snapshots":terminal.get("ioc_quote_snapshots"),
+                                    "terminal_quote_snapshot":terminal.get("terminal_quote_snapshot"),
+                                    "exchange_order_created_at_us":diagnostics.and_then(|v|v.get("created_us")),
+                                    "exchange_order_updated_at_us":diagnostics.and_then(|v|v.get("updated_us")),
                                     "post_invocation_utc_ns":terminal.get("post_invocation_ns"),
                                     "post_completed_ns":terminal.get("post_result_completed_ns"),
                                     "position_lots_after_reconcile":terminal.get("position_lots"),
@@ -1804,8 +1842,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                         }
                     }
                     let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
+                    let terminal_signal=sig.or(admission_signal);
+                    let terminal_signal_captured_ns=now;
                     reconcile_task=Some(tokio::task::spawn_local(async move{
-                        reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
+                        reconcile(&reader,p,&mut candidate,&store,terminal_signal,terminal_signal_captured_ns).await.map(|_|candidate)
                     }));
                 }else if let Some((post_started_ns,post_completed_ns,post_ok))=post_timing.take(){
                     if let Some(pending)=s.pending.as_mut(){
@@ -1821,8 +1861,10 @@ pub async fn run(root:&Path,config:LiveConfig)->R<()>{
                     }));
                 }else{
                     let reader=reader.clone();let store=store.clone();let mut candidate=s.clone();
+                    let terminal_signal=sig.or(admission_signal);
+                    let terminal_signal_captured_ns=now;
                     reconcile_task=Some(tokio::task::spawn_local(async move{
-                        reconcile(&reader,p,&mut candidate,&store).await.map(|_|candidate)
+                        reconcile(&reader,p,&mut candidate,&store,terminal_signal,terminal_signal_captured_ns).await.map(|_|candidate)
                     }));
                 }
             }
